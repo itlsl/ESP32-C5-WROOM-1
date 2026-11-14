@@ -1,0 +1,3 @@
+idf_component_register(SRCS "display.c"
+                       INCLUDE_DIRS "include"
+                       REQUIRES bsp esp_driver_gpio)

@@ -1,0 +1,9 @@
+# ESP-IDF Partition Table
+# Name,   Type, SubType, Offset,   Size,     Flags
+#
+# 4MB Flash 全量利用：nvs 24KB + phy_init 4KB + app ~1.9MB + storage ~2.1MB
+# 0x1F0000 + 0x210000 = 0x400000 = 4MB
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x1E0000,
+storage,  data, spiffs,  0x1F0000, 0x210000,

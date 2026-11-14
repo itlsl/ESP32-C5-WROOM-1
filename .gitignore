@@ -1,0 +1,30 @@
+# ESP-IDF 构建产物
+# 注意：必须锚定到「一级子项目目录」，不能写成裸的 build/
+# 裸 build/ 会匹配任意层级的 build 目录，把 .claude/plugins/esp32/skills/build/ 一起误伤掉
+/*/build/
+sdkconfig.old
+
+# 组件管理器下载的第三方组件（由 dependencies.lock 锁定版本，无需入库）
+managed_components/
+
+# Python / pytest
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# clangd 语言服务器索引缓存（IDE 自动重建，不入库）
+.cache/
+
+# 本地私有配置
+.claude/settings.local.json
+
+# 本机相关信息（串口端口、活动项目路径），按 CLAUDE.md 约定不入 git
+CLAUDE.local.md
+
+# 证书与私钥：任何形态都不该进仓库
+*.pem
+*.crt
+*.cer
+*.key
+*.p12
+*.pfx

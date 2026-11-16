@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "nvs_flash.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "net";
@@ -48,6 +49,14 @@ esp_err_t net_init(void)
 {
     ESP_LOGI(TAG, "网络层初始化");
 
+    /* WiFi 驱动要把校准数据写进 NVS，NVS 没初始化会报 ESP_ERR_NVS_NOT_INITIALIZED */
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        nvs_err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(nvs_err);
+
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
@@ -59,8 +68,9 @@ esp_err_t net_init(void)
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL, NULL));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(20));
     ESP_ERROR_CHECK(esp_wifi_start());
+    /* 发射功率必须在 esp_wifi_start() 之后设置，否则报 ESP_ERR_WIFI_NOT_STARTED */
+    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(20));
     return ESP_OK;
 }
 

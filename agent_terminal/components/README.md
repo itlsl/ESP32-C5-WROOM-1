@@ -4,9 +4,9 @@
 
 | 组件 | 职责 | 状态 |
 |---|---|---|
-| [bsp](bsp/README.md) | 引脚表、LED、按键、共享 I2C 总线、背光 | 完成 |
+| [bsp](bsp/README.md) | 引脚表、背光 PWM、按键、共享 I2C 总线 | 完成 |
 | [audio](audio/README.md) | ES8311 编解码 + I2S 收发 + 功放使能 | 完成，待上板听测 |
-| [display](display/README.md) | 显示屏（面板驱动 + 背光） | 只做接口，面板驱动待屏幕到货 |
+| [display](display/README.md) | 显示屏（面板驱动 + 背光） | 面板驱动完成，背光待换限流电阻 |
 | [sensor](sensor/README.md) | 温度采集 | 只做接口，型号未定 |
 | [relay](relay/README.md) | 两路继电器 | 完成 |
 | [net](net/README.md) | WiFi + 后端传输抽象 | WiFi 完成，WebSocket 待接 |

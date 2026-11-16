@@ -41,8 +41,10 @@
 #define BSP_PIN_I2C_SDA GPIO_NUM_26
 #define BSP_PIN_I2C_SCL GPIO_NUM_27
 
-/* 按键。SW3 接的是芯片 EN 脚，不是 GPIO，无法读取；只有 BOOT 键可读。 */
-#define BSP_PIN_KEY_BOOT GPIO_NUM_0
+/* 按键。SW3 接的是芯片 EN 脚，不是 GPIO，无法读取；只有 BOOT 键可读。
+   原理图上 BOOT 键接模组管脚 15 = GPIO28（C5 的 strapping 管脚之一，
+   板上有 R16 10K 上拉，按下接地）。GPIO0 在这块板上是 SPI 的 SCK，不能用。 */
+#define BSP_PIN_KEY_BOOT GPIO_NUM_28
 
 /* I2C 参数 */
 #define BSP_I2C_CLK_HZ 400000

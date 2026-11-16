@@ -19,3 +19,18 @@
 - 2026-11-14 — 工具链安装改用 `aria2c -x16 -s16` 预下载到 `~/.espressif/dist/` —— `idf_tools.py` 直连 GitHub 单连接限速且会中途断流（实测断在 170MB/376MB）；`idf_tools.py` 会复用本地文件并校验 sha256
 - 2026-11-14 — 本仓插件市场名定为 **`esp32-c5`**（插件名仍为 `esp32`）—— 全局同名市场只有一个槽位，与 ESP32-WROOM-32E 的 `esp32` 撞名会导致互相覆盖 —— 命令前缀不变，仍是 `/esp32:build` 等五个技能
 - 2026-11-14 — 插件启用用 `claude plugin install esp32@esp32-c5 --scope project` —— 项目级启用，作用域绑到本仓库路径 —— 与另一个板互不干扰
+
+- 2026-11-16 — 显示屏按 **ST77916 / 360×360 / QSPI（4 根双向数据线、无 DC 脚）** 接入，用乐鑫托管组件 `espressif/esp_lcd_st77916` —— 模组 FPC3.11 为 NC，全板无 DC 脚，普通 SPI 模式用不了；只能走驱动组件的 QSPI 模式（`dc_gpio_num = -1`）
+- 2026-11-16 — 面板初始化序列用**屏厂官方那份**（`components/display/st77916_init.c`，由 `hardware/屏幕资料1.txt` 解析生成，192 条），不走驱动内置默认表 —— 默认表首条 `0xF0=0x08` 没置 bit5（QSPI 使能位），屏厂要 `0xF0=0x28`；bit5 没置位时面板完全无响应，看起来像"屏坏了"
+- 2026-11-16 — LCD 走 `SPI2_HOST`（FSPI）—— C5 上 `SPI1_HOST` 被 flash(MSPI) 占用，`spi_bus_initialize` 会报 `SPI bus already initialized`
+- 2026-11-16 — 屏幕绘制一律按 **40 行分块流式刷**（`flush_area()`，28.8KB 中转缓冲）—— 板上无 PSRAM、可用堆 233KB，装不下 360×360×2B = 259KB 整屏缓冲
+- 2026-11-16 — 背光走 **LEDC 硬件 PWM**（GPIO2，channel 0，25kHz/10bit）而不是普通 GPIO 输出 —— 换 R15 后需要真实调光；`bsp_led_set()` 退化为占空比 0/100 的封装
+- 2026-11-16 — 背光是**高电平点亮**（Q1 是 S8050 NPN 低边开关：发射极接地、集电极接 LEDK、基极经 R13(1K) 接 GPIO2、R14(10K) 下拉）—— 写反了背光永远不亮
+- 2026-11-16 — 板上 R15 应为 **4.7~5.1Ω**，实际贴的是 **10KΩ**（网表 `Res_0805 ! 10K`）—— 屏背光 IF=60~75mA、VF=3.0V(TYP)，10K 把电流限到 0.3mA（实测 81µA），背光物理上不可能点亮；**这是 PCB 设计取值错误，待换电阻**
+- 2026-11-16 — 本板与 MoveCall **Moji2**（`MoveCall/xiaozhi-esp32` 的 `main/boards/movecall-moji2-esp32c5`）逐项比对过：引脚（CS3/SCK0/RST1/D0~D3=9,8,7,6/背光 GPIO2/BOOT GPIO28）、背光驱动（LEDC timer0 ch0 10bit 不反相）、初始化序列前 10 条（含 `0xF0=0x28` QSPI 使能）**全部一致** —— 软件侧照抄即可；唯一实质差异是本板 R15=10KΩ
+- 2026-11-16 — **BOOT 键引脚修正：`BSP_PIN_KEY_BOOT` GPIO_NUM_0 → GPIO_NUM_28** —— 原理图上 BOOT 接模组管脚 15 = GPIO28（GPIO0 是 SPI 的 SCK）；原先误写成 GPIO0 导致 `bsp_key_boot_pressed()` 恒真，`app` 状态机每 350ms 空转刷屏
+- 2026-11-16 — BOOT 键短按在 `bsp` 内循环背光档位（5/10/15/20/30/50/100%）—— R15 短接 0Ω 后要现场调亮度，避免反复烧录
+- 2026-11-16 — 背光 PWM 频率取 **25kHz**（与 Moji2 一致）—— 25kHz 避开电感啸叫与频闪
+- 2026-11-16 — **背光改为 `net_start()` 之后再点亮** —— WiFi 初始化是全程电流尖峰最大的时刻，背光负载叠上去会把 3.3V 轨拉到 2.51V 以下触发棕断复位，形成「复位 → USB 重新枚举 → 串口掉线 → 再复位」的循环，表现为串口一直断开重连（C5 棕断阈值 `CONFIG_ESP_BROWNOUT_DET_LVL=7` = 2.51V，是最宽松的一档，触发说明轨是真塌了，属供电余量问题）
+- 2026-11-16 — WSL 烧录走**手动下载模式**（按住 BOOT + 短按 EN）—— 自动烧录时 esptool 的复位会让 USB 重新枚举，usbip 重连赶不上 esptool 的等待窗口，报 `No more data to read from the serial port`；手动模式下芯片停在 ROM 下载模式不复位，USB 全程稳定，一次成功
+- 2026-11-16 — WSL 侧 USB 自愈用自写守护进程 `hardware/usb_watchdog.sh`（节点消失就按 VID:PID 动态查 BUSID 重新 attach，连续失败 5 次才 detach 重来）—— 芯片复位必然让 USB 重新枚举、`/dev/ttyACM0` 短暂消失；官方 `usbipd attach --auto-attach` 客户端实测会 `Failed to attach` 后放弃，不可靠

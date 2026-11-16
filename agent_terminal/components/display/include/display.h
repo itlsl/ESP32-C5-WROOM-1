@@ -1,11 +1,12 @@
 /**
  * @file display.h
- * @brief 显示屏接口。屏幕模组尚未到货，先固化接口，背光已可用。
+ * @brief 显示屏接口。ST77916 面板（360×360，QSPI 接口）。
  */
 #pragma once
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
@@ -13,18 +14,42 @@
 extern "C" {
 #endif
 
-/** 显示屏分辨率（1.5 寸 IPS，ST7789 系列的常见规格；到货后按实际屏修改）。 */
-#define DISPLAY_WIDTH 240
-#define DISPLAY_HEIGHT 240
+/** 显示屏分辨率（ST77916，360×360）。 */
+#define DISPLAY_WIDTH 360
+#define DISPLAY_HEIGHT 360
 
-/** 初始化显示屏（当前仅准备背光与复位脚，面板驱动待到货后接入）。 */
+/** 初始化显示屏：SPI 总线、面板驱动、背光。 */
 esp_err_t display_init(void);
 
-/** 开关背光。 */
+/** 开关背光（与板载 LED 共用同一路信号）。 */
 esp_err_t display_backlight_set(bool on);
 
-/** 刷一帧 RGB565 像素数据。面板驱动未接入时返回 ESP_ERR_NOT_SUPPORTED。 */
-esp_err_t display_draw(const uint16_t *pixels, size_t pixel_count);
+/**
+ * @brief 用纯色填充一个矩形区域。
+ *
+ * @param x,y 左上角坐标
+ * @param w,h 宽高（像素）
+ * @param color RGB565 颜色值
+ */
+esp_err_t display_fill_rect(int x, int y, int w, int h, uint16_t color);
+
+/** 用纯色填充整屏。 */
+esp_err_t display_fill_screen(uint16_t color);
+
+/**
+ * @brief 把一段像素数据画到屏幕上。
+ *
+ * @param x,y 左上角坐标
+ * @param w,h 宽高（像素）
+ * @param pixels 紧凑排列的 RGB565 像素，共 w×h 个
+ */
+esp_err_t display_draw_area(int x, int y, int w, int h, const uint16_t *pixels);
+
+/** 刷一张自检测试图（色条 + 棋盘格 + 灰阶），用于点亮验证。 */
+esp_err_t display_draw_test_pattern(void);
+
+/** 临时排查用：轮流尝试各种 QSPI 数据线排列，每种保持 4 秒并持续刷测试图。 */
+void display_start_dataline_search(void);
 
 #ifdef __cplusplus
 }

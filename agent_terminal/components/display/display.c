@@ -38,18 +38,23 @@ static void set_window(int nbytes, uint16_t x0, uint16_t x1, uint16_t y0, uint16
 
 /* 刷屏缓冲大小。
  *
- * 优先一次装下整屏（360 × 360 × 2B = 253KB），这样整屏只用一次
- * CASET/RASET + 一次 RAMWR 写完 —— 分块刷的话每块都要重设一次窗口，
- * 块与块的交界处会留下一条细横线（照片上表现为横贯全屏的暗线）。
- * 堆不够时退回 40 行一块（会有接缝，但至少能显示）。 */
-#define LCD_BLOCK_ROWS_FULL 360
-#define LCD_BLOCK_ROWS_FALLBACK 40
-#define LCD_BUF_PIXELS (DISPLAY_WIDTH * LCD_BLOCK_ROWS_FULL)
+ * ⚠️ 刷屏必须**一笔发完**（一次 tx_color 传完，中间不切成多笔 SPI 传输）。
+ * 原因：C5 的 SPI 单笔上限是 256KB，而 io 层按 `.max_transfer_sz` 切分每一笔；
+ * 每笔的边界处会错开 1 个像素 —— 累积起来就是"画面整体偏上 + 左边几条阶梯细线"。
+ *
+ * 整屏图 360×360×2B = 259200 字节 < 262143（硬件上限），**刚好能一笔发完**。
+ * 这块 253KB 的 SRAM 不常驻：刷屏时临时申请、刷完立刻释放，
+ * 所以平时堆是空的，WiFi / 音频都有地方放。
+ *
+ * 下面的 s_buf 只服务 fill_rect 这类小面积绘制（分块即可，错位看不出来）。
+ */
+#define LCD_BLOCK_ROWS 40
+#define LCD_BUF_PIXELS (DISPLAY_WIDTH * LCD_BLOCK_ROWS)
+#define LCD_IMG_PIXELS (DISPLAY_IMG_WIDTH * DISPLAY_IMG_HEIGHT)
 
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_io;
 static uint16_t *s_buf;
-static int s_block_rows = LCD_BLOCK_ROWS_FULL; /* 每次 draw_bitmap 刷多少行 */
 
 /* 临时排查：接口模式扫描。
  *
@@ -197,7 +202,7 @@ static esp_err_t flush_area(int x, int y, int w, int h, const uint16_t *src, uin
     }
 
     for (int row = 0; row < h;) {
-        int rows = (h - row > s_block_rows) ? s_block_rows : (h - row);
+        int rows = (h - row > LCD_BLOCK_ROWS) ? LCD_BLOCK_ROWS : (h - row);
         size_t pixels = (size_t)rows * w;
 
         if (src != NULL) {
@@ -335,9 +340,10 @@ static esp_err_t panel_setup_spi4(const wiring_t *w, uint8_t dc_pin, uint8_t mos
         .mosi_io_num = mosi_pin,
         .miso_io_num = miso_pin,
         .sclk_io_num = w->sck,
-        /* SPI 单笔传输保持 28.8KB（硬件 DMA 上限内）。整屏 253KB 会被这里切成
-       9 笔连续发送（CS 保持有效），窗口不重设，所以不会出现接缝。 */
-    .max_transfer_sz = DISPLAY_WIDTH * LCD_BLOCK_ROWS_FALLBACK * sizeof(uint16_t),
+        /* SPI 单笔上限：必须 ≥ 一次写完的字节数（360×360×2 = 259200），
+       否则 io 层会把它切成多笔，每笔边界错 1 像素，画面就偏。
+       C5 的硬件上限是 262143 字节，259200 刚好在限内。 */
+    .max_transfer_sz = DISPLAY_IMG_WIDTH * DISPLAY_IMG_HEIGHT * sizeof(uint16_t),
     };
     ESP_RETURN_ON_ERROR(spi_bus_initialize(LCD_HOST, &bus_cfg, SPI_DMA_CH_AUTO), TAG, "初始化 SPI 总线失败");
 
@@ -512,16 +518,11 @@ esp_err_t display_init(void)
 {
     ESP_RETURN_ON_FALSE(s_panel == NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏已初始化");
 
-    /* 优先一次装下整屏：整屏一笔写完，不留块接缝 */
+    /* 小面积绘制用的分块缓冲（40 行 / 28.8KB）。整屏图走临时缓冲，不常驻。 */
     s_buf = heap_caps_malloc((size_t)LCD_BUF_PIXELS * sizeof(uint16_t), MALLOC_CAP_INTERNAL);
-    if (s_buf == NULL) {
-        s_block_rows = LCD_BLOCK_ROWS_FALLBACK;
-        s_buf = heap_caps_malloc((size_t)DISPLAY_WIDTH * s_block_rows * sizeof(uint16_t), MALLOC_CAP_INTERNAL);
-        ESP_LOGW(TAG, "整屏缓冲分配失败，退回每块 %d 行刷（块交界处会有细横线）", s_block_rows);
-    }
     ESP_RETURN_ON_FALSE(s_buf != NULL, ESP_ERR_NO_MEM, TAG, "分配刷屏缓冲失败");
-    ESP_LOGI(TAG, "刷屏缓冲 %u 字节（每块 %d 行），剩余堆 %u",
-             (unsigned)(LCD_BUF_PIXELS * sizeof(uint16_t)), s_block_rows, (unsigned)esp_get_free_heap_size());
+    ESP_LOGI(TAG, "分块缓冲 %u 字节，剩余堆 %u",
+             (unsigned)(LCD_BUF_PIXELS * sizeof(uint16_t)), (unsigned)esp_get_free_heap_size());
 
     build_sweep_table();
     ESP_RETURN_ON_ERROR(panel_setup_qspi(&s_wiring_base, s_perm[0], &s_qspi_default), TAG, "面板初始化失败");
@@ -862,14 +863,34 @@ esp_err_t display_draw_area(int x, int y, int w, int h, const uint16_t *pixels)
 }
 
 /**
- * @brief 把内嵌的显示图刷到屏幕上。
+ * @brief 把内嵌的显示图刷到屏幕上（360×360，铺满整个圆屏）。
  *
- * 图片已预先转成 RGB565（320×320），存在 flash 的常量区里，逐块刷进去。
+ * 整屏图 259200 字节 < C5 的 SPI 单笔上限 262143，所以能**一笔发完**，
+ * 中间不会被切成多笔 —— 分笔会在每笔边界错 1 像素，画面就偏。
+ *
+ * 这 253KB 的 SRAM 不常驻：刷屏时临时申请，刷完立刻释放，
+ * 平时堆是空的，WiFi / 音频都有地方放。
+ * 图本体在 flash 的 .rodata 里，SPI 的 DMA 不能直接读 flash，必须先 memcpy 到 SRAM。
  */
 esp_err_t display_draw_image(void)
 {
     ESP_RETURN_ON_FALSE(s_panel != NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏未初始化");
-    return display_draw_area(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, s_display_img);
+
+    const size_t bytes = (size_t)LCD_IMG_PIXELS * sizeof(uint16_t);
+    uint16_t *full = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL);
+    if (full == NULL) {
+        /* 内存不够刷整屏（WiFi 起来后可能发生），保留上一帧画面 */
+        ESP_LOGW(TAG, "临时缓冲申请失败（要 %u 字节），跳过刷图", (unsigned)bytes);
+        return ESP_ERR_NO_MEM;
+    }
+
+    memcpy(full, s_display_img, bytes);
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(s_panel, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, full),
+                        TAG, "刷图片失败");
+    free(full);
+    ESP_LOGI(TAG, "整屏图刷完（%u 字节，一笔传输），剩余堆 %u",
+             (unsigned)bytes, (unsigned)esp_get_free_heap_size());
+    return ESP_OK;
 }
 
 esp_err_t display_draw_test_pattern(void)

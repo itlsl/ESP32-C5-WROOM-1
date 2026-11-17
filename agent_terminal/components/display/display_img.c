@@ -1,6 +1,6 @@
 /**
  * @file display_img.c
- * @brief 内嵌的显示图（RGB565，360×360）—— 小智 AI 官方 logo。
+ * @brief 内嵌的显示图（RGB565，360×360）—— 小智 AI 官方 logo，铺满整个圆屏。
  */
 #include "display_img.h"
 

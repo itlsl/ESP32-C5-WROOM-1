@@ -28,6 +28,9 @@
 
 static const char *TAG = "display";
 
+/* 设置面板地址窗口（CASET/RASET），见函数实现处的说明 */
+static void set_window(int nbytes, uint16_t x0, uint16_t x1, uint16_t y0, uint16_t y1);
+
 /* C5 上 SPI1_HOST 被 flash(MSPI) 占用，屏幕只能用 SPI2_HOST（即 FSPI） */
 #define LCD_HOST SPI2_HOST
 #define LCD_PCLK_HZ (10 * 1000 * 1000) /* 10MHz：FPC 走线较长，40MHz 四线 QSPI 信号完整性存疑 */
@@ -94,6 +97,16 @@ static uint8_t s_perm[24][4]; /* QSPI 数据线排列 */
 static int s_perm_count;
 static uint8_t s_spi4[12][2]; /* 4 线 SPI：{DC, MOSI} */
 static int s_spi4_count;
+
+/* 显示相关的 7 根信号线（网表 FPC3.4~FPC3.10），电气诊断按这个顺序遍历 */
+#define LCD_PIN_COUNT 7
+static const gpio_num_t s_lcd_pins[LCD_PIN_COUNT] = {
+    BSP_PIN_LCD_SCK, BSP_PIN_LCD_RST, BSP_PIN_LCD_CS,
+    BSP_PIN_LCD_D0, BSP_PIN_LCD_D1, BSP_PIN_LCD_D2, BSP_PIN_LCD_D3,
+};
+static const char *s_lcd_pin_names[LCD_PIN_COUNT] = {
+    "SCK", "RST", "CS", "D0", "D1", "D2", "D3",
+};
 
 static bool lcd_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
 {
@@ -232,6 +245,17 @@ static esp_err_t panel_create(const st77916_lcd_init_cmd_t *cmds, size_t cmds_si
 
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(s_panel), TAG, "复位面板失败");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "初始化面板失败");
+
+    /* 地址窗口与方向必须在 init 之后显式再设一遍。
+     *
+     * 放在初始化表里的 0x2A/0x2B 实测不生效 —— 之前刷四色横条时图案被压成
+     * 左侧细竖条加右侧一大片残留，就是窗口仍是上电默认值（240×320）、
+     * 列地址越界造成的。而 init 之后补发同样的命令，标尺图就完全正常了
+     * （正方框是正方形、十字与框边平行）。所以这里显式补发。 */
+    esp_lcd_panel_swap_xy(s_panel, true);
+    esp_lcd_panel_mirror(s_panel, false, false);
+    set_window(4, 0x0000, 0x013F, 0x0000, 0x013F);
+
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, true), TAG, "开显示失败");
 
     /* 驱动发完 DISPON 没有任何延时，面板需要时间才能真正开始显示。
@@ -356,6 +380,126 @@ static void log_lcd_pin_levels(void)
              gpio_get_level(BSP_PIN_LCD_D3));
 }
 
+/**
+ * @brief 逐根测 LCD 信号线的电气状态。
+ *
+ * 现象：驱动已把 RST 配成推挽输出并释放为高（GPIO_MODE_OUTPUT + gpio_set_level(1)），
+ * 但 gpio_get_level() 仍读到 0，说明 pad 上不是高电平。这里对每根线测三次：
+ *   A. 配成输出推挽并拉高 —— 看板子这边到底有没有把高电平送出去
+ *   B. 配成输入并打开内部上拉（~45K）—— 看能不能被上拉拉起来
+ *   C. 配成输入并打开内部下拉（~45K）—— 看有没有被外部顶起来
+ * 判读：
+ *   A=1            → 这根线是通的
+ *   A=0 且 B=1     → 不是硬短路，但 pad 被外部钳在低电位（面板未上电时 IO 钳位等）
+ *   A=0 且 B=0     → 对地有强下拉（短路到地，或存在 <~700Ω 的下拉电阻）
+ *   C=1            → 被外部上拉（这条线上挂了上拉电阻）
+ */
+static void lcd_pin_diag(void)
+{
+    ESP_LOGW(TAG, "===== LCD 信号线电气诊断 =====");
+    for (int i = 0; i < LCD_PIN_COUNT; i++) {
+        gpio_config_t out_cfg = {
+            .pin_bit_mask = 1ULL << s_lcd_pins[i],
+            .mode = GPIO_MODE_OUTPUT,
+        };
+        gpio_config(&out_cfg);
+        gpio_set_level(s_lcd_pins[i], 1);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        int hi = gpio_get_level(s_lcd_pins[i]);
+
+        gpio_config_t in_cfg = {
+            .pin_bit_mask = 1ULL << s_lcd_pins[i],
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_ENABLE,
+        };
+        gpio_config(&in_cfg);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        int pu = gpio_get_level(s_lcd_pins[i]);
+
+        gpio_config_t down_cfg = {
+            .pin_bit_mask = 1ULL << s_lcd_pins[i],
+            .mode = GPIO_MODE_INPUT,
+            .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        };
+        gpio_config(&down_cfg);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        int pd = gpio_get_level(s_lcd_pins[i]);
+
+        const char *verdict = (hi == 1) ? "通" : (pu == 1 ? "被钳在低(非硬短)" : "对地强下拉/短路");
+        ESP_LOGW(TAG, "  %-3s GPIO%-2d 输出高=%d 内部上拉=%d 内部下拉=%d  => %s",
+                 s_lcd_pin_names[i], s_lcd_pins[i], hi, pu, pd, verdict);
+
+        gpio_reset_pin(s_lcd_pins[i]);
+    }
+    ESP_LOGW(TAG, "===== 电气诊断结束 =====");
+}
+
+/**
+ * @brief 逐对检测信号线之间是否互短。
+ *
+ * 做法：A 配成弱驱动输出高，B 配成输入并打开内部下拉（~45K）。
+ *   B 读到 1 → A 与 B 之间有低阻通路（互短）
+ *   B 读到 0 → A 与 B 之间是断开的（正常）
+ * A 用最低驱动能力，即使真的互短，电流也只有 mA 级，不会伤到引脚。
+ */
+static void lcd_pin_cross_test(void)
+{
+    ESP_LOGW(TAG, "----- 线间互短检测（21 对）-----");
+    for (int a = 0; a < LCD_PIN_COUNT; a++) {
+        for (int b = 0; b < LCD_PIN_COUNT; b++) {
+            if (a == b) {
+                continue;
+            }
+            gpio_config_t out_cfg = {
+                .pin_bit_mask = 1ULL << s_lcd_pins[a],
+                .mode = GPIO_MODE_OUTPUT,
+            };
+            gpio_config(&out_cfg);
+            gpio_set_drive_capability(s_lcd_pins[a], GPIO_DRIVE_CAP_0);
+            gpio_set_level(s_lcd_pins[a], 1);
+            vTaskDelay(pdMS_TO_TICKS(2));
+
+            gpio_config_t in_cfg = {
+                .pin_bit_mask = 1ULL << s_lcd_pins[b],
+                .mode = GPIO_MODE_INPUT,
+                .pull_down_en = GPIO_PULLDOWN_ENABLE,
+            };
+            gpio_config(&in_cfg);
+            vTaskDelay(pdMS_TO_TICKS(2));
+            int lvl = gpio_get_level(s_lcd_pins[b]);
+            if (lvl == 1) {
+                ESP_LOGW(TAG, "  !! %s 与 %s 之间互短", s_lcd_pin_names[a], s_lcd_pin_names[b]);
+            }
+
+            gpio_reset_pin(s_lcd_pins[a]);
+            gpio_reset_pin(s_lcd_pins[b]);
+        }
+    }
+    ESP_LOGW(TAG, "----- 线间互短检测结束（没打印 !! 即无互短）-----");
+}
+
+/**
+ * @brief 电气诊断循环任务：每几秒重跑一次，方便边动硬件边看变化。
+ *
+ * 每轮：拆掉面板把 GPIO 交回 GPIO 控制器 → 测对地 / 测线间互短 →
+ * 重建面板并刷测试图。插拔排线、按压 FPC 座时不用复位就能看到读数变化。
+ */
+static void pin_diag_task(void *arg)
+{
+    (void)arg;
+
+    while (true) {
+        panel_teardown();
+        lcd_pin_diag();
+        lcd_pin_cross_test();
+
+        if (panel_setup_qspi(&s_wiring_base, s_perm[0], &s_qspi_default) == ESP_OK) {
+            display_draw_test_pattern();
+        }
+        vTaskDelay(pdMS_TO_TICKS(3000));
+    }
+}
+
 esp_err_t display_init(void)
 {
     ESP_RETURN_ON_FALSE(s_panel == NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏已初始化");
@@ -369,6 +513,22 @@ esp_err_t display_init(void)
     /* 这里不点亮背光：WiFi 发射的瞬间电流最大，此时再叠背光负载会把 3.3V 拉低触发棕断复位。
        由 app_main 在 net_start() 之后再开。 */
     ESP_LOGI(TAG, "ST77916 %dx%d 初始化完成（QSPI，%dMHz）", DISPLAY_WIDTH, DISPLAY_HEIGHT, LCD_PCLK_HZ / 1000000);
+
+    /* 读回关键寄存器，确认面板真的收到了我们设的参数
+       （0x36=MADCTL 应为 0x00，0x3A=COLMOD 应为 0x55，0x2A/0x2B 应为 0x00,0x00,0x01,0x67） */
+    probe_register(0x36, true);
+    probe_register(0x3A, true);
+    {
+        uint8_t win[4] = {0, 0, 0, 0};
+        int cmd = (0x0B << 24) | (0x2A << 8);
+        esp_err_t err = esp_lcd_panel_io_rx_param(s_io, cmd, win, 4);
+        if (err == ESP_OK) {
+            ESP_LOGW(TAG, "读回 0x2A(CASET) = %02X %02X %02X %02X", win[0], win[1], win[2], win[3]);
+        } else {
+            ESP_LOGW(TAG, "读回 0x2A(CASET) 失败: %s", esp_err_to_name(err));
+        }
+    }
+
     return ESP_OK;
 }
 
@@ -510,6 +670,162 @@ void display_start_interface_sweep(void)
     xTaskCreate(interface_sweep_task, "sweep", 4096, NULL, 3, NULL);
 }
 
+/**
+ * @brief 启动电气诊断循环任务：周期性重测各信号线对地 / 线间是否短路。
+ *
+ * 配合硬件操作使用：一边用镊子按压 FPC 座各脚、插拔排线，一边看串口日志，
+ * 读数变化会立刻反映出来，不需要复位板子。
+ */
+esp_err_t display_start_pin_diag(void)
+{
+    return xTaskCreate(pin_diag_task, "pindiag", 4096, NULL, 3, NULL) == pdPASS
+               ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+static void orientation_scan_task(void *arg);
+
+/**
+ * @brief 启动方向组合扫描任务：轮流试 8 种 MADCTL 组合，每种停 4 秒。
+ *
+ * 配合录像使用：对着屏幕录一遍，从日志里对应的时间点就能对上是哪一档。
+ */
+esp_err_t display_start_orientation_scan(void)
+{
+    return xTaskCreate(orientation_scan_task, "orient", 4096, NULL, 3, NULL) == pdPASS
+               ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+
+/**
+ * @brief 设置面板的地址窗口（CASET/RASET）。
+ *
+ * @param nbytes 参数个数：ST77916 不同版本对这两个寄存器的参数长度不一样
+ *               （4 字节 = {start_hi,start_lo,end_hi,end_lo}，
+ *                3 字节 = {start_hi,start_lo,end_lo}），所以两种都要试。
+ */
+static void set_window(int nbytes, uint16_t x0, uint16_t x1, uint16_t y0, uint16_t y1)
+{
+    uint8_t buf[4];
+    int len;
+
+    if (nbytes == 3) {
+        buf[0] = x0 >> 8;
+        buf[1] = x0 & 0xFF;
+        buf[2] = x1 & 0xFF;
+        len = 3;
+    } else {
+        buf[0] = x0 >> 8;
+        buf[1] = x0 & 0xFF;
+        buf[2] = x1 >> 8;
+        buf[3] = x1 & 0xFF;
+        len = 4;
+    }
+    esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x2A << 8), buf, len);
+    esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x2B << 8), buf, len);
+}
+
+/**
+ * @brief 画一张标尺图：判断坐标轴比例、方向、偏移。
+ *
+ *   白底
+ *   中央一个 120×120 的黑边框正方形 —— 正方形在屏上是不是正方形，
+ *        一眼就知道行/列的缩放比对不对（这是判断窗口设对没的关键）
+ *   正方形内一条水平细线、一条竖直细线 —— 与正方形边平行即为方向正确
+ *   上中黑块 / 左中黑块 —— 判断上下、左右有没有翻转
+ *   上中黑块正下方竖排 level 个小点 —— 标出当前是第几档
+ */
+static esp_err_t draw_orientation_chart(int level)
+{
+    ESP_RETURN_ON_FALSE(s_panel != NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏未初始化");
+
+    ESP_RETURN_ON_ERROR(display_fill_screen(0xFFFF), TAG, "填充底色失败");
+
+    const int c = 160;  /* 图案中心：取 320 窗口的中心，保证在窄窗口里也完整 */
+    const int m = 28;   /* 中点标记边长 */
+    const int k = m / 2;
+    const int s = 60;   /* 正方形半边长 */
+
+    /* 中央正方形边框（12 像素粗）*/
+    ESP_RETURN_ON_ERROR(display_fill_rect(c - s, c - s, 2 * s, 12, 0x0000), TAG, "方框失败");
+    ESP_RETURN_ON_ERROR(display_fill_rect(c - s, c + s - 12, 2 * s, 12, 0x0000), TAG, "方框失败");
+    ESP_RETURN_ON_ERROR(display_fill_rect(c - s, c - s, 12, 2 * s, 0x0000), TAG, "方框失败");
+    ESP_RETURN_ON_ERROR(display_fill_rect(c + s - 12, c - s, 12, 2 * s, 0x0000), TAG, "方框失败");
+
+    /* 方框内的十字：横线 + 竖线 */
+    ESP_RETURN_ON_ERROR(display_fill_rect(c - s + 16, c - 3, 2 * s - 32, 6, 0x0000), TAG, "横线失败");
+    ESP_RETURN_ON_ERROR(display_fill_rect(c - 3, c - s + 16, 6, 2 * s - 32, 0x0000), TAG, "竖线失败");
+
+    /* 上中黑块 / 左中黑块 */
+    ESP_RETURN_ON_ERROR(display_fill_rect(c - k, 0, m, m, 0x0000), TAG, "标记失败");
+    ESP_RETURN_ON_ERROR(display_fill_rect(0, c - k, m, m, 0x0000), TAG, "标记失败");
+
+    /* 上中黑块正下方竖排 level 个点标出档位（圆形屏四角不可见，只能放这儿）*/
+    for (int i = 0; i < level; i++) {
+        ESP_RETURN_ON_ERROR(display_fill_rect(c - 4, 40 + i * 10, 8, 8, 0x0000), TAG, "档位标记失败");
+    }
+
+    return ESP_OK;
+}
+
+/**
+ * @brief 画一个 L 形探针：直角位置 + 两臂朝向在 8 种方向变换下各不相同，一眼可辨。
+ *
+ *   横臂：从 (60,60) 向右到 (300,60)   —— 长臂
+ *   竖臂：从 (60,60) 向下到 (60,220)   —— 短臂
+ *   正中 (180,150) 往下竖排 level 个黑点 = 档位号
+ *
+ * 8 种变换下 L 形的形态：
+ *   恒等/转置      直角在左上
+ *   水平镜像/转置+水平  直角在右上
+ *   垂直镜像/转置+垂直  直角在左下
+ *   180°/转置+180  直角在右下
+ */
+static esp_err_t draw_l_shape_chart(int level)
+{
+    ESP_RETURN_ON_FALSE(s_panel != NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏未初始化");
+
+    ESP_RETURN_ON_ERROR(display_fill_screen(0xFFFF), TAG, "填充底色失败");
+
+    const int t = 16; /* 线宽 */
+    ESP_RETURN_ON_ERROR(display_fill_rect(60, 60, 240, t, 0x0000), TAG, "横臂失败");
+    ESP_RETURN_ON_ERROR(display_fill_rect(60, 60, t, 160, 0x0000), TAG, "竖臂失败");
+
+    for (int i = 0; i < level; i++) {
+        ESP_RETURN_ON_ERROR(display_fill_rect(175, 150 + i * 12, 10, 10, 0x0000), TAG, "档位点失败");
+    }
+    return ESP_OK;
+}
+
+/**
+ * @brief 窗口垂直偏移扫描：4 个候选，每种停 5 秒。
+ *
+ * 方向已经定死为 MV=0 MX=0 MY=0（照片里棋盘格是正的、排列正常）。
+ * 剩下的疑点是画面的斜切 —— 那是因为面板显存行宽只有 320，我们按 360 写时
+ * 列地址越界回绕、每行错位。改成 320 宽之后斜切应该消失，
+ * 但圆形显示区在 480 行的显存里处于哪一段还不知道，所以扫一下 RASET 起点。
+ */
+static void orientation_scan_task(void *arg)
+{
+    (void)arg;
+
+    static const uint16_t y_offsets[] = {0x0000, 0x0040, 0x0080, 0x00C0};
+
+    while (true) {
+        for (int i = 0; i < (int)(sizeof(y_offsets) / sizeof(y_offsets[0])); i++) {
+            esp_lcd_panel_swap_xy(s_panel, false);
+            esp_lcd_panel_mirror(s_panel, false, false);
+            set_window(4, 0x0000, 0x013F, y_offsets[i], y_offsets[i] + 0x013F);
+
+            ESP_LOGW(TAG, ">>> %d/4 窗口 320x320 y0=0x%04X", i, y_offsets[i]);
+            display_draw_test_pattern();
+            for (int k = 0; k < i; k++) {
+                display_fill_rect(176, 20 + k * 12, 10, 10, 0x0000);
+            }
+            vTaskDelay(pdMS_TO_TICKS(5000));
+        }
+        ESP_LOGW(TAG, "===== 一轮扫描结束 =====");
+    }
+}
 
 esp_err_t display_fill_rect(int x, int y, int w, int h, uint16_t color)
 {
@@ -556,12 +872,30 @@ esp_err_t display_draw_test_pattern(void)
                             TAG, "刷棋盘格失败");
     }
 
-    /* 下段：9 级灰阶 */
-    for (int i = 0; i < 9; i++) {
-        uint16_t g = (uint16_t)(i * 7);
+    /* 下段：8 级灰阶 */
+    for (int i = 0; i < 8; i++) {
+        uint16_t g = (uint16_t)(i * 8);
         uint16_t color = (uint16_t)(g | (g << 5) | (g << 10));
         ESP_RETURN_ON_ERROR(display_fill_rect(0, quarter * 3 + i * 10, DISPLAY_WIDTH, 10, color),
                             TAG, "刷灰阶失败");
+    }
+
+    /* 四个不同颜色、位置明确的实心块，用来判断画面方向和颜色顺序。
+       位置都放在圆形可见区内（距圆心 < 150 屏像素）：
+       上偏左=红 上偏右=绿 左中=蓝 下中=黄 */
+    const int mark = 26;
+    const struct {
+        int x, y;
+        uint16_t color;
+    } marks[] = {
+        {75, 45, 0xF800},                        /* 上偏左：红 */
+        {219, 45, 0x07E0},                       /* 上偏右：绿 */
+        {22, 147, 0x001F},                       /* 左中：蓝 */
+        {147, 249, 0xFFE0},                      /* 下中：黄 */
+    };
+    for (unsigned i = 0; i < sizeof(marks) / sizeof(marks[0]); i++) {
+        ESP_RETURN_ON_ERROR(display_fill_rect(marks[i].x, marks[i].y, mark, mark, marks[i].color),
+                            TAG, "刷标记失败");
     }
 
     ESP_LOGI(TAG, "测试图刷完");

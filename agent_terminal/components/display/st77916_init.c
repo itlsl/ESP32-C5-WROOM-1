@@ -199,6 +199,11 @@ const st77916_lcd_init_cmd_t st77916_init_cmds[] = {
     {0x21, NULL, 0, 0},
     {0x11, NULL, 0, 0},
     {0x00, NULL, 0, 120},
+    /* 地址窗口：ST77916 上电默认是 240×320。面板是 360×360，不显式设窗口的话
+       按 360 列写显存时列地址越界，后面的像素写不进去（表现为画面只剩零头几列）。
+       0x0167 = 359，列/行范围都设成 0~359，正好覆盖整屏。 */
+    {0x2A, (uint8_t []){0x00, 0x00, 0x01, 0x67}, 4, 0}, /* CASET 列地址 */
+    {0x2B, (uint8_t []){0x00, 0x00, 0x01, 0x67}, 4, 0}, /* RASET 行地址 */
 };
 
 const size_t st77916_init_cmds_size = sizeof(st77916_init_cmds) / sizeof(st77916_init_cmds[0]);

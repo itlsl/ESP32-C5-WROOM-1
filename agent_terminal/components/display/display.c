@@ -14,6 +14,7 @@
 
 #include "bsp.h"
 #include "bsp_pins.h"
+#include "display_img.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
@@ -35,13 +36,20 @@ static void set_window(int nbytes, uint16_t x0, uint16_t x1, uint16_t y0, uint16
 #define LCD_HOST SPI2_HOST
 #define LCD_PCLK_HZ (10 * 1000 * 1000) /* 10MHz：FPC 走线较长，40MHz 四线 QSPI 信号完整性存疑 */
 
-/* 每块 40 行：360 × 40 × 2B = 28.8KB */
-#define LCD_BLOCK_ROWS 40
-#define LCD_BUF_PIXELS (DISPLAY_WIDTH * LCD_BLOCK_ROWS)
+/* 刷屏缓冲大小。
+ *
+ * 优先一次装下整屏（360 × 360 × 2B = 253KB），这样整屏只用一次
+ * CASET/RASET + 一次 RAMWR 写完 —— 分块刷的话每块都要重设一次窗口，
+ * 块与块的交界处会留下一条细横线（照片上表现为横贯全屏的暗线）。
+ * 堆不够时退回 40 行一块（会有接缝，但至少能显示）。 */
+#define LCD_BLOCK_ROWS_FULL 360
+#define LCD_BLOCK_ROWS_FALLBACK 40
+#define LCD_BUF_PIXELS (DISPLAY_WIDTH * LCD_BLOCK_ROWS_FULL)
 
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_io;
 static uint16_t *s_buf;
+static int s_block_rows = LCD_BLOCK_ROWS_FULL; /* 每次 draw_bitmap 刷多少行 */
 
 /* 临时排查：接口模式扫描。
  *
@@ -189,7 +197,7 @@ static esp_err_t flush_area(int x, int y, int w, int h, const uint16_t *src, uin
     }
 
     for (int row = 0; row < h;) {
-        int rows = (h - row > LCD_BLOCK_ROWS) ? LCD_BLOCK_ROWS : (h - row);
+        int rows = (h - row > s_block_rows) ? s_block_rows : (h - row);
         size_t pixels = (size_t)rows * w;
 
         if (src != NULL) {
@@ -246,15 +254,13 @@ static esp_err_t panel_create(const st77916_lcd_init_cmd_t *cmds, size_t cmds_si
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(s_panel), TAG, "复位面板失败");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "初始化面板失败");
 
-    /* 地址窗口与方向必须在 init 之后显式再设一遍。
+    /* 方向：屏厂官方序列不含 0x36(MADCTL)，面板上电默认就是 0x00
+     * （MV=0、不镜像、RGB 顺序）。所以这里**不能**再调 swap_xy()/mirror() ——
+     * 一调就把方向拧歪（之前设 swap_xy(true) 导致 0x36 = 0x20，画面转了 90°）。
      *
-     * 放在初始化表里的 0x2A/0x2B 实测不生效 —— 之前刷四色横条时图案被压成
-     * 左侧细竖条加右侧一大片残留，就是窗口仍是上电默认值（240×320）、
-     * 列地址越界造成的。而 init 之后补发同样的命令，标尺图就完全正常了
-     * （正方框是正方形、十字与框边平行）。所以这里显式补发。 */
-    esp_lcd_panel_swap_xy(s_panel, true);
-    esp_lcd_panel_mirror(s_panel, false, false);
-    set_window(4, 0x0000, 0x013F, 0x0000, 0x013F);
+     * 地址窗口：官方序列也没给 0x2A/0x2B，面板上电默认窗口不是整屏。
+     * init 之后显式补发 0~359，正好覆盖 360×360 全屏。 */
+    set_window(4, 0x0000, 0x0167, 0x0000, 0x0167);
 
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, true), TAG, "开显示失败");
 
@@ -329,7 +335,9 @@ static esp_err_t panel_setup_spi4(const wiring_t *w, uint8_t dc_pin, uint8_t mos
         .mosi_io_num = mosi_pin,
         .miso_io_num = miso_pin,
         .sclk_io_num = w->sck,
-        .max_transfer_sz = LCD_BUF_PIXELS * sizeof(uint16_t),
+        /* SPI 单笔传输保持 28.8KB（硬件 DMA 上限内）。整屏 253KB 会被这里切成
+       9 笔连续发送（CS 保持有效），窗口不重设，所以不会出现接缝。 */
+    .max_transfer_sz = DISPLAY_WIDTH * LCD_BLOCK_ROWS_FALLBACK * sizeof(uint16_t),
     };
     ESP_RETURN_ON_ERROR(spi_bus_initialize(LCD_HOST, &bus_cfg, SPI_DMA_CH_AUTO), TAG, "初始化 SPI 总线失败");
 
@@ -339,7 +347,7 @@ static esp_err_t panel_setup_spi4(const wiring_t *w, uint8_t dc_pin, uint8_t mos
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &io_cfg, &s_io),
                         TAG, "创建面板 IO 失败");
 
-    return panel_create(st77916_init_cmds_spi4, st77916_init_cmds_spi4_size, false, w->rst);
+    return panel_create(st77916_init_cmds, st77916_init_cmds_size, false, w->rst);
 }
 
 
@@ -504,8 +512,16 @@ esp_err_t display_init(void)
 {
     ESP_RETURN_ON_FALSE(s_panel == NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏已初始化");
 
-    s_buf = heap_caps_malloc(LCD_BUF_PIXELS * sizeof(uint16_t), MALLOC_CAP_INTERNAL);
+    /* 优先一次装下整屏：整屏一笔写完，不留块接缝 */
+    s_buf = heap_caps_malloc((size_t)LCD_BUF_PIXELS * sizeof(uint16_t), MALLOC_CAP_INTERNAL);
+    if (s_buf == NULL) {
+        s_block_rows = LCD_BLOCK_ROWS_FALLBACK;
+        s_buf = heap_caps_malloc((size_t)DISPLAY_WIDTH * s_block_rows * sizeof(uint16_t), MALLOC_CAP_INTERNAL);
+        ESP_LOGW(TAG, "整屏缓冲分配失败，退回每块 %d 行刷（块交界处会有细横线）", s_block_rows);
+    }
     ESP_RETURN_ON_FALSE(s_buf != NULL, ESP_ERR_NO_MEM, TAG, "分配刷屏缓冲失败");
+    ESP_LOGI(TAG, "刷屏缓冲 %u 字节（每块 %d 行），剩余堆 %u",
+             (unsigned)(LCD_BUF_PIXELS * sizeof(uint16_t)), s_block_rows, (unsigned)esp_get_free_heap_size());
 
     build_sweep_table();
     ESP_RETURN_ON_ERROR(panel_setup_qspi(&s_wiring_base, s_perm[0], &s_qspi_default), TAG, "面板初始化失败");
@@ -843,6 +859,17 @@ esp_err_t display_draw_area(int x, int y, int w, int h, const uint16_t *pixels)
     ESP_RETURN_ON_FALSE(s_panel != NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏未初始化");
     ESP_RETURN_ON_FALSE(pixels != NULL, ESP_ERR_INVALID_ARG, TAG, "像素数据为空");
     return flush_area(x, y, w, h, pixels, 0);
+}
+
+/**
+ * @brief 把内嵌的显示图刷到屏幕上。
+ *
+ * 图片已预先转成 RGB565（320×320），存在 flash 的常量区里，逐块刷进去。
+ */
+esp_err_t display_draw_image(void)
+{
+    ESP_RETURN_ON_FALSE(s_panel != NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏未初始化");
+    return display_draw_area(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, s_display_img);
 }
 
 esp_err_t display_draw_test_pattern(void)

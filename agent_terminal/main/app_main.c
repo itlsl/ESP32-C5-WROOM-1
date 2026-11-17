@@ -26,10 +26,7 @@ void app_main(void)
 
     /* 显示屏：排在音频之前，先把屏幕通路验证掉 */
     if (display_init() == ESP_OK) {
-        /* 临时：扫描 8 种 MADCTL 方向组合，每种停 4 秒并刷测试图。
-           测试图带四个不同颜色、位置明确的标记块（上偏左红 上偏右绿 左中蓝 下中黄），
-           配合档位号黑点，一次定出方向与镜像。 */
-        ESP_ERROR_CHECK(display_start_orientation_scan());
+        ESP_ERROR_CHECK(display_draw_image());
     } else {
         ESP_LOGE(TAG, "显示屏初始化失败，继续启动以便观察日志");
     }

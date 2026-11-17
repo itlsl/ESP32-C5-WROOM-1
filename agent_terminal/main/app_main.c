@@ -26,7 +26,7 @@ void app_main(void)
 
     /* 显示屏：排在音频之前，先把屏幕通路验证掉 */
     if (display_init() == ESP_OK) {
-        display_start_dataline_search(); /* 临时：数据线排列搜索 */
+        display_start_interface_sweep(); /* 临时：接口模式扫描 */
     } else {
         ESP_LOGE(TAG, "显示屏初始化失败，继续启动以便观察日志");
     }
@@ -38,12 +38,16 @@ void app_main(void)
     ESP_ERROR_CHECK(sensor_init());
     ESP_ERROR_CHECK(relay_init());
 
-    /* 网络与智能体链路 */
-    ESP_ERROR_CHECK(net_init());
-    ESP_ERROR_CHECK(net_start());
+    /* 网络与智能体链路
+     * 临时：WiFi 整个不启。net_init() 内部就调了 esp_wifi_start()，
+     * 射频校准（phy_init）的电流尖峰会把 3.3V 轨拉塌 → 棕断复位
+     * → USB 重新枚举 → 串口反复掉线。排查显示问题期间先整个跳过，等换好供电再放开。 */
+    // ESP_ERROR_CHECK(net_init());
+    // ESP_ERROR_CHECK(net_start());
 
-    /* 背光放到 WiFi 起来之后再点：WiFi 发射瞬间电流最大，背光负载叠上去会触发棕断复位 */
-    ESP_ERROR_CHECK(display_backlight_set(true));
+    /* 背光：临时全关。R15 短接成 0Ω 后背光是 200~300mA 无阻流负载，
+     * 与 WiFi 尖峰叠加会再次压塌 3.3V 轨。排查显示问题期间先不点。 */
+    // ESP_ERROR_CHECK(display_backlight_set(true));
 
     /* 应用状态机 */
     ESP_ERROR_CHECK(app_init());
@@ -52,14 +56,14 @@ void app_main(void)
 
     /* 临时：背光 PWM 自检 —— 逐档点亮 5% → 10% → 默认占空比，扫 3 轮，最后停在默认占空比。
        只在安全占空比范围内扫：R15 短接成 0Ω 后，100% 占空比是持续 200~300mA，会烧背光。 */
-    static const uint8_t duties[] = {5, 10, BSP_BACKLIGHT_DEFAULT_DUTY};
-    for (int round = 0; round < 3; round++) {
-        for (int i = 0; i < 3; i++) {
-            ESP_ERROR_CHECK(bsp_backlight_set_duty(duties[i]));
-            vTaskDelay(pdMS_TO_TICKS(600));
-        }
-    }
-    ESP_ERROR_CHECK(bsp_backlight_set_duty(BSP_BACKLIGHT_DEFAULT_DUTY));
+    // static const uint8_t duties[] = {5, 10, BSP_BACKLIGHT_DEFAULT_DUTY};
+    // for (int round = 0; round < 3; round++) {
+    //     for (int i = 0; i < 3; i++) {
+    //         ESP_ERROR_CHECK(bsp_backlight_set_duty(duties[i]));
+    //         vTaskDelay(pdMS_TO_TICKS(600));
+    //     }
+    // }
+    // ESP_ERROR_CHECK(bsp_backlight_set_duty(BSP_BACKLIGHT_DEFAULT_DUTY));
 
     ESP_LOGI(TAG, "==== 初始化完成 ====");
 }

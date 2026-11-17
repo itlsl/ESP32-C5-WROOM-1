@@ -48,8 +48,8 @@ esp_err_t display_draw_area(int x, int y, int w, int h, const uint16_t *pixels);
 /** 刷一张自检测试图（色条 + 棋盘格 + 灰阶），用于点亮验证。 */
 esp_err_t display_draw_test_pattern(void);
 
-/** 临时排查用：轮流尝试各种 QSPI 数据线排列，每种保持 4 秒并持续刷测试图。 */
-void display_start_dataline_search(void);
+/** 临时排查用：轮流尝试各种接口接法（QSPI 排列 / 4 线 SPI），每种保持几秒并刷测试图。 */
+void display_start_interface_sweep(void);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,497 @@
+/**
+ * @file ui_draw.c
+ * @brief 圆形屏幕仪表盘的合成。
+ *
+ * 布局按开发者画的构图（圆形屏幕界面构图.png）：
+ *
+ *        ┌──────────────┐
+ *        │  1  网络/IP  │
+ *   ┌────┴──────┬───────┴────┐
+ *   │ 2 小智logo │  3 实时温度 │
+ *   ├───────────┼─────────────┤
+ *   │ 4 继电器1 │  5 继电器2  │
+ *   └───────────┴─────────────┘
+ *
+ * 风格：深色渐变底 + 两处柔光 + 细体大字 + 宽字距小标签 + 极淡分隔线，
+ * 所有像素最后按圆裁剪，圆外填黑。
+ */
+#include "ui_draw.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "display.h"
+#include "display_img.h"
+#include "ui_font.h"
+
+#define FB_W DISPLAY_WIDTH
+#define FB_H DISPLAY_HEIGHT
+
+/* 圆心取 179.5：360 像素的方阵内切圆，圆外一圈是黑边 */
+#define FB_CX 179.5f
+#define FB_CY 179.5f
+#define FB_R 180.0f
+
+/* 分区线 */
+#define SEP_Y1 95  /* 上区 / 中区 */
+#define SEP_Y2 270 /* 中区 / 下区 */
+#define SEP_X 180 /* 左 / 右 */
+
+/* 24 位颜色转 RGB565 */
+#define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
+
+/* 配色：接近 Apple 深色界面的做法 —— 底色近黑、只有一种强调色 */
+#define C_BG_TOP RGB565(13, 17, 23)
+#define C_BG_BOTTOM RGB565(4, 6, 10)
+#define C_TEXT RGB565(245, 246, 248)
+#define C_TEXT2 RGB565(142, 147, 157)
+#define C_TEXT3 RGB565(84, 90, 100)
+#define C_BLUE RGB565(10, 132, 255)
+#define C_AMBER RGB565(255, 159, 10)
+#define C_GREEN RGB565(48, 209, 88)
+#define C_OFF RGB565(72, 74, 80)
+#define C_TRACK RGB565(28, 33, 42)
+
+/* ---------------------------------------------------------------- 混色 */
+
+static inline uint8_t r5(uint16_t c) { return (uint8_t)((c >> 11) & 0x1F); }
+static inline uint8_t g6(uint16_t c) { return (uint8_t)((c >> 5) & 0x3F); }
+static inline uint8_t b5(uint16_t c) { return (uint8_t)(c & 0x1F); }
+
+/**
+ * @brief 8 位通道混色（a=255 全取 src，a=0 全留 dst）。
+ *
+ * 用 (v + 128 + (v >> 8)) >> 8 代替除 255 —— C5 没有 FPU，
+ * 逐像素的除法/浮点在这里非常慢，这一层每帧要跑几十万次。
+ */
+static inline uint8_t mix8(uint8_t dst, uint8_t src, uint32_t a)
+{
+    uint32_t v = (uint32_t)src * a + (uint32_t)dst * (255 - a);
+    return (uint8_t)((v + 128 + (v >> 8)) >> 8);
+}
+
+/**
+ * @brief 把 src 按 alpha（0~255）混到 fb 的一个像素上。
+ *
+ * RGB565 没有 alpha 通道，只能在 8 位空间里混：拆成 5/6/5 位再插值。
+ */
+static void fb_blend(uint16_t *fb, int x, int y, uint16_t src, uint8_t alpha)
+{
+    if (alpha == 0 || x < 0 || x >= FB_W || y < 0 || y >= FB_H) {
+        return;
+    }
+    uint16_t *p = &fb[y * FB_W + x];
+    if (alpha >= 255) {
+        *p = src;
+        return;
+    }
+    uint8_t nr = mix8((uint8_t)(r5(*p) * 8), (uint8_t)(r5(src) * 8), alpha);
+    uint8_t ng = mix8((uint8_t)(g6(*p) * 4), (uint8_t)(g6(src) * 4), alpha);
+    uint8_t nb = mix8((uint8_t)(b5(*p) * 8), (uint8_t)(b5(src) * 8), alpha);
+    *p = RGB565(nr >> 3, ng >> 2, nb >> 3);
+}
+
+/** 两个 RGB565 之间线性插值。 */
+static uint16_t color_mix(uint16_t a, uint16_t b, uint32_t t)
+{
+    uint8_t nr = mix8((uint8_t)(r5(a) * 8), (uint8_t)(r5(b) * 8), t);
+    uint8_t ng = mix8((uint8_t)(g6(a) * 4), (uint8_t)(g6(b) * 4), t);
+    uint8_t nb = mix8((uint8_t)(b5(a) * 8), (uint8_t)(b5(b) * 8), t);
+    return RGB565(nr >> 3, ng >> 2, nb >> 3);
+}
+
+static inline void fb_put(uint16_t *fb, int x, int y, uint16_t c)
+{
+    if (x >= 0 && x < FB_W && y >= 0 && y < FB_H) {
+        fb[y * FB_W + x] = c;
+    }
+}
+
+/* ---------------------------------------------------------------- 形状 */
+
+/** 圆在第 y 行的半弦长（水平方向从圆心算起的最大距离）。 */
+static int chord_half(int y)
+{
+    float dy = (float)y - FB_CY;
+    float d = FB_R * FB_R - dy * dy;
+    if (d <= 0.0f) {
+        return 0;
+    }
+    return (int)sqrtf(d);
+}
+
+/** 整数平方根（牛顿迭代，够用即可）。 */
+static int isqrt(int v)
+{
+    if (v <= 0) {
+        return 0;
+    }
+    int r = v;
+    int x = (r + 1) / 2;
+    while (x < r) {
+        r = x;
+        x = (r + v / r) / 2;
+    }
+    return r;
+}
+
+/**
+ * @brief 圆角矩形（带抗锯齿边缘）。
+ *
+ * 用有符号距离算覆盖率：像素到圆角边界的距离 < 0.5 的部分算实。
+ */
+static void fb_round_rect(uint16_t *fb, int x0, int y0, int w, int h, int r, uint16_t color, uint8_t alpha)
+{
+    int x1 = x0 + w - 1;
+    int y1 = y0 + h - 1;
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            int dx = 0;
+            int dy = 0;
+            if (x < x0 + r) {
+                dx = x0 + r - x;
+            } else if (x > x1 - r) {
+                dx = x - (x1 - r);
+            }
+            if (y < y0 + r) {
+                dy = y0 + r - y;
+            } else if (y > y1 - r) {
+                dy = y - (y1 - r);
+            }
+            int d2 = dx * dx + dy * dy;
+            int rr = r * r;
+            if (d2 >= rr) {
+                /* 角外：按到圆心的距离做一次简单过渡 */
+                int dist = isqrt(d2) - r;
+                if (dist >= 1) {
+                    continue;
+                }
+            }
+            fb_blend(fb, x, y, color, alpha);
+        }
+    }
+}
+
+/**
+ * @brief 柔光：在 (cx,cy) 周围画一团半径平方衰减的光。
+ */
+static void fb_glow(uint16_t *fb, int cx, int cy, int r, uint16_t color, uint8_t peak)
+{
+    int r2 = r * r;
+    uint32_t r4 = (uint32_t)r2 * r2;
+    for (int y = cy - r; y <= cy + r; y++) {
+        int dy = y - cy;
+        for (int x = cx - r; x <= cx + r; x++) {
+            int dx = x - cx;
+            int d2 = dx * dx + dy * dy;
+            if (d2 >= r2) {
+                continue;
+            }
+            /* 衰减 = (1 - d²/r²)² = (r² - d²)² / r⁴ */
+            uint32_t t = (uint32_t)(r2 - d2);
+            uint32_t ratio = (t * t) / r4;
+            fb_blend(fb, x, y, color, (uint8_t)(peak * ratio));
+        }
+    }
+}
+
+/** 圆环（用于 logo 描边与屏幕内缘）。 */
+static void fb_ring(uint16_t *fb, float cx, float cy, float r, uint16_t color, uint8_t alpha, float thick)
+{
+    /* 逐行求圆与该行的交点（经典描边圆）：每行只算一次平方根，
+     * 比逐像素算距离快两个数量级 —— C5 没有 FPU，浮点很贵。 */
+    int r2 = (int)(r * r);
+    int t = (int)thick;
+    for (int y = (int)(cy - r - thick); y <= (int)(cy + r + thick); y++) {
+        int dy = (int)((float)y - cy);
+        int d = r2 - dy * dy;
+        if (d < 0) {
+            continue;
+        }
+        int dx = isqrt(d);
+        for (int k = -t; k <= t; k++) {
+            fb_blend(fb, (int)cx - dx + k, y, color, alpha);
+            fb_blend(fb, (int)cx + dx + k, y, color, alpha);
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- 文字 */
+
+static const ui_glyph_t *font_glyphs(ui_font_id_t font)
+{
+    switch (font) {
+    case UI_FONT_S30:
+        return ui_font_s30;
+    case UI_FONT_S48:
+        return ui_font_s48;
+    case UI_FONT_M16:
+        return ui_font_m16;
+    default:
+        return ui_font_s16;
+    }
+}
+
+static const uint8_t *font_bits(ui_font_id_t font)
+{
+    switch (font) {
+    case UI_FONT_S30:
+        return ui_font_s30_bits;
+    case UI_FONT_S48:
+        return ui_font_s48_bits;
+    case UI_FONT_M16:
+        return ui_font_m16_bits;
+    default:
+        return ui_font_s16_bits;
+    }
+}
+
+static int font_ascent(ui_font_id_t font)
+{
+    switch (font) {
+    case UI_FONT_S30:
+        return UI_FONT_S30_ASCENT;
+    case UI_FONT_S48:
+        return UI_FONT_S48_ASCENT;
+    case UI_FONT_M16:
+        return UI_FONT_M16_ASCENT;
+    default:
+        return UI_FONT_S16_ASCENT;
+    }
+}
+
+static int glyph_index(unsigned char ch)
+{
+    if (ch >= 32 && ch <= 126) {
+        return ch - 32;
+    }
+    if (ch == 0xB0) { /* '°' */
+        return UI_FONT_DEGREE_INDEX;
+    }
+    return -1;
+}
+
+/** 文本的像素宽度（tracking 是每个字符之间额外加的像素）。 */
+static int text_width(ui_font_id_t font, const char *s, int tracking)
+{
+    int w = 0;
+    int n = 0;
+    for (; *s; s++) {
+        int idx = glyph_index((unsigned char)*s);
+        if (idx < 0) {
+            w += 4;
+        } else {
+            w += font_glyphs(font)[idx].adv;
+        }
+        n++;
+    }
+    if (n > 1) {
+        w += tracking * (n - 1);
+    }
+    return w;
+}
+
+/**
+ * @brief 画一行文字。
+ *
+ * @param baseline 文字基线的 y 坐标（数字/字母就坐在这条线上）
+ * @param tracking 字符之间的额外间距（像素）
+ */
+static void fb_text(uint16_t *fb, ui_font_id_t font, int x, int baseline, const char *s, uint16_t color,
+                    int tracking)
+{
+    const ui_glyph_t *glyphs = font_glyphs(font);
+    const uint8_t *bits = font_bits(font);
+    int top = baseline - font_ascent(font);
+    int pen = x;
+
+    for (; *s; s++) {
+        int idx = glyph_index((unsigned char)*s);
+        if (idx < 0) {
+            pen += 4;
+            continue;
+        }
+        const ui_glyph_t *g = &glyphs[idx];
+        int row_bytes = (g->w + 7) / 8;
+        for (int row = 0; row < g->h; row++) {
+            const uint8_t *row_bits = &bits[g->bit_off + row * row_bytes];
+            for (int col = 0; col < g->w; col++) {
+                if (!(row_bits[col >> 3] & (0x80 >> (col & 7)))) {
+                    continue;
+                }
+                fb_put(fb, pen + g->x_off + col, top + g->y_off + row, color);
+            }
+        }
+        pen += g->adv + tracking;
+    }
+}
+
+/** 以 cx 为中心画一行文字。 */
+static void fb_text_center(uint16_t *fb, ui_font_id_t font, int cx, int baseline, const char *s, uint16_t color,
+                           int tracking)
+{
+    fb_text(fb, font, cx - text_width(font, s, tracking) / 2, baseline, s, color, tracking);
+}
+
+/* ---------------------------------------------------------------- 图片 */
+
+/**
+ * @brief 把 src 等比缩放后画到 fb 上的一个圆盘里（圆外的像素不画）。
+ *
+ * 内嵌图本身是一张浅色方图（角上也是浅色），直接贴会露出方角，
+ * 所以按圆裁掉；再按 mix 比例和底色混一点，避免纯白在深色底上太刺眼。
+ */
+static void fb_blit_disc(uint16_t *fb, int cx, int cy, int r, const uint16_t *src, int sw, int sh, uint8_t mix)
+{
+    for (int dy = 0; dy < 2 * r; dy++) {
+        for (int dx = 0; dx < 2 * r; dx++) {
+            int px = dx - r;
+            int py = dy - r;
+            if (px * px + py * py > r * r) {
+                continue;
+            }
+            int sx = dx * sw / (2 * r);
+            int sy = dy * sh / (2 * r);
+            int x = cx - r + dx;
+            int y = cy - r + dy;
+            if (x < 0 || x >= FB_W || y < 0 || y >= FB_H) {
+                continue;
+            }
+            fb[y * FB_W + x] = color_mix(src[sy * sw + sx], fb[y * FB_W + x], mix);
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- 分区 */
+
+static void draw_network(uint16_t *fb, const ui_state_t *st)
+{
+    fb_text_center(fb, UI_FONT_S16, 180, 27, "NETWORK", C_TEXT2, 3);
+
+    const char *state = st->wifi_connected ? "CONNECTED" : "OFFLINE";
+    uint16_t state_color = st->wifi_connected ? C_TEXT : RGB565(120, 126, 136);
+    fb_text_center(fb, UI_FONT_S30, 180, 63, state, state_color, 0);
+
+    /* IP 是这一区的主角，联网时显示真实地址，未联网时给占位符 */
+    const char *ip = st->has_ip ? st->ip : "--.--.--.--";
+    fb_text_center(fb, UI_FONT_M16, 180, 94, ip, st->has_ip ? C_BLUE : C_TEXT3, 1);
+}
+
+static void draw_logo(uint16_t *fb)
+{
+    fb_glow(fb, 90, 166, 108, C_BLUE, 30);
+    fb_blit_disc(fb, 90, 166, 54, s_display_img, DISPLAY_IMG_WIDTH, DISPLAY_IMG_HEIGHT, 225);
+    fb_ring(fb, 90.0f, 166.0f, 57.0f, C_BLUE, 120, 1.6f);
+    fb_text_center(fb, UI_FONT_S16, 90, 249, "XIAOZHI", C_TEXT2, 3);
+}
+
+static void draw_temperature(uint16_t *fb, const ui_state_t *st)
+{
+    fb_glow(fb, 270, 152, 92, C_AMBER, 26);
+
+    fb_text_center(fb, UI_FONT_S16, 270, 119, "TEMP", C_TEXT2, 2);
+
+    char num[16];
+    snprintf(num, sizeof(num), "%.1f", (double)st->temperature);
+
+    /* 大号数字居中，单位用小字贴着同一条基线 */
+    int num_w = text_width(UI_FONT_S48, num, 0);
+    int unit_w = text_width(UI_FONT_S16, "\xB0" "C", 0);
+    int x0 = 270 - (num_w + 6 + unit_w) / 2;
+
+    fb_text(fb, UI_FONT_S48, x0, 180, num, C_TEXT, 0);
+    fb_text(fb, UI_FONT_S16, x0 + num_w + 6, 180, "\xB0" "C", C_AMBER, 0);
+
+    /* 量程条：0~50℃ 映射到 130 像素 */
+    const int bar_x = 205;
+    const int bar_w = 130;
+    fb_round_rect(fb, bar_x, 212, bar_w, 5, 2, C_TRACK, 255);
+    float ratio = (st->temperature - 0.0f) / 50.0f;
+    if (ratio < 0.0f) {
+        ratio = 0.0f;
+    }
+    if (ratio > 1.0f) {
+        ratio = 1.0f;
+    }
+    int fill_w = (int)(bar_w * ratio);
+    if (fill_w > 0) {
+        fb_round_rect(fb, bar_x, 212, fill_w, 5, 2, C_AMBER, 255);
+    }
+}
+
+static void draw_relay(uint16_t *fb, int cx, int index, bool on)
+{
+    char label[10];
+    snprintf(label, sizeof(label), "RELAY %d", index);
+    fb_text_center(fb, UI_FONT_S16, cx, 281, label, C_TEXT2, 3);
+
+    const char *state = on ? "ON" : "OFF";
+    int w = text_width(UI_FONT_S30, state, 0);
+    int tx = cx - w / 2;
+
+    /* 状态点 + 文字 */
+    int dot_x = tx - 16;
+    int dot_y = 306;
+    if (on) {
+        fb_glow(fb, dot_x, dot_y, 13, C_GREEN, 90);
+    }
+    for (int dy = -5; dy <= 5; dy++) {
+        for (int dx = -5; dx <= 5; dx++) {
+            if (dx * dx + dy * dy <= 25) {
+                fb_put(fb, dot_x + dx, dot_y + dy, on ? C_GREEN : C_OFF);
+            }
+        }
+    }
+    fb_text(fb, UI_FONT_S30, tx, 316, state, on ? C_GREEN : C_OFF, 0);
+}
+
+void ui_draw_dashboard(uint16_t *fb, const ui_state_t *st)
+{
+    /* 底色：上深下更深的竖向渐变 */
+    for (int y = 0; y < FB_H; y++) {
+        uint16_t c = color_mix(C_BG_TOP, C_BG_BOTTOM, (uint32_t)(y * 255 / (FB_H - 1)));
+        for (int x = 0; x < FB_W; x++) {
+            fb[y * FB_W + x] = c;
+        }
+    }
+
+    /* 分区线：极淡的白，只留一点点结构感 */
+    for (int y = SEP_Y1; y <= SEP_Y1; y++) {
+        int half = chord_half(y);
+        for (int x = 180 - half; x <= 180 + half; x++) {
+            fb_blend(fb, x, y, 0xFFFF, 22);
+        }
+    }
+    for (int y = SEP_Y2; y <= SEP_Y2; y++) {
+        int half = chord_half(y);
+        for (int x = 180 - half; x <= 180 + half; x++) {
+            fb_blend(fb, x, y, 0xFFFF, 22);
+        }
+    }
+    for (int y = SEP_Y1; y < FB_H; y++) {
+        fb_blend(fb, SEP_X, y, 0xFFFF, 22);
+    }
+
+    draw_network(fb, st);
+    draw_logo(fb);
+    draw_temperature(fb, st);
+    draw_relay(fb, 112, 1, st->relay_on[0]);
+    draw_relay(fb, 248, 2, st->relay_on[1]);
+
+    /* 屏幕内缘的一圈细环，像设备边框 */
+    fb_ring(fb, FB_CX, FB_CY, 178.0f, 0xFFFF, 26, 1.6f);
+
+    /* 圆外填黑 */
+    for (int y = 0; y < FB_H; y++) {
+        int half = chord_half(y);
+        int x0 = 180 - half;
+        int x1 = 180 + half;
+        for (int x = 0; x < x0; x++) {
+            fb[y * FB_W + x] = 0;
+        }
+        for (int x = x1 + 1; x < FB_W; x++) {
+            fb[y * FB_W + x] = 0;
+        }
+    }
+}

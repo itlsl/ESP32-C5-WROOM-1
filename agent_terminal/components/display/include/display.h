@@ -17,12 +17,11 @@ extern "C" {
 /**
  * 显示屏分辨率。
  *
- * 模组规格书写的是 360×360，但驱动 IC 是 ST77916，其显存行宽只有 320 —— 按 360 宽写
- * 显存时列地址越界回绕，每一行都会向右错位固定距离，画面被斜切成一条斜带
- * （照片上表现为红蓝斜条 + 棋盘格整体歪斜）。所以实际按 320×320 画。
+ * 模组 NT150XV-C16-01 是 360×360 圆形屏。屏厂官方初始化序列
+ * （hardware/屏幕资料1.txt）里的地址窗口按 0~359 补齐，与此一致。
  */
-#define DISPLAY_WIDTH 320
-#define DISPLAY_HEIGHT 320
+#define DISPLAY_WIDTH 360
+#define DISPLAY_HEIGHT 360
 
 /** 初始化显示屏：SPI 总线、面板驱动、背光。 */
 esp_err_t display_init(void);
@@ -53,6 +52,26 @@ esp_err_t display_draw_area(int x, int y, int w, int h, const uint16_t *pixels);
 
 /** 刷一张自检测试图（色条 + 棋盘格 + 灰阶），用于点亮验证。 */
 esp_err_t display_draw_test_pattern(void);
+
+/** 把内嵌的显示图（RGB565 360×360）刷到屏幕上。 */
+esp_err_t display_draw_image(void);
+
+/**
+ * @brief 把调用方合成好的一整帧刷到屏幕上。
+ *
+ * @param frame 360×360 RGB565 紧凑排列的像素，必须放在内部 SRAM。
+ *
+ * 整帧 259200 字节 < C5 的 SPI 单笔上限，所以一笔发完、无笔边界错位。
+ * 缓冲由调用方分配与释放。
+ */
+esp_err_t display_push_frame(const uint16_t *frame);
+
+/**
+ * @brief 把内嵌的小智图拷进调用方的缓冲（不刷屏）。
+ *
+ * @param dst 目标缓冲，至少 360×360 个 uint16_t
+ */
+esp_err_t display_copy_logo(uint16_t *dst);
 
 /** 临时排查用：轮流尝试各种接口接法（QSPI 排列 / 4 线 SPI），每种保持几秒并刷测试图。 */
 void display_start_interface_sweep(void);

@@ -20,3 +20,6 @@
 - 2026-11-14 — 项目级 `settings.json` 里声明的 `extraKnownMarketplaces` **同名时不会新建槽位** —— 只会把全局那个同名槽位改指向新路径 —— 所以光改 settings.json 不够，还要 `claude plugin marketplace add` + `claude plugin install --scope project`
 - 2026-11-14 — 目录型插件的缓存是**真实副本**不是链接 —— `~/.claude/plugins/cache/<市场名>/<插件名>/<版本>/` —— 市场路径改了之后缓存不会自动刷新，需卸载重装
 - 2026-11-14 — 串口/编译/烧录/看日志一律走 `.claude/plugins/esp32/` 的技能（`/esp32:uart` `/esp32:build` `/esp32:flash` `/esp32:monitor`）—— 开发者明确要求，禁止凭记忆手敲 `idf.py` / `export.sh` / `usbipd` / `tmux` —— 技能里固化了前置检查与成功判据（`Hash of data verified.`），手敲会漏
+- 2026-11-17 — **WiFi 启动时串口一直断开** —— `esp_wifi_start()` 的射频校准电流尖峰触发棕断（复位原因 9）→ USB 重新枚举 —— 用带供电的 USB HUB / 独立 5V 电源；软件侧 10dBm + modem sleep + 启动错开刷屏
+- 2026-11-17 — **`esp_wifi_set_config` 的 SSID 是 32 字节定长** —— 用 `snprintf` 写会触发 `-Werror=format-truncation` —— 改用 `memcpy` + 显式长度截断
+- 2026-11-17 — **配网提交后 HTTP 响应为空** —— 处理函数里立刻 `esp_wifi_disconnect()`，TCP 跟着断开，响应没发出去 —— 延时 500ms 再用定时器切换凭据

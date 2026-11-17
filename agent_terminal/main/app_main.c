@@ -15,6 +15,7 @@
 #include "relay.h"
 #include "sensor.h"
 #include "ui.h"
+#include "web.h"
 
 static const char *TAG = "app_main";
 
@@ -43,12 +44,15 @@ void app_main(void)
      * 放在外设初始化之后，任务第一帧就能读到真实的继电器状态。 */
     ESP_ERROR_CHECK(ui_start());
 
-    /* 网络与智能体链路
-     * 临时：WiFi 整个不启。net_init() 内部就调了 esp_wifi_start()，
-     * 射频校准（phy_init）的电流尖峰会把 3.3V 轨拉塌 → 棕断复位
-     * → USB 重新枚举 → 串口反复掉线。排查显示问题期间先整个跳过，等换好供电再放开。 */
-    // ESP_ERROR_CHECK(net_init());
-    // ESP_ERROR_CHECK(net_start());
+    /* 网络：APSTA（配网热点 + 手机热点）+ 本地 Web。
+     *
+     * 先等首帧刷完再开 WiFi：射频校准是全程电流尖峰最大的时刻，
+     * 与整屏刷屏叠加容易把 3.3V 轨拉低触发棕断复位。
+     * net_init() 内部已把发射功率压到 2dBm 并开 modem sleep 削峰。 */
+    vTaskDelay(pdMS_TO_TICKS(500));
+    ESP_ERROR_CHECK(net_init());
+    ESP_ERROR_CHECK(net_start());
+    ESP_ERROR_CHECK(web_start());
 
     /* 背光：临时全关。R15 短接成 0Ω 后背光是 200~300mA 无阻流负载，
      * 与 WiFi 尖峰叠加会再次压塌 3.3V 轨。排查显示问题期间先不点。 */

@@ -9,7 +9,8 @@
 | [display](display/README.md) | 显示屏（面板驱动 + 背光） | 面板驱动完成，背光待换限流电阻 |
 | [sensor](sensor/README.md) | 温度采集 | 只做接口，型号未定 |
 | [relay](relay/README.md) | 两路继电器 | 完成 |
-| [net](net/README.md) | WiFi + 后端传输抽象 | WiFi 完成，WebSocket 待接 |
+| [net](net/README.md) | WiFi APSTA（配网热点 + 外部连接）+ 凭据管理 + captive DNS | 完成，WebSocket 待接 |
+| [web](web/README.md) | 本地 Web：配网 / 状态 / 继电器（HTTP :80） | 完成 |
 | [app](app/README.md) | 会话状态机 | 骨架 |
 | [ui](ui/README.md) | 圆形屏幕 5 分区仪表盘 + 小智页轮播 | 完成 |
 
@@ -28,7 +29,11 @@
        └───────────┴───┬───┴───────┘
                        │
               ┌────────┴────────┐
-              │       ui        │  屏幕版面：采集状态并合成整帧
+              │       ui        │  屏幕版面：采集状态并分区合成
+              └────────┬────────┘
+                       │
+              ┌────────┴────────┐
+              │      web        │  HTTP :80 → net / relay / sensor
               └────────┬────────┘
                        │
                    ┌───┴───┐

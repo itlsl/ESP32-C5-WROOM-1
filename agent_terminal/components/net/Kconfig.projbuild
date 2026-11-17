@@ -2,21 +2,40 @@ menu "Agent Terminal"
 
     config AGENT_WIFI_AUTO_CONNECT
         bool "上电自动连接 WiFi"
-        default n
+        default y
         help
-            勾选后上电自动连接下面配置的 WiFi。默认不勾选，避免没配密码时空连。
+            勾选后上电自动用下面的 SSID/密码连接。NVS 里保存过配网凭据时，
+            优先用 NVS 的凭据，这里的值只在首次上电（NVS 为空）时生效。
 
     config AGENT_WIFI_SSID
         string "WiFi SSID"
-        default ""
+        default "SELSL"
         help
-            设备连接的家庭 WiFi 名称。留空则不自动连接。
+            设备连接的家庭/手机 WiFi 名称。
 
     config AGENT_WIFI_PASSWORD
         string "WiFi 密码"
+        default "12345678"
+        help
+            家庭/手机 WiFi 密码。
+
+    config AGENT_AP_SSID
+        string "配网热点名称"
+        default "agent_terminal"
+        help
+            设备自己开的热点名称。默认与项目同名。
+
+    config AGENT_AP_PASSWORD
+        string "配网热点密码（留空为开放热点）"
         default ""
         help
-            家庭 WiFi 密码，WPA2-PSK。
+            留空 = 开放热点；填密码则至少 8 位（WPA2-PSK）。
+
+    config AGENT_AP_IP
+        string "配网热点固定 IP"
+        default "10.10.10.10"
+        help
+            手机连上热点后访问这个 IP 就能打开配网页面。
 
     config AGENT_WS_URL
         string "智能体后端 WebSocket 地址"

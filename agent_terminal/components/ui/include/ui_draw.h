@@ -22,13 +22,21 @@ typedef struct {
     bool relay_on[2];     /*!< 两路继电器通断 */
 } ui_state_t;
 
+/** 分区合成一次刷多少行（40 行 = 28,800 字节）。 */
+#define UI_DRAW_BAND_ROWS 40
+
 /**
- * @brief 把仪表盘合成进一块 360×360 的 RGB565 帧缓冲。
+ * @brief 把仪表盘的第 y0 行起、rows 行合成进一块带缓冲。
  *
- * @param fb 帧缓冲，长度 360×360
- * @param st 要显示的状态
+ * 缓冲只有 rows×360 个像素，行号从 0 开始对应屏幕的 y0 行。
+ * 调用方按 UI_DRAW_BAND_ROWS 逐带合成并刷屏，就不需要常驻整帧 259KB。
+ *
+ * @param band 带缓冲，长度 rows×360
+ * @param st   要显示的状态
+ * @param y0   本带在屏幕上的起始行
+ * @param rows 本带行数
  */
-void ui_draw_dashboard(uint16_t *fb, const ui_state_t *st);
+void ui_draw_dashboard_band(uint16_t *band, const ui_state_t *st, int y0, int rows);
 
 #ifdef __cplusplus
 }

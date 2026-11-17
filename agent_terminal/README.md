@@ -49,7 +49,9 @@ agent_terminal/
     ├── display/     显示屏（面板驱动待接入）
     ├── sensor/      温度采集（型号待定）
     ├── relay/       两路继电器
-    ├── net/         WiFi + 与后端的传输抽象（WebSocket 先行）
+    ├── net/         WiFi APSTA（配网热点 + 外部连接）+ 凭据 + captive DNS
+    ├── web/         本地 Web：配网 / 状态 / 继电器（HTTP :80）
+    ├── ui/          圆形屏幕 5 分区仪表盘 + 小智页轮播
     └── app/         会话状态机
 ```
 
@@ -71,16 +73,31 @@ idf idf.py -C agent_terminal monitor
 
 | 选项 | 说明 |
 |---|---|
-| AGENT_WIFI_AUTO_CONNECT | 是否上电自动连 WiFi（默认关） |
-| AGENT_WIFI_SSID / AGENT_WIFI_PASSWORD | WiFi 账号密码 |
+| AGENT_WIFI_AUTO_CONNECT | 是否上电自动连 WiFi（默认开） |
+| AGENT_WIFI_SSID / AGENT_WIFI_PASSWORD | 首次上电用的 WiFi 账号密码（默认 SELSL / 12345678；配网后以 NVS 为准） |
+| AGENT_AP_SSID | 配网热点名称（默认 agent_terminal） |
+| AGENT_AP_PASSWORD | 配网热点密码（留空 = 开放热点） |
+| AGENT_AP_IP | 配网热点固定 IP（默认 10.10.10.10） |
 | AGENT_WS_URL | 智能体后端 WebSocket 地址 |
+
+## WiFi 与配网
+
+- 设备同时开 **AP + STA**：
+  - 手机连热点 `agent_terminal` → 浏览器打开 `http://10.10.10.10/` 进入配网页；
+  - 设备自动连接 `SELSL` 等外部热点，STA IP 也会显示在同一页面上。
+- 配网凭据保存在 NVS（命名空间 `agent_wifi`），拿到 IP 才落盘，20 秒失败自动回滚。
+- 局域网内访问 `http://<STA IP>/` 是同一个页面，可以看状态、开关两路继电器。
+- **供电要求**：本板 3.3V 余量不足，开 WiFi 必须用带供电的 USB HUB 或独立 5V 电源，
+  否则射频校准尖峰会触发棕断复位（复位原因 9）。
 
 ## 已知限制
 
-1. **显示屏模组未到货**：`display_draw()` 目前返回 `ESP_ERR_NOT_SUPPORTED`，背光可用。
-2. **温度传感器型号未定**：`sensor_read_temperature()` 返回 `ESP_ERR_NOT_SUPPORTED`。
+1. **背光未开**：R15 仍是 10KΩ（应为 5.1Ω），背光电流只有几十微安；换电阻后才能真正点亮。
+2. **温度传感器型号未定**：`sensor_read_temperature()` 返回 `ESP_ERR_NOT_SUPPORTED`，
+   UI 用模拟曲线顶着，Web 页面显示 `--`。
 3. **智能体链路未接通**：`net_send()` 只打日志，WebSocket 客户端待接入。
-4. **GPIO0 一脚两用**：BOOT 键与显示屏 SCK 共用，接屏时不能把它拉低。
-5. **LED 与背光共用 GPIO2**：开背光必然点亮板载指示灯。
-6. **音频格式待实测确认**：I2S 以 16kHz/16bit 单声道运行，STD 模式下每帧含两个 slot，
+4. **LED 与背光共用 GPIO2**：开背光必然点亮板载指示灯。
+5. **音频格式待实测确认**：I2S 以 16kHz/16bit 单声道运行，STD 模式下每帧含两个 slot，
    ES8311 是否按预期取左声道需要上板听测；若不对，改用 TDM 单 slot 帧格式。
+6. **供电余量不足**：WiFi 射频校准的电流尖峰会触发棕断复位，必须用带供电的 USB HUB /
+   独立 5V 电源；根治办法是 3.3V 轨加 100µF + 10µF 电容。

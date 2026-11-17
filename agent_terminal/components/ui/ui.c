@@ -26,10 +26,11 @@ static const char *TAG = "ui";
 #define UI_TEMP_REFRESH_MS 3000   /* 温度刷新间隔（仪表盘页内） */
 #define UI_XIAOZHI_HOLD_MS 3000   /* 小智全屏页显示时长 */
 
-#define UI_FRAME_BYTES ((size_t)DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t))
+#define UI_BAND_BYTES ((size_t)DISPLAY_WIDTH * UI_DRAW_BAND_ROWS * sizeof(uint16_t))
 
-/* 整帧缓冲：只申请一次，常驻，仪表盘页与小智页共用 */
-static uint16_t *s_fb;
+/* 分区缓冲：只申请一次，常驻，仪表盘页与小智页共用。
+ * 一帧分 UI_DRAW_BAND_ROWS 行一带合成、一带一刷，不再需要 259KB 整帧缓冲。 */
+static uint16_t *s_band;
 
 /**
  * @brief 模拟温度。
@@ -78,13 +79,21 @@ static esp_err_t draw_dashboard(void)
     collect_state(&st);
 
     int64_t t0 = esp_timer_get_time();
-    ui_draw_dashboard(s_fb, &st);
+    esp_err_t err = ESP_OK;
+    for (int y = 0; y < DISPLAY_HEIGHT; y += UI_DRAW_BAND_ROWS) {
+        int rows = UI_DRAW_BAND_ROWS;
+        if (y + rows > DISPLAY_HEIGHT) {
+            rows = DISPLAY_HEIGHT - y;
+        }
+        ui_draw_dashboard_band(s_band, &st, y, rows);
+        err = display_push_band(y, rows, s_band);
+        if (err != ESP_OK) {
+            break;
+        }
+    }
     int64_t t1 = esp_timer_get_time();
-    esp_err_t err = display_push_frame(s_fb);
-    int64_t t2 = esp_timer_get_time();
-    if (t2 - t0 > 50000) { /* 合成超过 50ms 才打印，正常是几毫秒 */
-        ESP_LOGW(TAG, "合成 %lldms + 刷屏 %lldms", (long long)((t1 - t0) / 1000),
-                 (long long)((t2 - t1) / 1000));
+    if (t1 - t0 > 1000000) { /* 整帧超过 1 秒才打印，正常是几百毫秒以内 */
+        ESP_LOGW(TAG, "整帧合成+刷屏耗时 %lldms", (long long)((t1 - t0) / 1000));
     }
 
     if (err == ESP_OK) {
@@ -99,8 +108,15 @@ static esp_err_t draw_dashboard(void)
  */
 static esp_err_t draw_logo_page(void)
 {
-    ESP_RETURN_ON_ERROR(display_copy_logo(s_fb), TAG, "取内嵌图失败");
-    return display_push_frame(s_fb);
+    for (int y = 0; y < DISPLAY_HEIGHT; y += UI_DRAW_BAND_ROWS) {
+        int rows = UI_DRAW_BAND_ROWS;
+        if (y + rows > DISPLAY_HEIGHT) {
+            rows = DISPLAY_HEIGHT - y;
+        }
+        ESP_RETURN_ON_ERROR(display_copy_logo_band(y, rows, s_band), TAG, "取内嵌图失败");
+        ESP_RETURN_ON_ERROR(display_push_band(y, rows, s_band), TAG, "刷分区失败");
+    }
+    return ESP_OK;
 }
 
 static void ui_task(void *arg)
@@ -135,16 +151,15 @@ static void ui_task(void *arg)
 
 esp_err_t ui_start(void)
 {
-    /* 整帧缓冲**只申请一次并常驻**。
+    /* 分区缓冲**只申请一次并常驻**，两页共用。
      *
-     * 试过每帧申请/释放：这块 259200 字节一旦申请过再释放，堆里的连续大块
-     * 就被打散了（最大连续块从 262144 掉到 25804），第二次申请必然失败。
-     * 所以只能常驻一块，两页共用。
+     * 一帧 360×40×2 = 28800 字节，比原来的 259200 字节整帧缓冲省 230KB，
+     * 留给 WiFi / 音频。申请一次后不再释放，避免 ESP-IDF 堆的碎片问题。
      */
-    s_fb = heap_caps_malloc(UI_FRAME_BYTES, MALLOC_CAP_INTERNAL);
-    if (s_fb == NULL) {
-        ESP_LOGE(TAG, "帧缓冲申请失败（要 %u 字节），当前空闲 %u，最大连续块 %u",
-                 (unsigned)UI_FRAME_BYTES, (unsigned)esp_get_free_heap_size(),
+    s_band = heap_caps_malloc(UI_BAND_BYTES, MALLOC_CAP_INTERNAL);
+    if (s_band == NULL) {
+        ESP_LOGE(TAG, "分区缓冲申请失败（要 %u 字节），当前空闲 %u，最大连续块 %u",
+                 (unsigned)UI_BAND_BYTES, (unsigned)esp_get_free_heap_size(),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         return ESP_ERR_NO_MEM;
     }
@@ -152,12 +167,12 @@ esp_err_t ui_start(void)
     BaseType_t ret = xTaskCreate(ui_task, "ui", 4096, NULL, 5, NULL);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "UI 任务创建失败");
-        heap_caps_free(s_fb);
-        s_fb = NULL;
+        heap_caps_free(s_band);
+        s_band = NULL;
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "UI 任务已启动（仪表盘 %dms / 温度 %dms / 小智页 %dms），帧缓冲 %u 字节，剩余堆 %u",
+    ESP_LOGI(TAG, "UI 任务已启动（仪表盘 %dms / 温度 %dms / 小智页 %dms），分区缓冲 %u 字节，剩余堆 %u",
              UI_TERMINAL_HOLD_MS, UI_TEMP_REFRESH_MS, UI_XIAOZHI_HOLD_MS,
-             (unsigned)UI_FRAME_BYTES, (unsigned)esp_get_free_heap_size());
+             (unsigned)UI_BAND_BYTES, (unsigned)esp_get_free_heap_size());
     return ESP_OK;
 }

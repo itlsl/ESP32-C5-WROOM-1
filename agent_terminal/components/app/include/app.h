@@ -1,0 +1,31 @@
+/**
+ * @file app.h
+ * @brief 会话状态机：把语音链路、屏幕、传感器、继电器、网络编排起来。
+ */
+#pragma once
+
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** 会话状态。 */
+typedef enum {
+    APP_STATE_IDLE = 0,   /* 待机，等待唤醒 */
+    APP_STATE_LISTENING,   /* 聆听中（录音上传） */
+    APP_STATE_THINKING,    /* 等待智能体回复 */
+    APP_STATE_EXECUTING,   /* 执行工具（开关继电器、读传感器） */
+    APP_STATE_SPEAKING,    /* 播报回复 */
+    APP_STATE_ERROR,
+} app_state_t;
+
+/** 初始化应用层（内部创建状态机任务）。 */
+esp_err_t app_init(void);
+
+/** 当前会话状态。 */
+app_state_t app_state(void);
+
+#ifdef __cplusplus
+}
+#endif

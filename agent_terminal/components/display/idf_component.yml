@@ -1,0 +1,4 @@
+dependencies:
+  idf:
+    version: ">=6.1"
+  espressif/esp_lcd_st77916: "^2.0.2"

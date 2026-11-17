@@ -1,0 +1,61 @@
+# bsp
+
+板级支持层：所有硬件细节的落点。上层组件只调用这里的接口，不直接碰 GPIO。
+
+## 职责
+
+- 集中定义引脚（`include/bsp_pins.h`），推导依据是 `hardware/` 网表 + ESP32-C5 数据手册表 3-1
+- 显示屏背光（GPIO2 → Q1，LEDC PWM 调光；板上 LED1 是常亮电源灯，不接 GPIO）
+- BOOT 键读取
+- 共享 I2C 总线：ES8311 与温度采集模块挂在同一条线上
+
+## 对外接口
+
+```c
+esp_err_t bsp_init(void);
+void      bsp_led_set(bool on);
+bool      bsp_led_get(void);
+void      bsp_display_backlight_set(bool on);
+esp_err_t bsp_backlight_set_duty(uint8_t duty_percent);
+bool      bsp_key_boot_pressed(void);
+i2c_master_bus_handle_t bsp_i2c_bus(void);
+esp_err_t bsp_i2c_add_device(uint8_t addr, i2c_master_dev_handle_t *out_dev);
+```
+
+## 按键
+
+BOOT 键（GPIO28，板上有 R16 10K 上拉，按下接地）在 `bsp` 里有一个扫描任务
+（`bsp_key_task`，50ms 采样、连续两次一致算去抖）：**短按一次，背光档位在
+`5% → 10% → 15% → 20% → 30% → 50% → 100%` 里循环**，方便现场调亮度而不用反复烧录。
+上层（`app`）也读同一个键，用来推进会话状态机。
+
+## 依赖
+
+只依赖 IDF 的 `driver`（gpio、i2c_master、ledc），不依赖任何上层组件。
+
+## 踩过的坑
+
+- **引脚号不是 GPIO 号**：网表里写的是模组管脚号（U1.x），要按数据手册表 3-1 换成 GPIO。
+- **LED 与背光共用 GPIO2**：`bsp_led_set()` 和 `bsp_display_backlight_set()` 实际是同一个动作，
+  写成一个函数只是为了让调用点读起来符合语义。
+- **背光是高电平点亮，不是低电平**：Q1 是 S8050（NPN）低边开关 —— 发射极接地、
+  集电极接 LEDK、基极经 R13(1K) 接 GPIO2 并由 R14(10K) 下拉。
+  所以 GPIO2 输出**高**时 Q1 导通、LEDK 接地、背光有电流；写成"低电平点亮"会永远不亮。
+- **背光用 LEDC 硬件 PWM 调光**，不是普通 GPIO 输出：GPIO2 → LEDC channel 0（1kHz、10bit），
+  占空比即亮度平均比例。C5 的 LEDC 走 GPIO matrix，任意 GPIO 都能挂。
+  `bsp_led_set()` 是 `bsp_backlight_set_duty(0/100)` 的封装。
+- **背光电流的上限由板上 R15 决定，不由软件决定**：R15 现在是 10KΩ，
+  就算占空比 100% 电流也只有 0.3mA（实测 81µA），背光不可能点亮 —— 必须把 R15 换成 4.7~5.1Ω。
+  顺带：R13(1K) 限基极电流约 2.6mA，换完 R15 后 Q1 不再深度饱和，LEDK 会从 0V 升到 0.05~0.3V，属正常。
+- **临时用 0Ω 短接 R15 时，占空比必须压到 15%**。短接后限流只剩背光 LED 自身的
+  I-V 曲线，峰值电流会冲到 150~300mA，平均电流 = 峰值 × 占空比，15% 对应约 30~45mA。
+  代价有两个：① 脉冲峰值高，长期用会伤背光 LED；
+  ② 这块板 3.3V 轨余量本来就紧（WiFi 初始化时发生过棕断复位），
+  200~300mA 的脉冲负载会加剧掉压。**正解还是换 5.1Ω —— 平稳 60mA，占空比可以回到 100%。**
+- **BOOT 键是 SW2，不是 GPIO0**：网表里 net 名就叫 `BOOT`，接的是模块管脚 15 = **GPIO28**，
+  按下接地。GPIO0 在这块板上是 SPI 的 SCK。
+  **C5 的 strapping 管脚是 GPIO26/27/28**（I2C 的 SDA/SCL + BOOT 键），
+  GPIO28 拉低 = 芯片进下载模式。
+  之前误写成 GPIO_NUM_0，导致 `bsp_key_boot_pressed()` 恒为真 —— GPIO0 是 SPI 的 SCK，
+  被当成输入读，读到的是自己驱动的时钟波形；`app` 的状态机因此每 350ms 空转一次刷屏。
+- **SW3 接的是芯片 EN 脚**，不是 GPIO，按下会复位芯片，无法读取状态；能读的只有 SW2（BOOT，GPIO28）。

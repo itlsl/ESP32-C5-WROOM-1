@@ -19,3 +19,4 @@
 - 2026-11-14 — 两个项目都用 `esp32` 这个市场名会互相覆盖 —— CLI 明确提示 "Marketplace 'esp32' was already added from dir:X and now points at dir:Y" —— 本仓市场改名为 **`esp32-c5`**，插件名仍是 `esp32`（命令前缀不变，仍是 `/esp32:build`）
 - 2026-11-14 — 项目级 `settings.json` 里声明的 `extraKnownMarketplaces` **同名时不会新建槽位** —— 只会把全局那个同名槽位改指向新路径 —— 所以光改 settings.json 不够，还要 `claude plugin marketplace add` + `claude plugin install --scope project`
 - 2026-11-14 — 目录型插件的缓存是**真实副本**不是链接 —— `~/.claude/plugins/cache/<市场名>/<插件名>/<版本>/` —— 市场路径改了之后缓存不会自动刷新，需卸载重装
+- 2026-11-14 — 串口/编译/烧录/看日志一律走 `.claude/plugins/esp32/` 的技能（`/esp32:uart` `/esp32:build` `/esp32:flash` `/esp32:monitor`）—— 开发者明确要求，禁止凭记忆手敲 `idf.py` / `export.sh` / `usbipd` / `tmux` —— 技能里固化了前置检查与成功判据（`Hash of data verified.`），手敲会漏

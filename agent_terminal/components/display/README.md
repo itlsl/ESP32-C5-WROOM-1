@@ -30,6 +30,8 @@ esp_err_t display_fill_screen(uint16_t color);
 esp_err_t display_draw_area(int x, int y, int w, int h, const uint16_t *pixels);
 esp_err_t display_draw_test_pattern(void);
 esp_err_t display_draw_image(void);   /* 刷内嵌的小智 logo */
+esp_err_t display_push_frame(const uint16_t *frame);  /* 刷调用方合成好的一整帧 */
+esp_err_t display_copy_logo(uint16_t *dst);           /* 把内嵌图拷进调用方的缓冲 */
 ```
 
 分辨率 `DISPLAY_WIDTH` / `DISPLAY_HEIGHT` = 360 × 360，RGB565。
@@ -61,21 +63,26 @@ C5 的 SPI 单笔上限是 256KB（`SPI_MS_DATA_BITLEN = 0x3FFFF`），
 所以 360×360×2B = 259200 字节刚好能一笔发完 —— 但那需要 253KB 的 SRAM，
 堆只剩 56KB，WiFi / 音频都放不下。
 
-**当前的折中方案**（`display_draw_image()`）：
+**当前的方案**：`ui` 组件把整屏合成进一块 360×360 的帧缓冲，
+用 `display_push_frame()` **一笔**写完（259200 字节 < 262143）→ **零错位**。
 
-1. 分块把整屏铺成纯白底色 —— 纯色，1 像素错位看不出来；
-   步长取块高的一半，每行至少被写两遍，不留残影
-2. 把 **288×288** 的图**一笔**写到屏幕中央（165888 字节 < 262143，一笔发完）→ **零错位**
+帧缓冲由 `ui` 组件持有且**常驻**（259KB）。原因是 ESP-IDF 的堆对这种大块
+不友好：申请一次再释放之后，堆里的连续大块会被打散（实测最大连续块从
+262144 掉到 25804），第二次申请同样大小的块必然失败 —— 所以只能一次申请、
+长期复用。详见 `components/ui/README.md`。
 
-剩下的 146KB 堆给 WiFi / 音频。
+`display` 自己的分块缓冲（40 行 / 28.8KB）改成**按需申请**：
+只有 `fill_rect` / `draw_area` / 测试图才会用到，整屏 UI 走不到这条路，
+这 28.8KB 就让给别的组件。
 
 > 判读这类问题时记住：**形状对、颜色乱 → 位序/格式错**；
 > **形状和颜色都对、只是偏 + 有细线 → SPI 分笔边界**。
 
 ## 已知限制
 
-- **堆剩 ~146KB**（刷屏缓冲 162KB，288×288 一笔传输用）。放开 WiFi + mbedTLS 后如果不够，
-  把图缩到 256×256（缓冲 128KB，剩 ~180KB），代价是 logo 再小一圈。
+- **堆剩 ~50KB**（`ui` 的整帧缓冲常驻 259KB）。放开 WiFi + mbedTLS 之前必须改：
+  要么 `ui` 改成"分区合成 + 分区刷"（每区一笔，缝落在分隔线上），
+  要么把分辨率降到 256×256（缓冲 128KB）。
 - 背光当前 15% 占空比，偏暗；R15 短接成 0Ω 时不能调到 100%（200~300mA 无阻流）。
 - 画面整体偏绿（照片上白色区域呈薄荷绿），`0x21` inversion 与 BGR 都已按屏厂配置，
   怀疑是背光色温 + 相机白平衡，未继续深究。

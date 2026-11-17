@@ -4,8 +4,10 @@
  */
 #include "net.h"
 
+#include <stdio.h>
 #include <string.h>
 
+#include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -106,6 +108,26 @@ esp_err_t net_stop(void)
 net_state_t net_state(void)
 {
     return s_state;
+}
+
+esp_err_t net_get_ip(char *out, size_t len)
+{
+    ESP_RETURN_ON_FALSE(out != NULL && len >= 16, ESP_ERR_INVALID_ARG, TAG, "输出缓冲无效");
+
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (netif == NULL) {
+        /* net_init() 没跑过，或 STA netif 还没建 */
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_netif_ip_info_t ip;
+    ESP_RETURN_ON_ERROR(esp_netif_get_ip_info(netif, &ip), TAG, "取 IP 失败");
+    if (ip.ip.addr == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    snprintf(out, len, IPSTR, IP2STR(&ip.ip));
+    return ESP_OK;
 }
 
 void net_set_rx_callback(net_rx_cb_t cb)

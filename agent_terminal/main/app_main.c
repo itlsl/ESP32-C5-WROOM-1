@@ -14,6 +14,7 @@
 #include "net.h"
 #include "relay.h"
 #include "sensor.h"
+#include "ui.h"
 
 static const char *TAG = "app_main";
 
@@ -26,7 +27,7 @@ void app_main(void)
 
     /* 显示屏：排在音频之前，先把屏幕通路验证掉 */
     if (display_init() == ESP_OK) {
-        ESP_ERROR_CHECK(display_draw_image());
+        ESP_LOGI(TAG, "显示屏初始化完成");
     } else {
         ESP_LOGE(TAG, "显示屏初始化失败，继续启动以便观察日志");
     }
@@ -37,6 +38,10 @@ void app_main(void)
     /* 外设 */
     ESP_ERROR_CHECK(sensor_init());
     ESP_ERROR_CHECK(relay_init());
+
+    /* 屏幕交给 UI 任务：仪表盘页 10 秒（温度每 3 秒刷新）与小智页 3 秒轮播。
+     * 放在外设初始化之后，任务第一帧就能读到真实的继电器状态。 */
+    ESP_ERROR_CHECK(ui_start());
 
     /* 网络与智能体链路
      * 临时：WiFi 整个不启。net_init() 内部就调了 esp_wifi_start()，

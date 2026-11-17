@@ -56,6 +56,23 @@ esp_err_t display_draw_test_pattern(void);
 /** 把内嵌的显示图（RGB565 360×360）刷到屏幕上。 */
 esp_err_t display_draw_image(void);
 
+/**
+ * @brief 把调用方合成好的一整帧刷到屏幕上。
+ *
+ * @param frame 360×360 RGB565 紧凑排列的像素，必须放在内部 SRAM。
+ *
+ * 整帧 259200 字节 < C5 的 SPI 单笔上限，所以一笔发完、无笔边界错位。
+ * 缓冲由调用方分配与释放。
+ */
+esp_err_t display_push_frame(const uint16_t *frame);
+
+/**
+ * @brief 把内嵌的小智图拷进调用方的缓冲（不刷屏）。
+ *
+ * @param dst 目标缓冲，至少 360×360 个 uint16_t
+ */
+esp_err_t display_copy_logo(uint16_t *dst);
+
 /** 临时排查用：轮流尝试各种接口接法（QSPI 排列 / 4 线 SPI），每种保持几秒并刷测试图。 */
 void display_start_interface_sweep(void);
 

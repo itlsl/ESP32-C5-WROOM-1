@@ -5,13 +5,15 @@
 ## 初始化顺序
 
 1. `bsp_init()` —— LED、BOOT 键、共享 I2C 总线（ES8311 与温度模块都在这条线上）
-2. `display_init()` —— 显示屏，随后 `display_draw_image()` 刷一张内嵌的小智 logo
+2. `display_init()` —— 显示屏（面板 + 背光通路）
 3. `sensor_init()` / `relay_init()`
-4. `net_init()` + `net_start()` —— WiFi 与后端连接
-5. `app_init()` —— 建状态机任务
-6. 点亮状态灯
+4. `ui_start()` —— 屏幕交给 UI 任务：仪表盘页 10 秒（温度每 3 秒刷新）与小智页 3 秒轮播
+5. `net_init()` + `net_start()` —— WiFi 与后端连接
+6. `app_init()` —— 建状态机任务
+7. 点亮状态灯
 
-顺序有依赖：I2C 总线必须先于 ES8311 起来（ES8311 的控制接口直接用 bsp 的总线句柄）。
+顺序有依赖：I2C 总线必须先于 ES8311 起来（ES8311 的控制接口直接用 bsp 的总线句柄）；
+UI 任务放在 `relay_init()` 之后，任务第一帧就能读到真实的继电器状态。
 
 ## 当前临时状态（2026-11-17）
 

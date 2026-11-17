@@ -176,6 +176,21 @@ static void build_sweep_table(void)
 
 
 /**
+ * @brief 按需申请分块缓冲。
+ *
+ * 只有 fill_rect / draw_area 这类小面积绘制才需要它；
+ * 整屏 UI 自带缓冲，不走这条路。
+ */
+static esp_err_t ensure_buf(void)
+{
+    if (s_buf != NULL) {
+        return ESP_OK;
+    }
+    s_buf = heap_caps_malloc((size_t)LCD_BUF_PIXELS * sizeof(uint16_t), MALLOC_CAP_INTERNAL);
+    return (s_buf != NULL) ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+/**
  * @brief 把一块矩形刷到屏上。src 为 NULL 时用纯色填充。
  *
  * 数据按 LCD_BLOCK_ROWS 行分块，块内用 s_buf 中转，避免调用方持有整屏缓冲。
@@ -200,6 +215,8 @@ static esp_err_t flush_area(int x, int y, int w, int h, const uint16_t *src, uin
     if (w <= 0 || h <= 0) {
         return ESP_OK;
     }
+
+    ESP_RETURN_ON_ERROR(ensure_buf(), TAG, "分配分块缓冲失败");
 
     for (int row = 0; row < h;) {
         int rows = (h - row > LCD_BLOCK_ROWS) ? LCD_BLOCK_ROWS : (h - row);
@@ -518,11 +535,9 @@ esp_err_t display_init(void)
 {
     ESP_RETURN_ON_FALSE(s_panel == NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏已初始化");
 
-    /* 小面积绘制用的分块缓冲（40 行 / 28.8KB）。整屏图走临时缓冲，不常驻。 */
-    s_buf = heap_caps_malloc((size_t)LCD_BUF_PIXELS * sizeof(uint16_t), MALLOC_CAP_INTERNAL);
-    ESP_RETURN_ON_FALSE(s_buf != NULL, ESP_ERR_NO_MEM, TAG, "分配刷屏缓冲失败");
-    ESP_LOGI(TAG, "分块缓冲 %u 字节，剩余堆 %u",
-             (unsigned)(LCD_BUF_PIXELS * sizeof(uint16_t)), (unsigned)esp_get_free_heap_size());
+    /* 分块缓冲（40 行 / 28.8KB）改成**按需申请**：整屏 UI 自己带一块常驻缓冲，
+     * 用不到 fill_rect / draw_area 的时候这 28.8KB 就留给别的组件。 */
+    ESP_LOGI(TAG, "面板初始化前剩余堆 %u", (unsigned)esp_get_free_heap_size());
 
     build_sweep_table();
     ESP_RETURN_ON_ERROR(panel_setup_qspi(&s_wiring_base, s_perm[0], &s_qspi_default), TAG, "面板初始化失败");
@@ -893,9 +908,42 @@ esp_err_t display_draw_image(void)
     return ESP_OK;
 }
 
+/**
+ * @brief 把内嵌的小智图拷进调用方的缓冲（不刷屏）。
+ *
+ * 图本体在 flash 的 .rodata 里，SPI 的 DMA 不能直接读 flash，
+ * 所以要刷整屏图时先拷进 SRAM 再发。
+ *
+ * @param dst 目标缓冲，至少 360×360 个 uint16_t
+ */
+esp_err_t display_copy_logo(uint16_t *dst)
+{
+    ESP_RETURN_ON_FALSE(dst != NULL, ESP_ERR_INVALID_ARG, TAG, "目标缓冲为空");
+    memcpy(dst, s_display_img, (size_t)LCD_IMG_PIXELS * sizeof(uint16_t));
+    return ESP_OK;
+}
+
+/**
+ * @brief 把调用方合成好的一整帧（360×360 RGB565）刷到屏幕上。
+ *
+ * 帧缓冲必须放在内部 SRAM（SPI 的 DMA 不能读 flash），且**必须一笔发完**：
+ * 259200 字节 < C5 的 SPI 单笔上限 262143，io 层不会把它切开，
+ * 所以没有笔边界错位。调用方负责缓冲的分配与释放。
+ */
+esp_err_t display_push_frame(const uint16_t *frame)
+{
+    ESP_RETURN_ON_FALSE(s_panel != NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏未初始化");
+    ESP_RETURN_ON_FALSE(frame != NULL, ESP_ERR_INVALID_ARG, TAG, "帧缓冲为空");
+
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(s_panel, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, frame),
+                        TAG, "刷整屏失败");
+    return ESP_OK;
+}
+
 esp_err_t display_draw_test_pattern(void)
 {
     ESP_RETURN_ON_FALSE(s_panel != NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏未初始化");
+    ESP_RETURN_ON_ERROR(ensure_buf(), TAG, "分配分块缓冲失败");
 
     static const uint16_t bars[4] = {0xF800, 0x07E0, 0x001F, 0xFFFF};
     const int quarter = DISPLAY_HEIGHT / 4;

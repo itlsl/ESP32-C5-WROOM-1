@@ -40,6 +40,16 @@ esp_err_t net_stop(void);
 /** 当前网络状态。 */
 net_state_t net_state(void);
 
+/**
+ * @brief 取本机在局域网里的 IP。
+ *
+ * @param out 输出缓冲，至少 16 字节
+ * @param len 输出缓冲长度
+ *
+ * @return ESP_OK 成功；未联网或 net_init() 没跑过则返回错误码。
+ */
+esp_err_t net_get_ip(char *out, size_t len);
+
 /** 注册后端下行数据回调。 */
 void net_set_rx_callback(net_rx_cb_t cb);
 

@@ -23,3 +23,11 @@
 - 2026-11-17 — **WiFi 启动时串口一直断开** —— `esp_wifi_start()` 的射频校准电流尖峰触发棕断（复位原因 9）→ USB 重新枚举 —— 用带供电的 USB HUB / 独立 5V 电源；软件侧 10dBm + modem sleep + 启动错开刷屏
 - 2026-11-17 — **`esp_wifi_set_config` 的 SSID 是 32 字节定长** —— 用 `snprintf` 写会触发 `-Werror=format-truncation` —— 改用 `memcpy` + 显式长度截断
 - 2026-11-17 — **配网提交后 HTTP 响应为空** —— 处理函数里立刻 `esp_wifi_disconnect()`，TCP 跟着断开，响应没发出去 —— 延时 500ms 再用定时器切换凭据
+- 2026-11-18 — **`i2s_new_channel()` 出来的通道不在 STD 模式** —— 直接调 `i2s_channel_reconfig_std_gpio()` 报 "This handle is not working in standard mode"（ESP_ERR_INVALID_ARG），`audio_init()` 直接 panic —— 先 `i2s_channel_init_std_mode(tx/rx)` 再 reconfig
+- 2026-11-18 — **ES8311 做从机时恒定输出 I2S 标准格式（左右两个 slot）** —— I2S 侧必须用 STD **立体声** 帧（16bit×2 slot，BCLK=32×fs），用单声道帧会全是噪声 —— 单声道在软件里转换
+- 2026-11-18 — **板子 I2S 收发在网表上是反的** —— net 名 `DOUT` 接的是 ES8311 的 **ASDOUT(ADC 输出)**、`DIN` 接的是 **DSDIN(DAC 输入)**，芯片发送脚怼在 codec 输出脚上 → 输出对打 → 播放时电流脉冲把 3.3V 拉塌成棕断 + 喇叭「哒哒」咔哒声 —— `bsp_pins.h` 里把 DOUT/DIN 的 GPIO 对调（GPIO23↔GPIO12）
+- 2026-11-18 — **麦克风的 GND 被接到 +3V3** —— ZTS6216 的 pin2/pin3 两个 GND 脚经 FB3 接 +3V3 而非 GND —— 麦克风不工作、ES8311 的 MIC1N 被顶到 3.3V 导致 ADC 恒定饱和（实测静音恒为 1）—— 断开 FB3，MICN 接 GND
+- 2026-11-18 — **NS4150B 是 filterless D 类，输出与喇叭之间不该有串联电容** —— 输出是 400kHz ±5V 的 PWM，喇叭必须直连 VoP/VON —— 板上串了 C17/C18，取值是死结：I = C·f·V，1nF → 音频被衰减 74dB（听不清）+ 功放正常；1µF → 2A 充电电流 → 过流保护 → 完全没声 —— **正解：拆掉 C17/C18（或换 0Ω）**；注意别动 C16（Bypass 脚的 1µF，数据手册要求必须装）
+- 2026-11-18 — **别想当然给 D 类功放补 LC 滤波** —— NS4150B 本身就是 filterless，输出直连喇叭是设计如此；先查数据手册确认，再判断电路对错
+- 2026-11-18 — **麦克风的地被接到 +3V3** —— ZTS6216 的 pin2/pin3 两个 GND 脚经 FB3 接 +3V3 而非 GND —— 麦克风不工作、ES8311 的 MIC1N 被顶到 3.3V 导致 ADC 恒定饱和（实测静音恒为 1）—— 断开 FB3，MICN 接 GND
+- 2026-11-18 — **C5 芯片进下载模式不一定是 BOOT 键** —— GPIO26/27/28 三个 strapping 脚里任一被拉低都可能进下载模式；本板 GPIO26/27 是 I2C、GPIO28 是 BOOT 键 —— 芯片停在 "waiting for download" 时先量 GPIO28，必要时**同时断掉 USB 和外接电源**做真断电复位（只拔 USB 不算，外接电源还在供电）

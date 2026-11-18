@@ -59,3 +59,11 @@ BOOT 键（GPIO28，板上有 R16 10K 上拉，按下接地）在 `bsp` 里有�
   之前误写成 GPIO_NUM_0，导致 `bsp_key_boot_pressed()` 恒为真 —— GPIO0 是 SPI 的 SCK，
   被当成输入读，读到的是自己驱动的时钟波形；`app` 的状态机因此每 350ms 空转一次刷屏。
 - **SW3 接的是芯片 EN 脚**，不是 GPIO，按下会复位芯片，无法读取状态；能读的只有 SW2（BOOT，GPIO28）。
+- **I2S 的收发在网表上是反的，别按网表名字接线**：网表里 net 名 `DOUT` 其实是
+  `GPIO12 → U2.7 (ASDOUT)`，而 `ASDOUT` 是 ES8311 的 **ADC 串行数据输出**；
+  net 名 `DIN` 其实是 `GPIO23 → U2.9 (DSDIN)`，而 `DSDIN` 是 ES8311 的 **DAC 串行数据输入**。
+  也就是说，**芯片的发送脚（DOUT）被接到了 codec 的输出脚上** —— 输出对输出打架：
+  播放时每个 BCLK 跳变都产生电流脉冲，把 3.3V 轨拉塌成棕断复位，
+  喇叭里听到的「哒哒」声是打架产生的咔哒声而不是音频；ADC 那侧读到的是浮空的 0。
+  所以 `bsp_pins.h` 里把两个引脚的角色对调：
+  `BSP_PIN_I2S_DOUT = GPIO23`（→ DSDIN，DAC 输入）、`BSP_PIN_I2S_DIN = GPIO12`（← ASDOUT，ADC 输出）。

@@ -31,6 +31,12 @@ esp_err_t audio_read(uint8_t *buf, size_t len, size_t *out_read, uint32_t timeou
 /** 写入扬声器 PCM 数据，返回实际写出的字节数。 */
 esp_err_t audio_write(const uint8_t *buf, size_t len, size_t *out_written, uint32_t timeout_ms);
 
+/** 播放一段 16bit 单声道 PCM（采样率必须是 AUDIO_SAMPLE_RATE），阻塞直到播完。 */
+esp_err_t audio_play_pcm16_mono(const uint8_t *pcm, size_t bytes);
+
+/** 把 ES8311 的全部寄存器打到日志里，用于排查模拟通路。 */
+void audio_dump_regs(void);
+
 /** 设置麦克风输入音量（ES8311 ADC 数字音量，0~100 对应 -30dB~+30dB）。 */
 esp_err_t audio_set_input_volume(int volume);
 

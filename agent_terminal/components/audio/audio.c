@@ -15,6 +15,8 @@
 #include "esp_codec_dev_defaults.h"
 #include "es8311_codec.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "audio";
 
@@ -22,32 +24,59 @@ static i2s_chan_handle_t s_tx_chan;
 static i2s_chan_handle_t s_rx_chan;
 static esp_codec_dev_handle_t s_codec;
 
+/* ES8311 从机模式下恒定输出 I2S 标准格式：每帧左右两个 slot。
+   所以 I2S 侧必须用立体声帧（16bit × 2 slot，BCLK = 32 × 采样率），
+   单声道由软件在 audio_read/audio_write 里转换。 */
+#define AUDIO_CODEC_CHANNELS 2
+#define AUDIO_CODEC_CHANNEL_MASK 0x03 /* 左右两个 slot */
+
+/* 单声道 ⇄ 立体声转换的分块大小（单位：单声道样本数） */
+#define AUDIO_CHUNK_SAMPLES 256
+
+static uint16_t s_tx_stereo[AUDIO_CHUNK_SAMPLES * AUDIO_CODEC_CHANNELS];
+static uint16_t s_rx_stereo[AUDIO_CHUNK_SAMPLES * AUDIO_CODEC_CHANNELS];
+
+/* ADC 有效声道：-1 未判定，0 左，1 右（ES8311 单通道 ADC 落在哪一槽不确定） */
+static int s_rx_channel = -1;
+static int s_rx_log_count;
+
 /**
  * @brief 按原理图引脚创建 I2S 全双工通道（ESP32 侧是 I2S 主机，ES8311 是从机）。
  */
 static esp_err_t i2s_channels_init(void)
 {
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 6;
+    /* DMA 缓冲要够厚：播放时如果 TX 队列欠载，DAC 会收到断帧，输出变成噪声。
+       6×320 帧（16bit 立体声）只有 40ms，欠载裕量太小，这里加到 16×320 ≈ 107ms。 */
+    chan_cfg.dma_desc_num = 16;
     chan_cfg.dma_frame_num = 320;
     chan_cfg.auto_clear = true;
 
     ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_tx_chan, &s_rx_chan), TAG, "创建 I2S 通道失败");
 
-    i2s_std_gpio_config_t gpio_cfg = {
-        .mclk = BSP_PIN_I2S_MCLK,
-        .bclk = BSP_PIN_I2S_BCLK,
-        .ws = BSP_PIN_I2S_LRCLK,
-        .dout = BSP_PIN_I2S_DOUT,
-        .din = BSP_PIN_I2S_DIN,
-        .invert_flags = {
-            .mclk_inv = false,
-            .bclk_inv = false,
-            .ws_inv = false,
+    i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(AUDIO_SAMPLE_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(AUDIO_BITS_PER_SAMPLE, I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk = BSP_PIN_I2S_MCLK,
+            .bclk = BSP_PIN_I2S_BCLK,
+            .ws = BSP_PIN_I2S_LRCLK,
+            .dout = BSP_PIN_I2S_DOUT,
+            .din = BSP_PIN_I2S_DIN,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv = false,
+            },
         },
     };
-    /* 全双工下两个通道共享时钟与引脚，只在接收通道上配置一次即可 */
-    ESP_RETURN_ON_ERROR(i2s_channel_reconfig_std_gpio(s_rx_chan, &gpio_cfg), TAG, "配置 I2S 引脚失败");
+    std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
+
+    /* 收发两路的时钟/槽位配置必须完全一致，驱动才会把两个通道组成全双工。
+       i2s_new_channel() 建出来的通道还没进 STD 模式，必须先 init_std_mode，
+       否则后面的 reconfig_std_gpio 会报 "not working in standard mode"。 */
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_tx_chan, &std_cfg), TAG, "TX 进入 STD 模式失败");
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_rx_chan, &std_cfg), TAG, "RX 进入 STD 模式失败");
     return ESP_OK;
 }
 
@@ -82,6 +111,13 @@ static esp_err_t codec_init(void)
 
     const audio_codec_gpio_if_t *gpio_if = audio_codec_new_gpio();
 
+    /* 官方初始化流程要求：先把数字部分按在复位态几毫秒，再开始配置。
+       小智的 es8311_audio_codec.cc 也是这么做的（写 0x00 = 0x1F，延时 5ms）。 */
+    uint8_t reset_value = 0x1F;
+    ctrl_if->write_reg(ctrl_if, 0x00, 1, &reset_value, 1);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    ESP_LOGI(TAG, "ES8311 软复位完成");
+
     es8311_codec_cfg_t es8311_cfg = {
         .codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH,
         .ctrl_if = ctrl_if,
@@ -96,7 +132,7 @@ static esp_err_t codec_init(void)
         .hw_gain = {
             .pa_voltage = 5.0,
             .codec_dac_voltage = 3.3,
-            .pa_gain = 13.0, /* NS4150B 反馈网络 45.3K/10K */
+            .pa_gain = 13.0, /* 仅用于音量曲线换算，不是板上的反馈网络 */
         },
         .mclk_div = 0, /* 0 表示 MCLK = 256 × 采样率 */
     };
@@ -119,10 +155,10 @@ static esp_err_t codec_init(void)
 
     esp_codec_dev_sample_info_t fs = {
         .bits_per_sample = AUDIO_BITS_PER_SAMPLE,
-        .channel = AUDIO_CHANNELS,
-        .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0),
+        .channel = AUDIO_CODEC_CHANNELS,
+        .channel_mask = AUDIO_CODEC_CHANNEL_MASK,
         .sample_rate = AUDIO_SAMPLE_RATE,
-        .mclk_multiple = 256,
+        .mclk_multiple = I2S_MCLK_MULTIPLE_256,
     };
     int ret = esp_codec_dev_open(s_codec, &fs);
     if (ret != ESP_CODEC_DEV_OK) {
@@ -141,11 +177,22 @@ esp_err_t audio_init(void)
     ESP_RETURN_ON_ERROR(i2s_channels_init(), TAG, "I2S 初始化失败");
     ESP_RETURN_ON_ERROR(codec_init(), TAG, "ES8311 初始化失败");
 
-    /* 默认音量：输入 +30dB（小声麦需要增益），输出 0dB */
-    esp_codec_dev_set_in_gain(s_codec, 30.0f);
-    esp_codec_dev_set_out_vol(s_codec, 80);
+    /* 默认音量：输入 +10dB（30dB 会让 ADC 直接打满 32767，录音里全是削顶），
+       输出 80/100 */
+    int gain_ret = esp_codec_dev_set_in_gain(s_codec, 10.0f);
+    int vol_ret = esp_codec_dev_set_out_vol(s_codec, 80);
+    ESP_LOGI(TAG, "音量设置：输入增益 +30dB 返回 %d，输出音量 80 返回 %d", gain_ret, vol_ret);
 
     return ESP_OK;
+}
+
+void audio_dump_regs(void)
+{
+    if (s_codec == NULL) {
+        return;
+    }
+    ESP_LOGI(TAG, "ES8311 寄存器快照：");
+    esp_codec_dev_dump_reg(s_codec);
 }
 
 esp_err_t audio_set_enabled(bool enabled)
@@ -172,18 +219,70 @@ esp_err_t audio_set_enabled(bool enabled)
 esp_err_t audio_read(uint8_t *buf, size_t len, size_t *out_read, uint32_t timeout_ms)
 {
     (void)timeout_ms; /* esp_codec_dev 内部固定 1 秒超时 */
-    if (s_codec == NULL) {
+    if (s_codec == NULL || buf == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    int ret = esp_codec_dev_read(s_codec, buf, len);
-    if (ret != ESP_CODEC_DEV_OK) {
-        if (out_read) {
-            *out_read = 0;
-        }
-        return ESP_FAIL;
+    if (len % AUDIO_SAMPLE_BYTES != 0) {
+        return ESP_ERR_INVALID_ARG;
     }
+
+    size_t done = 0;
+    while (done < len) {
+        size_t samples = (len - done) / AUDIO_SAMPLE_BYTES;
+        if (samples > AUDIO_CHUNK_SAMPLES) {
+            samples = AUDIO_CHUNK_SAMPLES;
+        }
+        size_t stereo_bytes = samples * AUDIO_SAMPLE_BYTES * AUDIO_CODEC_CHANNELS;
+        int ret = esp_codec_dev_read(s_codec, s_rx_stereo, (int)stereo_bytes);
+        if (ret != ESP_CODEC_DEV_OK) {
+            if (out_read) {
+                *out_read = done;
+            }
+            return ESP_FAIL;
+        }
+
+        const int16_t *src = (const int16_t *)s_rx_stereo;
+
+        /* ES8311 是单通道 ADC，语音落在左槽还是右槽不确定。
+           逐块比较两路峰值并带迟滞地切换（差 4 倍才换），
+           这样在静音段选错了、进入有声段也能自动纠正。 */
+        int32_t peak[2] = {0, 0};
+        for (size_t i = 0; i < samples; i++) {
+            for (int c = 0; c < AUDIO_CODEC_CHANNELS; c++) {
+                int32_t v = src[i * AUDIO_CODEC_CHANNELS + c];
+                if (v < 0) {
+                    v = -v;
+                }
+                if (v > peak[c]) {
+                    peak[c] = v;
+                }
+            }
+        }
+        if (s_rx_channel < 0) {
+            s_rx_channel = (peak[1] > peak[0]) ? 1 : 0;
+            ESP_LOGI(TAG, "ADC 声道初选=%s（左峰 %ld 右峰 %ld）",
+                     s_rx_channel == 0 ? "左" : "右", (long)peak[0], (long)peak[1]);
+        } else if (peak[1 - s_rx_channel] > peak[s_rx_channel] * 4) {
+            s_rx_channel = 1 - s_rx_channel;
+            ESP_LOGI(TAG, "ADC 声道切换到%s（左峰 %ld 右峰 %ld）",
+                     s_rx_channel == 0 ? "左" : "右", (long)peak[0], (long)peak[1]);
+        }
+        s_rx_log_count++;
+        if (s_rx_log_count >= 50) { /* 每秒一次 */
+            s_rx_log_count = 0;
+            ESP_LOGI(TAG, "ADC 左右峰值：左 %ld 右 %ld（取用%s）",
+                     (long)peak[0], (long)peak[1], s_rx_channel == 0 ? "左" : "右");
+        }
+
+        int16_t *dst = (int16_t *)(buf + done);
+        for (size_t i = 0; i < samples; i++) {
+            dst[i] = src[i * AUDIO_CODEC_CHANNELS + s_rx_channel];
+        }
+        done += samples * AUDIO_SAMPLE_BYTES;
+    }
+
     if (out_read) {
-        *out_read = len;
+        *out_read = done;
     }
     return ESP_OK;
 }
@@ -191,18 +290,67 @@ esp_err_t audio_read(uint8_t *buf, size_t len, size_t *out_read, uint32_t timeou
 esp_err_t audio_write(const uint8_t *buf, size_t len, size_t *out_written, uint32_t timeout_ms)
 {
     (void)timeout_ms; /* esp_codec_dev 内部固定 1 秒超时 */
-    if (s_codec == NULL) {
+    if (s_codec == NULL || buf == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    int ret = esp_codec_dev_write(s_codec, (void *)(buf), len);
-    if (ret != ESP_CODEC_DEV_OK) {
-        if (out_written) {
-            *out_written = 0;
-        }
-        return ESP_FAIL;
+    if (len % AUDIO_SAMPLE_BYTES != 0) {
+        return ESP_ERR_INVALID_ARG;
     }
+
+    size_t done = 0;
+    while (done < len) {
+        size_t samples = (len - done) / AUDIO_SAMPLE_BYTES;
+        if (samples > AUDIO_CHUNK_SAMPLES) {
+            samples = AUDIO_CHUNK_SAMPLES;
+        }
+        /* 单声道复制到左右两个 slot */
+        const int16_t *src = (const int16_t *)(buf + done);
+        for (size_t i = 0; i < samples; i++) {
+            s_tx_stereo[i * AUDIO_CODEC_CHANNELS] = src[i];
+            s_tx_stereo[i * AUDIO_CODEC_CHANNELS + 1] = src[i];
+        }
+        size_t stereo_bytes = samples * AUDIO_SAMPLE_BYTES * AUDIO_CODEC_CHANNELS;
+        int ret = esp_codec_dev_write(s_codec, s_tx_stereo, (int)stereo_bytes);
+        if (ret != ESP_CODEC_DEV_OK) {
+            if (out_written) {
+                *out_written = done;
+            }
+            return ESP_FAIL;
+        }
+        done += samples * AUDIO_SAMPLE_BYTES;
+    }
+
     if (out_written) {
-        *out_written = len;
+        *out_written = done;
+    }
+    return ESP_OK;
+}
+
+esp_err_t audio_play_pcm16_mono(const uint8_t *pcm, size_t bytes)
+{
+    if (pcm == NULL || bytes == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (bytes % AUDIO_SAMPLE_BYTES != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* 分块写，避免一次性占用大缓冲 */
+    const size_t chunk = AUDIO_CHUNK_SAMPLES * AUDIO_SAMPLE_BYTES;
+    size_t done = 0;
+    while (done < bytes) {
+        size_t n = bytes - done;
+        if (n > chunk) {
+            n = chunk;
+        }
+        size_t written = 0;
+        esp_err_t ret = audio_write(pcm + done, n, &written, 1000);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        done += written;
+        if (written == 0) {
+            return ESP_FAIL;
+        }
     }
     return ESP_OK;
 }

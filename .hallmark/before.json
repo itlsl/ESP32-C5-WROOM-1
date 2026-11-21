@@ -1,0 +1,81 @@
+{
+ "v": 1,
+ "at": "2026-11-21T07:34:05.408Z",
+ "scope": "app",
+ "summary": {
+  "fails": 14,
+  "reflex": 6,
+  "warns": 6
+ },
+ "files": {
+  "index.html": {
+   "handlers": [],
+   "links": [],
+   "fields": [
+    "password",
+    "ssid"
+   ],
+   "hooks": [],
+   "ids": [
+    "backBtn",
+    "heroIp",
+    "heroState",
+    "netAp",
+    "netRssi",
+    "netSsid",
+    "newTaskBtn",
+    "pageTitle",
+    "sessionBadge",
+    "sessionHint",
+    "settingsBtn",
+    "settingsSsid",
+    "tabbar",
+    "tempValue",
+    "toWifiBtn",
+    "wifiForm",
+    "wifiIp",
+    "wifiMsg",
+    "wifiRssi",
+    "wifiSsid",
+    "wifiState"
+   ],
+   "scripts": [
+    "/app.js"
+   ]
+  }
+ },
+ "wiring": {
+  "handlers": [],
+  "links": [],
+  "fields": [
+   "password",
+   "ssid"
+  ],
+  "hooks": [],
+  "ids": [
+   "backBtn",
+   "heroIp",
+   "heroState",
+   "netAp",
+   "netRssi",
+   "netSsid",
+   "newTaskBtn",
+   "pageTitle",
+   "sessionBadge",
+   "sessionHint",
+   "settingsBtn",
+   "settingsSsid",
+   "tabbar",
+   "tempValue",
+   "toWifiBtn",
+   "wifiForm",
+   "wifiIp",
+   "wifiMsg",
+   "wifiRssi",
+   "wifiSsid",
+   "wifiState"
+  ]
+ },
+ "scripts": {},
+ "pages": {}
+}

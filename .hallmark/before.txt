@@ -1,0 +1,26 @@
+FAIL 2a app.css:144 purple-to-pink gradient on .hero-magenta | fix: One anchor hue; drop the gradient
+FAIL 33 index.html:109 <svg> without aria-hidden or aria-label | fix: Add aria-hidden or an aria-label
+FAIL 33 index.html:140 <svg> without aria-hidden or aria-label | fix: Add aria-hidden or an aria-label
+FAIL 33 index.html:144 <svg> without aria-hidden or aria-label | fix: Add aria-hidden or an aria-label
+FAIL 33 index.html:148 <svg> without aria-hidden or aria-label | fix: Add aria-hidden or an aria-label
+FAIL 34 app.css:1 no overflow-x: clip on html and body | fix: overflow-x: clip on both html and body
+FAIL 48 app.css:60 font-family literal ""DM Sans", Inter, -apple-system, Bl…" on body | fix: Lift the value into the token block
+FAIL 48 app.css:68 font-family literal ""DM Sans", Inter, "SFMono-Regular",…" on .mono | fix: Lift the value into the token block
+FAIL 48 app.css:140 colour literal #1456f0 outside tokens (background on .hero-blue) | fix: Lift the value into the token block
+FAIL 48 app.css:140 colour literal #3b82f6 outside tokens (background on .hero-blue) | fix: Lift the value into the token block
+FAIL 48 app.css:144 colour literal #ea5ec1 outside tokens (background on .hero-magenta) | fix: Lift the value into the token block
+FAIL 48 app.css:144 colour literal #a855f7 outside tokens (background on .hero-magenta) | fix: Lift the value into the token block
+FAIL 48 app.css:148 colour literal #ff5530 outside tokens (background on .hero-coral) | fix: Lift the value into the token block
+FAIL 48 app.css:148 colour literal #f97316 outside tokens (background on .hero-coral) | fix: Lift the value into the token block
+REFLEX 24b app.css:204 padding: 14px 0 (off the 4px scale) on .row-ctl | fix: Use the 4px spacing scale
+REFLEX 24b app.css:224 padding: 7px 16px (off the 4px scale) on .seg-btn | fix: Use the 4px spacing scale
+REFLEX 24b app.css:298 padding: 11px 15px (off the 4px scale) on input:focus | fix: Use the 4px spacing scale
+REFLEX 24b app.css:305 padding: 11px 24px (off the 4px scale) on .btn | fix: Use the 4px spacing scale
+REFLEX 24b app.css:335 padding: 10px 16px env(safe-area-ins… (off the 4px scale) on .tabbar | fix: Use the 4px spacing scale
+REFLEX 24b app.css:346 gap: 6px (off the 4px scale) on .pill-tab | fix: Use the 4px spacing scale
+WARN 40 app.css:244 1.87:1 < 4.5:1 on .seg-btn:disabled | fix: Raise the contrast to threshold
+WARN 40 app.css:318 1.87:1 < 4.5:1 on .btn-primary:disabled | fix: Raise the contrast to threshold
+WARN F4 index.html:22 two filled buttons side by side in the hero: "" and "" | fix: One filled primary per screen; the second action is outlined or a typographic link
+WARN F5 app.css:104 icon-in-coloured-circle coin: .icon-btn | fix: Drop the tinted coin; set the icon at text size in currentColor
+WARN F6 app.css:210 numeric selector .stat-value at display size without tabular figures | fix: Add font-variant-numeric: tabular-nums
+WARN F23 index.html:1 the document lacks a meta description | fix: Name the language, title the page in its own words, and describe it in one sentence for link previews

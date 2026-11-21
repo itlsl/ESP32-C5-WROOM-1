@@ -61,7 +61,7 @@
 #define BSP_I2C_CLK_HZ 400000
 #define BSP_I2C_TIMEOUT_MS 100
 
-/* 空闲接口 CN1：CN1.1 = GND，CN1.2 = IO4。
-   IO4 同时是 ADC1 通道 3 —— 用来测喇叭两端的波形（需外接 10K/10K 分压）。
-   原理图上 CN1 原本是给温度采集模块预留的。 */
-#define BSP_PIN_SPEAKER_ADC GPIO_NUM_4
+/* 温度传感器输入（板边 CN1 两针口）：CN1.2 = IO4 = ADC1_CH3，CN1.1 = GND。
+   板载 R18(10kΩ) 把 IO4 上拉到 3V3，NTC 热敏电阻插上去构成分压。
+   这个脚只能当模拟输入用 —— 配成输出（LEDC/PCNT）会把分压电压覆盖掉。 */
+#define BSP_PIN_TEMP_ADC GPIO_NUM_4

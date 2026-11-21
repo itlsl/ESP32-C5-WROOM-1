@@ -11,6 +11,10 @@ const VIEWS = {
   wifi: { title: '网络配置', back: 'settings' },
 };
 
+/* 温度曲线的采样窗口：页面每 2 秒刷新一次，60 个点就是最近两分钟 */
+const TEMP_HISTORY_MAX = 60;
+const tempHistory = [];
+
 const SESSION_HINTS = {
   待机: '设备空闲，等待唤醒',
   聆听: '正在采集语音',
@@ -97,7 +101,15 @@ function render(d) {
   $('netIp').textContent = d.sta ? d.ip || '--' : '--';
   $('netRssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
   $('netAp').textContent = d.ap_on ? d.ap_ssid : '已关闭';
-  $('tempValue').textContent = d.temp === null ? '--' : d.temp;
+  $('tempValue').textContent = d.temp === null ? '--' : d.temp.toFixed(1);
+  /* 曲线图：每 2 秒收一个点，保留最近两分钟 */
+  if (d.temp !== null) {
+    tempHistory.push(d.temp);
+    if (tempHistory.length > TEMP_HISTORY_MAX) {
+      tempHistory.shift();
+    }
+  }
+  drawTempChart();
 
   $('heroState').textContent = d.sta ? '在线' : '离线';
 
@@ -121,6 +133,53 @@ function renderOffline() {
   $('tempValue').textContent = '--';
   $('sessionState').textContent = '--';
   $('sessionHint').textContent = '设备无响应';
+}
+
+/**
+ * 画温度曲线。
+ *
+ * 纵轴按这批点的最小/最大值自适应并留 1℃ 余量；两点挨得太近（温度几乎不变）
+ * 时把量程撑到 2℃，否则线会贴在一条边上看着像坏了。
+ */
+function drawTempChart() {
+  const svg = $('tempChart');
+  const pts = tempHistory;
+
+  if (pts.length < 2) {
+    svg.innerHTML = '<line class="tc-base" x1="0" y1="44" x2="300" y2="44"></line>';
+    $('tempMin').textContent = '--';
+    $('tempMax').textContent = '--';
+    return;
+  }
+
+  const W = 300;
+  const H = 72;
+  const PAD = 4;
+  /* 真实数据的最低/最高 —— 用来标注 */
+  const dataLo = Math.min.apply(null, pts);
+  const dataHi = Math.max.apply(null, pts);
+  /* 画图用的量程：温度几乎不变时撑到 2℃，否则线会贴着一条边看着像坏了 */
+  let lo = dataLo;
+  let hi = dataHi;
+  if (hi - lo < 2) {
+    const mid = (hi + lo) / 2;
+    lo = mid - 1;
+    hi = mid + 1;
+  }
+
+  const x = (i) => PAD + (i * (W - 2 * PAD)) / (pts.length - 1);
+  const y = (v) => H - PAD - ((v - lo) / (hi - lo)) * (H - 2 * PAD);
+
+  const line = pts.map((v, i) => x(i).toFixed(1) + ',' + y(v).toFixed(1)).join(' ');
+  const area = 'M' + x(0).toFixed(1) + ',' + (H - PAD) + ' L' + line.split(' ').join(' L') +
+               ' L' + x(pts.length - 1).toFixed(1) + ',' + (H - PAD) + ' Z';
+
+  svg.innerHTML =
+    '<path class="tc-area" d="' + area + '"></path>' +
+    '<polyline class="tc-line" points="' + line + '"></polyline>';
+
+  $('tempMin').textContent = '低 ' + dataLo.toFixed(1) + '℃';
+  $('tempMax').textContent = '高 ' + dataHi.toFixed(1) + '℃';
 }
 
 async function refresh() {

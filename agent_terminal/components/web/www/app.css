@@ -246,19 +246,66 @@ body {
 
 .row-ctl { padding: 16px 0; }
 
-/* 大数值 */
+/* 大数值 —— 温度是这个页面的主角，数字放到 64px */
 .stat { display: flex; align-items: baseline; gap: 4px; }
 
 .stat-value {
-  font-size: 40px;
+  font-size: 64px;
   font-weight: 600;
-  line-height: 1.2;
-  letter-spacing: -1px;
+  line-height: 1;
+  letter-spacing: -2px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+/* 单位用实时页的身份色点一下 */
+.stat-unit {
+  font-size: 24px;
+  font-weight: 600;
+  color: var(--brand-blue);
   font-variant-numeric: tabular-nums;
 }
 
-.stat-unit { font-size: 18px; color: var(--stone); }
-.stat-label { font-size: 13px; color: var(--stone); margin-top: 2px; }
+/* 温度曲线：每 2 秒一个点，画最近两分钟 */
+.temp-chart {
+  margin-top: 20px;
+}
+
+.temp-chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.temp-chart .tc-area {
+  fill: var(--brand-blue-200);
+  opacity: 0.55;
+}
+
+.temp-chart .tc-line {
+  fill: none;
+  stroke: var(--brand-blue);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.temp-chart .tc-base {
+  stroke: var(--hairline);
+  stroke-width: 1;
+}
+
+.temp-chart-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--stone);
+  font-variant-numeric: tabular-nums;
+}
+
+.temp-note { color: var(--muted); }
 
 /* ------------------------------------------------------------ 药丸分段按钮 */
 .seg { display: flex; gap: 8px; flex: none; }

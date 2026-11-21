@@ -7,7 +7,7 @@
 | [bsp](bsp/README.md) | 引脚表、背光 PWM、按键、共享 I2C 总线 | 完成 |
 | [audio](audio/README.md) | ES8311 编解码 + I2S 收发 + 功放使能 | 完成，待上板听测 |
 | [display](display/README.md) | 显示屏（面板驱动 + 背光） | 面板驱动完成，背光待换限流电阻 |
-| [sensor](sensor/README.md) | 温度采集 | 只做接口，型号未定 |
+| [sensor](sensor/README.md) | 温度采集（CN1 上的 NTC，ADC1） | 完成，未标定 |
 | [relay](relay/README.md) | 两路继电器 | 完成 |
 | [net](net/README.md) | WiFi APSTA（配网热点 + 外部连接）+ 凭据管理 + captive DNS | 完成，WebSocket 待接 |
 | [web](web/README.md) | 本地 Web 控制台：状态 / 继电器 / 配网（HTTP :80，手机端 MiniMax 设计系统） | 完成 |

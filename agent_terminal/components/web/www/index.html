@@ -11,7 +11,7 @@
   <!-- DM Sans 非阻塞加载：局域网上打不开字体站时不影响首屏，回退到 Inter / 系统字体 -->
   <link rel="stylesheet" media="print" onload="this.media='all'"
         href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="/app.css?v=8">
+  <link rel="stylesheet" href="/app.css?v=10">
 </head>
 <body>
 
@@ -43,12 +43,19 @@
       </div>
     </div>
 
-    <div class="card">
-      <div class="card-title">实时数据</div>
+    <div class="card card-temp">
+      <div class="card-title">环境温度</div>
       <div class="stat">
         <span class="stat-value" id="tempValue">--</span><span class="stat-unit">℃</span>
       </div>
-      <div class="stat-label">环境温度</div>
+      <div class="temp-chart">
+        <svg id="tempChart" viewBox="0 0 300 72" role="img" aria-label="环境温度曲线"></svg>
+      </div>
+      <div class="temp-chart-meta">
+        <span id="tempMin">--</span>
+        <span class="temp-note">最近 2 分钟</span>
+        <span id="tempMax">--</span>
+      </div>
     </div>
 
     <div class="card">
@@ -141,6 +148,6 @@
 </nav>
 
 <script src="/netscan.js?v=2"></script>
-<script src="/app.js?v=7"></script>
+<script src="/app.js?v=10"></script>
 </body>
 </html>

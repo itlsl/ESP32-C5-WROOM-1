@@ -403,21 +403,27 @@ static void draw_temperature(uint16_t *fb, const ui_state_t *st)
     fb_text_center(fb, UI_FONT_S16, 270, 119, "TEMP", C_TEXT2, 2);
 
     char num[16];
-    snprintf(num, sizeof(num), "%.1f", (double)st->temperature);
+    if (st->temp_valid) {
+        snprintf(num, sizeof(num), "%.1f", (double)st->temperature);
+    } else {
+        snprintf(num, sizeof(num), "--");
+    }
 
-    /* 大号数字居中，单位用小字贴着同一条基线 */
+    /* 大号数字居中，单位用小字贴着同一条基线（没有读数就不画单位） */
     int num_w = text_width(UI_FONT_S48, num, 0);
-    int unit_w = text_width(UI_FONT_S16, "\xB0" "C", 0);
+    int unit_w = st->temp_valid ? text_width(UI_FONT_S16, "\xB0" "C", 0) : 0;
     int x0 = 270 - (num_w + 6 + unit_w) / 2;
 
     fb_text(fb, UI_FONT_S48, x0, 180, num, C_TEXT, 0);
-    fb_text(fb, UI_FONT_S16, x0 + num_w + 6, 180, "\xB0" "C", C_AMBER, 0);
+    if (st->temp_valid) {
+        fb_text(fb, UI_FONT_S16, x0 + num_w + 6, 180, "\xB0" "C", C_AMBER, 0);
+    }
 
     /* 量程条：0~50℃ 映射到 130 像素 */
     const int bar_x = 205;
     const int bar_w = 130;
     fb_round_rect(fb, bar_x, 212, bar_w, 5, 2, C_TRACK, 255);
-    float ratio = (st->temperature - 0.0f) / 50.0f;
+    float ratio = st->temp_valid ? (st->temperature - 0.0f) / 50.0f : 0.0f;
     if (ratio < 0.0f) {
         ratio = 0.0f;
     }

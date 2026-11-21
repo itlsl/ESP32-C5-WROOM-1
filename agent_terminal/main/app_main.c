@@ -285,39 +285,9 @@ static uint32_t measure_freq_hz(gpio_num_t pin, uint32_t ms, int *out_count)
     return (uint32_t)((int64_t)c * 1000000 / dt_us);
 }
 
-/**
- * @brief 用 LEDC 在空闲脚注入已知频率，验证 measure_freq_hz() 本身准不准。
- *
- * 不做这一步的话，「实测 0 Hz」既可能是时钟真的没输出，也可能是测量方法坏了，
- * 分不清。GPIO4 = CN1.2（板上空闲接口），拿它当信号源不碰任何在用的脚。
- */
-static void selfcheck_measure(void)
-{
-    ledc_timer_config_t t = {
-        .speed_mode = LEDC_LOW_SPEED_MODE,
-        .duty_resolution = LEDC_TIMER_1_BIT,
-        .timer_num = LEDC_TIMER_0,
-        .freq_hz = 100000,
-        .clk_cfg = LEDC_AUTO_CLK,
-    };
-    ledc_channel_config_t c = {
-        .gpio_num = BSP_PIN_SPEAKER_ADC,
-        .speed_mode = LEDC_LOW_SPEED_MODE,
-        .channel = LEDC_CHANNEL_0,
-        .timer_sel = LEDC_TIMER_0,
-        .duty = 1,
-        .hpoint = 0,
-    };
-    if (ledc_timer_config(&t) != ESP_OK || ledc_channel_config(&c) != ESP_OK) {
-        ESP_LOGE(TAG, "PCNT 自检：LEDC 配置失败");
-        return;
-    }
-    int cnt = 0;
-    uint32_t f = measure_freq_hz(BSP_PIN_SPEAKER_ADC, 20, &cnt);
-    ESP_LOGW(TAG, "PCNT 自检：GPIO%d 注入 100000Hz，实测 %" PRIu32 " Hz（计 %d 个沿）",
-             BSP_PIN_SPEAKER_ADC, f, cnt);
-    ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
-}
+/* 原先这里有个 PCNT 自检：用 LEDC 在 GPIO4 上注入 100kHz 方波，验证 measure_freq_hz()
+   本身准不准。GPIO4 现在是 CN1 上的 NTC 温度传感器输入（ADC1_CH3），
+   LEDC 输出会把分压电压覆盖成方波，ADC 只能读到 0V/3.3V —— 自检已删除。 */
 
 /**
  * @brief 打印 I2S 三根时钟线的实测频率，并与期望值对比。
@@ -359,7 +329,6 @@ void app_main(void)
     /* 音频：ES8311 + I2S + 功放使能 */
     ESP_ERROR_CHECK(audio_init());
     audio_dump_regs(); /* 把 ES8311 实际寄存器状态打出来，对照数据手册核对 */
-    selfcheck_measure();   /* 先验证测量方法本身 */
     log_i2s_clock_truth(); /* 实测 MCLK/BCLK/LRCK 频率，排除时钟问题 */
     /* 调试麦克风期间只跑录音，排除播放干扰：
        - audio_diag_echo_zero() 会改写 REG44 并占用 TX，关闭；

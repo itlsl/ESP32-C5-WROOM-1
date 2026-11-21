@@ -19,6 +19,7 @@ typedef struct {
     bool has_ip;          /*!< 是否拿到了 IP */
     char ip[16];          /*!< 本地 IP 文本，没拿到时是 "--.--.--.--" */
     float temperature;    /*!< 温度（摄氏度） */
+    bool temp_valid;     /*!< 温度读数是否有效（无效时显示 "--"） */
     bool relay_on[2];     /*!< 两路继电器通断 */
 } ui_state_t;
 

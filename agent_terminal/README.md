@@ -20,7 +20,7 @@ ESP32-C5 智能体终端：接入智能体做语音对话，同时控制板上�
 | 音频 | ZTS6216 模拟麦 → ES8311 编解码器 → NS4150B 功放 → 4Ω/3W 喇叭 |
 | 显示屏 | 1.5 寸 IPS，16P 0.5mm FPC，4 线 SPI（模组未到货） |
 | 继电器 | 2 路，ULN2003 反相驱动，12VDC 触点 |
-| 传感器 | 温度采集模块走 I2C（型号未定），另有一个 2P 备用口 |
+| 传感器 | NTC 热敏电阻插板边 CN1（IO4 + GND），板载 10K 上拉 |
 | 电源 | Type-C 供电 / 电池座 P1 |
 
 ### 引脚表
@@ -35,7 +35,8 @@ ESP32-C5 智能体终端：接入智能体做语音对话，同时控制板上�
 | 继电器 1 / 2 | GPIO10 / GPIO15 | ULN2003 反相，高电平吸合 |
 | 音频 I2S | MCLK=GPIO25 BCLK=GPIO11 LRCLK=GPIO24 DIN=GPIO23 DOUT=GPIO12 | ESP32 做 I2S 主机，ES8311 做从机 |
 | 功放使能 | GPIO5 | NS4150B CTRL，高电平工作 |
-| I2C | SDA=GPIO26 SCL=GPIO27 | ES8311 与温度模块共用 |
+| I2C | SDA=GPIO26 SCL=GPIO27 | ES8311 独占 |
+| 温度 NTC | IO4 = ADC1_CH3，板边 CN1 | CN1.2=IO4、CN1.1=GND；只能当模拟输入 |
 | 按键 | GPIO0 | SW2=BOOT；SW3 接的是芯片 EN，读不到 |
 
 ## 目录结构
@@ -93,8 +94,8 @@ idf idf.py -C agent_terminal monitor
 ## 已知限制
 
 1. **背光未开**：R15 仍是 10KΩ（应为 5.1Ω），背光电流只有几十微安；换电阻后才能真正点亮。
-2. **温度传感器型号未定**：`sensor_read_temperature()` 返回 `ESP_ERR_NOT_SUPPORTED`，
-   UI 用模拟曲线顶着，Web 页面显示 `--`。
+2. **温度未标定**：NTC 按标称 B3950 与板载 R18 的标称 10kΩ 换算，
+   绝对精度有几度偏差（相对趋势可用）。
 3. **智能体链路未接通**：`net_send()` 只打日志，WebSocket 客户端待接入。
 4. **LED 与背光共用 GPIO2**：开背光必然点亮板载指示灯。
 5. **音频格式待实测确认**：I2S 以 16kHz/16bit 单声道运行，STD 模式下每帧含两个 slot，

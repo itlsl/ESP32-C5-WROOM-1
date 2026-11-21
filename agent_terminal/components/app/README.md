@@ -12,6 +12,7 @@
 ```c
 esp_err_t   app_init(void);
 app_state_t app_state(void);
+const char *app_state_name(app_state_t state);  /* "待机"/"聆听"/… */
 ```
 
 状态：`IDLE` → `LISTENING` → `THINKING` → `EXECUTING` → `SPEAKING` → `IDLE`。

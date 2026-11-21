@@ -34,3 +34,13 @@ CONFIG_SPIRAM=n
 
 # WiFi —— C5 的 5GHz 是 SoC 固有能力（SOC_WIFI_SUPPORT_5G），
 # 没有可开关的 CONFIG_ESP_WIFI_DUALBAND 之类选项，无需配置。
+
+# 射频校准 —— 2026-11-21 实测必须关掉，否则必棕断。
+# esp_wifi_start() 的 phy_init 射频校准有几百 mA 的瞬时电流跳变，
+# 本板 3.3V 轨余量扛不住 → BOD 棕断复位（rst:0x3）→ 反复重启，WiFi/Web 起不来。
+# 芯片 eFuse 里有出厂 RF 数据（banner: "boot: 1 phy_init RF data 01 01 ..."），
+# 所以可以跳过运行时校准，射频仍可用，只是精度略逊于出厂校准。
+# 代价：射频指标下降一档；要改回 PARTIAL/FULL，必须先补足供电余量
+# （3.3V 轨并 470~1000µF 电解/钽电容 + 0.1µF 陶瓷）。
+CONFIG_ESP_PHY_RF_CAL_NONE=y
+CONFIG_ESP_PHY_CALIBRATION_MODE=1

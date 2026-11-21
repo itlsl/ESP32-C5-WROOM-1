@@ -26,6 +26,9 @@ esp_err_t app_init(void);
 /** 当前会话状态。 */
 app_state_t app_state(void);
 
+/** 会话状态的中文名（"待机"/"聆听"/…），用于上层的状态展示。 */
+const char *app_state_name(app_state_t state);
+
 #ifdef __cplusplus
 }
 #endif

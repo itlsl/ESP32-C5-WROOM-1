@@ -380,12 +380,13 @@ void app_main(void)
 
     /* 网络：APSTA（配网热点 + 手机热点）+ 本地 Web。
      *
-     * 临时禁用：调试音频时纯 USB 供电即可跑，而 WiFi 的射频校准尖峰在
-     * 本板 3.3V 余量不足时必然触发棕断复位。音频调通后放开这三行。 */
-    // vTaskDelay(pdMS_TO_TICKS(500));
-    // ESP_ERROR_CHECK(net_init());
-    // ESP_ERROR_CHECK(net_start());
-    // ESP_ERROR_CHECK(web_start());
+     * 供电注意：WiFi 射频校准（phy_init）的瞬时电流尖峰会压塌 3.3V 轨导致棕断复位，
+     * 已通过 sdkconfig 的 CONFIG_ESP_PHY_RF_CAL_NONE 跳过运行时校准来规避
+     * （eFuse 里有出厂 RF 数据）。若要改回 PARTIAL/FULL，必须先补足供电余量。 */
+    vTaskDelay(pdMS_TO_TICKS(500));
+    ESP_ERROR_CHECK(net_init());
+    ESP_ERROR_CHECK(net_start());
+    ESP_ERROR_CHECK(web_start());
 
     /* 背光：临时全关。R15 短接成 0Ω 后背光是 200~300mA 无阻流负载，
      * 与 WiFi 尖峰叠加会再次压塌 3.3V 轨。排查显示问题期间先不点。 */

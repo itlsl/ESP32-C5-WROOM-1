@@ -1,15 +1,17 @@
 /**
  * @file web.c
- * @brief 本地 Web：配网、状态、继电器控制。
+ * @brief 本地 Web：控制台页面、状态查询、继电器控制、配网。
  *
  * 一个 httpd 实例监听 :80，AP（10.10.10.10）和 STA 的局域网 IP 都能访问。
- * 页面是内嵌的静态 HTML，数据靠 JS 轮询 /api/status，不依赖文件系统。
+ * 页面是编译进 flash 的静态文件（index.html / app.css / app.js），
+ * 数据靠 JS 轮询 /api/status，不依赖文件系统。
  */
 #include "web.h"
 
 #include <stdlib.h>
 #include <string.h>
 
+#include "app.h"
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -22,81 +24,15 @@ static const char *TAG = "web";
 
 static httpd_handle_t s_server;
 
-/* ---------------------------------------------------------------- 页面 */
+/* ---------------------------------------------------------------- 静态资源 */
 
-static const char PAGE_HTML[] =
-    "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>\n"
-    "<meta name='viewport' content='width=device-width,initial-scale=1'>\n"
-    "<title>agent_terminal</title><style>\n"
-    "body{margin:0;background:#0d1117;color:#f5f6f8;"
-    "font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}\n"
-    ".wrap{max-width:520px;margin:0 auto;padding:20px}\n"
-    "h1{font-size:20px;font-weight:600;margin:12px 0 20px}\n"
-    "h2{font-size:15px;font-weight:600;margin:0 0 12px;color:#8e939d}\n"
-    ".card{background:#151b24;border-radius:14px;padding:16px;margin-bottom:14px}\n"
-    ".row{display:flex;justify-content:space-between;padding:6px 0;font-size:15px}\n"
-    ".muted{color:#8e939d}\n"
-    "input{box-sizing:border-box;display:block;width:100%;margin:8px 0;padding:10px 12px;"
-    "border:0;border-radius:10px;background:#0d1117;color:#f5f6f8;font-size:15px}\n"
-    "button{box-sizing:border-box;border:0;border-radius:10px;padding:10px 16px;"
-    "background:#0a84ff;color:#fff;font-size:15px;margin-right:8px}\n"
-    "button.off{background:#2a3240}\n"
-    ".relay{margin:4px 0 14px}\n"
-    "</style></head><body><div class='wrap'>\n"
-    "<h1>agent_terminal</h1>\n"
-    "<div class='card'>\n"
-    "  <div class='row'><span>WiFi 状态</span><span id='state' class='muted'>--</span></div>\n"
-    "  <div class='row'><span>SSID</span><span id='ssid'>--</span></div>\n"
-    "  <div class='row'><span>本机 IP</span><span id='ip'>--</span></div>\n"
-    "  <div class='row'><span>信号</span><span id='rssi'>--</span></div>\n"
-    "  <div class='row'><span>配网热点</span><span id='ap'>--</span></div>\n"
-    "</div>\n"
-    "<div class='card'><h2>配网</h2>\n"
-    "  <form id='wifiForm'>\n"
-    "    <input name='ssid' placeholder='WiFi 名称' autocomplete='off' required>\n"
-    "    <input name='password' type='password' placeholder='WiFi 密码' autocomplete='off'>\n"
-    "    <button type='submit'>连接</button>\n"
-    "  </form>\n"
-    "  <p id='msg' class='muted'></p>\n"
-    "</div>\n"
-    "<div class='card'><h2>继电器</h2>\n"
-    "  <div class='row'><span>继电器 1</span><span id='r1' class='muted'>--</span></div>\n"
-    "  <div class='relay'>\n"
-    "    <button onclick='relay(1,1)'>开</button>\n"
-    "    <button class='off' onclick='relay(1,0)'>关</button>\n"
-    "  </div>\n"
-    "  <div class='row'><span>继电器 2</span><span id='r2' class='muted'>--</span></div>\n"
-    "  <div class='relay'>\n"
-    "    <button onclick='relay(2,1)'>开</button>\n"
-    "    <button class='off' onclick='relay(2,0)'>关</button>\n"
-    "  </div>\n"
-    "</div>\n"
-    "<div class='card'><div class='row'><span>温度</span><span id='temp' class='muted'>--</span></div></div>\n"
-    "</div><script>\n"
-    "function el(id){return document.getElementById(id)}\n"
-    "async function refresh(){try{\n"
-    "  const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();\n"
-    "  el('state').textContent=d.sta?'已连接':'未连接';\n"
-    "  el('state').style.color=d.sta?'#30d158':'#8e939d';\n"
-    "  el('ssid').textContent=d.ssid||'--';el('ip').textContent=d.ip||'--';\n"
-    "  el('rssi').textContent=d.rssi?d.rssi+' dBm':'--';\n"
-    "  el('ap').textContent=d.ap_ssid+' / '+d.ap_ip;\n"
-    "  el('temp').textContent=d.temp===null?'--':d.temp+' ℃';\n"
-    "  el('r1').textContent=d.relay1?'开':'关';el('r1').style.color=d.relay1?'#30d158':'#8e939d';\n"
-    "  el('r2').textContent=d.relay2?'开':'关';el('r2').style.color=d.relay2?'#30d158':'#8e939d';\n"
-    "}catch(e){}}\n"
-    "async function relay(id,on){\n"
-    "  await fetch('/api/relay',{method:'POST',"
-    "headers:{'Content-Type':'application/x-www-form-urlencoded'},"
-    "body:'id='+id+'&on='+on});refresh();}\n"
-    "el('wifiForm').addEventListener('submit',async function(e){\n"
-    "  e.preventDefault();const body=new URLSearchParams(new FormData(e.target));\n"
-    "  el('msg').textContent='正在连接…';\n"
-    "  const r=await fetch('/wifi',{method:'POST',"
-    "headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body});\n"
-    "  el('msg').textContent=await r.text();setTimeout(refresh,1500);});\n"
-    "setInterval(refresh,2000);refresh();\n"
-    "</script></body></html>";
+/* EMBED_FILES 生成的符号：_<文件名>_start / _end（文件名不含目录、不含扩展名分隔）。 */
+extern const char index_html_start[] asm("_binary_index_html_start");
+extern const char index_html_end[] asm("_binary_index_html_end");
+extern const char app_css_start[] asm("_binary_app_css_start");
+extern const char app_css_end[] asm("_binary_app_css_end");
+extern const char app_js_start[] asm("_binary_app_js_start");
+extern const char app_js_end[] asm("_binary_app_js_end");
 
 /* ---------------------------------------------------------------- 工具 */
 
@@ -166,7 +102,19 @@ static int read_body(httpd_req_t *req, char *buf, size_t cap)
 static esp_err_t root_get(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, PAGE_HTML, HTTPD_RESP_USE_STRLEN);
+    return httpd_resp_send(req, index_html_start, index_html_end - index_html_start);
+}
+
+static esp_err_t css_get(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/css; charset=utf-8");
+    return httpd_resp_send(req, app_css_start, app_css_end - app_css_start);
+}
+
+static esp_err_t js_get(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/javascript; charset=utf-8");
+    return httpd_resp_send(req, app_js_start, app_js_end - app_js_start);
 }
 
 static esp_err_t status_get(httpd_req_t *req)
@@ -193,12 +141,14 @@ static esp_err_t status_get(httpd_req_t *req)
         snprintf(temp, sizeof(temp), "null");
     }
 
-    char json[320];
+    char json[400];
     snprintf(json, sizeof(json),
              "{\"sta\":%s,\"ip\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"temp\":%s,"
-             "\"relay1\":%d,\"relay2\":%d,\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\"}",
+             "\"relay1\":%d,\"relay2\":%d,\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\","
+             "\"state\":\"%s\"}",
              sta ? "true" : "false", ip, ssid, rssi, temp, relay_get(RELAY_1) ? 1 : 0,
-             relay_get(RELAY_2) ? 1 : 0, CONFIG_AGENT_AP_SSID, CONFIG_AGENT_AP_IP);
+             relay_get(RELAY_2) ? 1 : 0, CONFIG_AGENT_AP_SSID, CONFIG_AGENT_AP_IP,
+             app_state_name(app_state()));
 
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
@@ -276,6 +226,8 @@ static esp_err_t captive_redirect(httpd_req_t *req)
 
 static const httpd_uri_t s_routes[] = {
     {.uri = "/", .method = HTTP_GET, .handler = root_get},
+    {.uri = "/app.css", .method = HTTP_GET, .handler = css_get},
+    {.uri = "/app.js", .method = HTTP_GET, .handler = js_get},
     {.uri = "/api/status", .method = HTTP_GET, .handler = status_get},
     {.uri = "/wifi", .method = HTTP_POST, .handler = wifi_post},
     {.uri = "/api/relay", .method = HTTP_POST, .handler = relay_post},
@@ -290,7 +242,7 @@ esp_err_t web_start(void)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 8;
+    config.max_uri_handlers = 12;
     config.stack_size = 6144;
     config.max_open_sockets = 4;
     config.lru_purge_enable = true;

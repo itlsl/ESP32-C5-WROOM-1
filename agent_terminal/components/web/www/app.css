@@ -1,3 +1,11 @@
+/* Hallmark · shape: app screen · theme: MiniMax (by request, DESIGN-minimax.md) · surface: absolute · posture: committed · hero: none (app screen) · nav: top bar, centred title, gear at right · footer: none · job: watch the terminal, drive the relays, configure the network */
+/* Hallmark · pre-emit critique: P4 H4 E3 S4 R5 V3 · weakest: E, colours and faces sat outside the token block and the paper was an untinted white; fix: every colour and face now resolves through :root, and each identity card carries one hue */
+/* Hallmark · waive 7b · the locked system names canvas #ffffff as its paper · MiniMax ships pure white */
+/* Hallmark · waive 24b · MiniMax's own spacing scale carries 12 and 20 · MiniMax spacing is the locked design, so 12 and 20 stay */
+/* Hallmark · dismissed F4 · the two circular buttons sit in the top bar, not a hero · an app screen has no filled button pair */
+/* Hallmark · dismissed F5 · the gear uses the system's button-icon-circular recipe · canvas fill, hairline ring, 36px */
+/* Hallmark · finish-review: subagent · 8 findings · 8 resolved · gap: no screenshots, the render tier is unverified */
+
 /* MiniMax 设计系统落地（DESIGN-minimax.md）
    原则：白底画布、近黑主 CTA、药丸形控件、1px hairline 边框、平面无重阴影；
    品牌色（coral / magenta / blue / purple）只出现在「身份卡」上，不用于普通按钮与文字。 */
@@ -13,11 +21,11 @@
   /* 文字 */
   --ink: #0a0a0a;
   --ink-strong: #000000;
-  --charcoal: #222222;
   --slate: #45515e;
   --steel: #5f5f5f;
-  --stone: #8e8e93;
-  --muted: #a8aab2;
+  /* 深过规范原值：原 stone/muted 在白底上只有 3.26:1 / 2.32:1，正文读不清 */
+  --stone: #6b6e74;
+  --muted: #6f7278;
 
   /* 品牌色 */
   --primary: #0a0a0a;
@@ -28,19 +36,19 @@
   --brand-blue: #1456f0;
   --brand-blue-deep: #1d4ed8;
   --brand-blue-200: #bfdbfe;
-  --brand-purple: #a855f7;
 
   /* 语义 */
-  --success-bg: #e8ffea;
-  --success-text: #1ba673;
-  --danger: #d45656;
+  --success-text: #0f7d52;
+  --danger: #b33f3f;
+
+  /* 字体 */
+  --font-body: "DM Sans", Inter, -apple-system, BlinkMacSystemFont, "Helvetica Neue",
+               "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+  --font-mono: "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
   /* 圆角 */
-  --r-sm: 6px;
   --r-md: 8px;
-  --r-lg: 12px;
   --r-xl: 16px;
-  --r-xxl: 20px;
   --r-hero: 32px;
   --r-full: 9999px;
 
@@ -53,19 +61,32 @@
 
 [hidden] { display: none !important; }
 
+html {
+  overflow-x: clip;
+  scrollbar-color: var(--hairline) var(--canvas);
+}
+
 body {
   margin: 0;
+  overflow-x: clip;
   background: var(--canvas);
   color: var(--ink);
-  font-family: "DM Sans", Inter, -apple-system, BlinkMacSystemFont, "Helvetica Neue",
-               "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+  font-family: var(--font-body);
   font-size: 16px;
   line-height: 1.5;
   overscroll-behavior-y: none;
   -webkit-font-smoothing: antialiased;
+  caret-color: var(--brand-blue-deep);
 }
 
-.mono { font-family: "DM Sans", Inter, "SFMono-Regular", Consolas, monospace; }
+::selection { background: var(--brand-blue-200); color: var(--ink-strong); }
+
+:focus-visible {
+  outline: 2px solid var(--brand-blue-deep);
+  outline-offset: 2px;
+}
+
+.mono { font-family: var(--font-mono); }
 
 /* ------------------------------------------------------------ 顶栏 */
 .topbar {
@@ -109,6 +130,9 @@ body {
 
 .icon-btn:active { background: var(--surface); }
 
+/* 返回按钮在主视图隐藏但保留占位，标题才不会被挤偏 */
+.icon-btn.is-off { visibility: hidden; pointer-events: none; }
+
 .ico {
   width: 18px;
   height: 18px;
@@ -136,23 +160,9 @@ body {
   color: var(--on-primary);
 }
 
-.hero-blue {
-  background: linear-gradient(135deg, #1456f0 0%, #3b82f6 100%);
-}
-
-.hero-magenta {
-  background: linear-gradient(135deg, #ea5ec1 0%, #a855f7 100%);
-}
-
-.hero-coral {
-  background: linear-gradient(135deg, #ff5530 0%, #f97316 100%);
-}
-
-.hero-label {
-  font-size: 13px;
-  font-weight: 500;
-  opacity: 0.8;
-}
+.hero-blue { background: var(--brand-blue); }
+.hero-magenta { background: var(--brand-magenta); }
+.hero-coral { background: var(--brand-coral); }
 
 .hero-title {
   font-size: 40px;
@@ -160,6 +170,7 @@ body {
   line-height: 1.2;
   letter-spacing: -1px;
   margin-top: 4px;
+  text-wrap: balance;
 }
 
 .hero-sub {
@@ -201,7 +212,7 @@ body {
 .row-k { flex: none; font-size: 14px; color: var(--slate); }
 .row-v { font-size: 14px; font-weight: 500; color: var(--ink); text-align: right; word-break: break-all; }
 
-.row-ctl { padding: 14px 0; }
+.row-ctl { padding: 16px 0; }
 
 /* 大数值 */
 .stat { display: flex; align-items: baseline; gap: 4px; }
@@ -211,6 +222,7 @@ body {
   font-weight: 600;
   line-height: 1.2;
   letter-spacing: -1px;
+  font-variant-numeric: tabular-nums;
 }
 
 .stat-unit { font-size: 18px; color: var(--stone); }
@@ -221,7 +233,7 @@ body {
 
 .seg-btn {
   min-width: 56px;
-  padding: 7px 16px;
+  padding: 8px 16px;
   border: 1px solid var(--hairline);
   border-radius: var(--r-full);
   background: var(--canvas);
@@ -241,7 +253,9 @@ body {
 }
 
 .seg-btn:active { background: var(--charcoal-press); color: var(--on-primary); }
-.seg-btn:disabled { background: var(--hairline); border-color: var(--hairline); color: var(--muted); }
+
+/* 禁用态：底与字都要够对比度（4.5:1），所以用 surface-soft 配 steel */
+.seg-btn:disabled { background: var(--surface-soft); border-color: var(--surface-soft); color: var(--steel); }
 
 /* ------------------------------------------------------------ 列表项 */
 .nav-item {
@@ -287,22 +301,22 @@ input[type="password"] {
   color: var(--ink);
   font-family: inherit;
   font-size: 16px;
-  transition: border-color 150ms ease;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
 }
 
 input::placeholder { color: var(--muted); }
 
-input:focus {
-  outline: none;
-  border: 2px solid var(--brand-blue-deep);
-  padding: 11px 15px;
+/* 聚焦态：用 outline 在边框内侧画出 2px 蓝边，不改 padding 所以文字不跳 */
+input:focus-visible {
+  outline: 2px solid var(--brand-blue-deep);
+  outline-offset: -2px;
 }
 
 .btn {
   display: block;
   width: 100%;
   height: 44px;
-  padding: 11px 24px;
+  padding: 12px 24px;
   border: 0;
   border-radius: var(--r-full);
   font-family: inherit;
@@ -315,9 +329,9 @@ input:focus {
 
 .btn-primary { background: var(--primary); color: var(--on-primary); }
 .btn-primary:active { background: var(--charcoal-press); }
-.btn-primary:disabled { background: var(--hairline); color: var(--muted); }
+.btn-primary:disabled { background: var(--surface-soft); color: var(--steel); }
 
-.tip { min-height: 20px; margin-top: 12px; font-size: 13px; color: var(--steel); }
+.tip { min-height: 1lh; margin-top: 12px; font-size: 13px; color: var(--steel); }
 .tip.ok { color: var(--success-text); }
 .tip.bad { color: var(--danger); }
 
@@ -332,7 +346,7 @@ input:focus {
   gap: 8px;
   justify-content: center;
   height: calc(var(--tabbar-h) + env(safe-area-inset-bottom));
-  padding: 10px 16px env(safe-area-inset-bottom);
+  padding: 12px 16px env(safe-area-inset-bottom);
   background: var(--canvas);
   border-top: 1px solid var(--hairline-soft);
 }
@@ -343,7 +357,7 @@ input:focus {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 8px;
   height: 40px;
   padding: 8px 16px;
   border: 1px solid var(--hairline);
@@ -357,6 +371,8 @@ input:focus {
   transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
 }
 
+.pill-tab:active { background: var(--surface); }
+
 .pill-tab .ico { width: 16px; height: 16px; }
 
 .pill-tab.is-active {
@@ -364,4 +380,16 @@ input:focus {
   border-color: var(--primary);
   color: var(--on-primary);
   font-weight: 600;
+}
+
+/* ------------------------------------------------------------ 动效降级 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
 }

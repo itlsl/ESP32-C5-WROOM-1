@@ -20,21 +20,27 @@ const SESSION_HINTS = {
   错误: '会话出错',
 };
 
-const stack = ['live'];
 let status = null;
+let current = 'live';
 /* 继电器请求未回时禁用按钮，避免连点导致状态错乱。 */
 let relayBusy = false;
 
 /* ------------------------------------------------------------ 视图切换 */
 
-function show(name) {
+/* 路由放在 URL hash 里：手机返回键、刷新、深链都走同一条路。 */
+function applyView(name) {
   const view = VIEWS[name];
+  if (!view) {
+    return;
+  }
+  current = name;
+
   document.querySelectorAll('.view').forEach((el) => {
     el.hidden = el.dataset.view !== name;
   });
 
   $('pageTitle').textContent = view.title;
-  $('backBtn').hidden = !view.back;
+  $('backBtn').classList.toggle('is-off', !view.back);
   $('tabbar').hidden = !view.tab;
 
   document.querySelectorAll('.pill-tab').forEach((el) => {
@@ -43,26 +49,25 @@ function show(name) {
 }
 
 function go(name) {
-  if (stack[stack.length - 1] === name) {
+  if (name === current) {
     return;
   }
-  stack.push(name);
-  show(name);
+  location.hash = name;
 }
 
 function back() {
-  if (stack.length > 1) {
-    stack.pop();
+  if (history.length > 1) {
+    history.back();
+  } else {
+    location.hash = 'live';
   }
-  show(stack[stack.length - 1]);
 }
+
+window.addEventListener('hashchange', () => {
+  applyView(location.hash.replace('#', '') || 'live');
+});
 
 /* ------------------------------------------------------------ 数据刷新 */
-
-function renderNet(prefix, d) {
-  $(prefix + 'Ssid').textContent = d.sta ? d.ssid || '--' : '--';
-  $(prefix + 'Rssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
-}
 
 function renderRelay(id, on) {
   const seg = document.querySelector(`.seg[data-relay="${id}"]`);
@@ -77,20 +82,21 @@ function renderRelay(id, on) {
 function render(d) {
   status = d;
 
-  renderNet('net', d);
+  $('netSsid').textContent = d.sta ? d.ssid || '--' : '--';
+  $('netIp').textContent = d.sta ? d.ip || '--' : '--';
+  $('netRssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
   $('netAp').textContent = d.ap_ssid + ' / ' + d.ap_ip;
   $('tempValue').textContent = d.temp === null ? '--' : d.temp;
 
   $('heroState').textContent = d.sta ? '在线' : '离线';
-  $('heroIp').textContent = d.sta ? d.ip || '--' : '未连接 WiFi';
 
   if (!relayBusy) {
     renderRelay(1, d.relay1);
     renderRelay(2, d.relay2);
   }
 
-  $('sessionBadge').textContent = d.state || '--';
-  $('sessionHint').textContent = SESSION_HINTS[d.state] || '';
+  $('sessionState').textContent = d.state || '--';
+  $('sessionHint').textContent = SESSION_HINTS[d.state] || '--';
 
   $('settingsSsid').textContent = d.sta ? d.ssid || '--' : '--';
   $('wifiState').textContent = d.sta ? '已连接' : '未连接';
@@ -99,12 +105,26 @@ function render(d) {
   $('wifiRssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
 }
 
+/* 板子掉线时明确说出来，不要让满屏 "--" 装成正常。 */
+function renderOffline() {
+  $('heroState').textContent = '无响应';
+  $('netSsid').textContent = '--';
+  $('netIp').textContent = '--';
+  $('netRssi').textContent = '--';
+  $('tempValue').textContent = '--';
+  $('sessionState').textContent = '--';
+  $('sessionHint').textContent = '设备无响应';
+}
+
 async function refresh() {
   try {
     const r = await fetch('/api/status', { cache: 'no-store' });
+    if (!r.ok) {
+      throw new Error('status ' + r.status);
+    }
     render(await r.json());
   } catch (e) {
-    /* 板子掉线时保持上一次数据，不清空界面 */
+    renderOffline();
   }
 }
 
@@ -116,28 +136,31 @@ async function setRelay(id, on) {
   }
   relayBusy = true;
   document.querySelectorAll('.seg-btn').forEach((b) => { b.disabled = true; });
+  let ok = true;
   try {
-    await fetch('/api/relay', {
+    const r = await fetch('/api/relay', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: 'id=' + id + '&on=' + (on ? 1 : 0),
     });
+    ok = r.ok;
   } catch (e) {
-    /* 失败时下一轮轮询会纠正显示 */
+    ok = false;
   }
   document.querySelectorAll('.seg-btn').forEach((b) => { b.disabled = false; });
   relayBusy = false;
+
+  if (!ok) {
+    $('wifiMsg').textContent = '控制失败，设备可能已掉线';
+    $('wifiMsg').className = 'tip bad';
+  }
   refresh();
 }
 
 /* ------------------------------------------------------------ 事件绑定 */
 
 document.querySelectorAll('.pill-tab').forEach((el) => {
-  el.addEventListener('click', () => {
-    stack.length = 1;
-    stack[0] = el.dataset.tab;
-    show(el.dataset.tab);
-  });
+  el.addEventListener('click', () => go(el.dataset.tab));
 });
 
 $('settingsBtn').addEventListener('click', () => go('settings'));
@@ -152,8 +175,6 @@ document.querySelectorAll('.seg').forEach((seg) => {
   });
 });
 
-$('newTaskBtn').addEventListener('click', () => alert('任务功能待接入'));
-
 $('wifiForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const body = new URLSearchParams(new FormData(e.target));
@@ -166,15 +187,24 @@ $('wifiForm').addEventListener('submit', async (e) => {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body,
     });
-    msg.textContent = await r.text();
-    msg.className = 'tip ' + (r.ok ? 'ok' : 'bad');
+    if (r.ok) {
+      msg.textContent = '已提交，正在连接…';
+      msg.className = 'tip ok';
+    } else {
+      msg.textContent = '提交失败';
+      msg.className = 'tip bad';
+    }
   } catch (err) {
-    msg.textContent = '提交失败';
+    msg.textContent = '提交失败，设备无响应';
     msg.className = 'tip bad';
   }
   setTimeout(refresh, 1500);
 });
 
-show('live');
+/* 初始视图：URL 优先，没有 hash 就落在实时页 */
+if (!location.hash) {
+  history.replaceState(null, '', '#live');
+}
+applyView(location.hash.replace('#', '') || 'live');
 refresh();
 setInterval(refresh, 2000);

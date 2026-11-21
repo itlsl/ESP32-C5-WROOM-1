@@ -25,7 +25,11 @@
 | 网络配置 | 设置 → 配置网络 | 当前连接信息 + WiFi 连接表单 |
 
 布局：顶栏（标题「智能体终端控制台」+ 右侧设置按钮）+ 内容区 + 底部三键 Tab。
-二级页（设置、网络配置）隐藏底部 Tab，顶栏左侧出现返回箭头。
+二级页（设置、网络配置）隐藏底部 Tab，顶栏左侧出现返回箭头（隐藏时保留占位，标题才始终居中）。
+
+**路由用 URL hash**（`#live` / `#session` / `#task` / `#settings` / `#wifi`）：
+手机的返回键、浏览器前进后退、刷新后停留在原视图、深链直达都走同一条路。
+板子掉线时轮询失败会明确显示「无响应」，不会让满屏 `--` 装成正常状态。
 
 ## 视觉规范
 
@@ -41,6 +45,23 @@
 - **字体**：DM Sans（Inter / PingFang SC / Microsoft YaHei 回退），中文仍走系统字体
 - **动效**：150ms ease，无重阴影，靠 1px hairline 边框分层
 - **移动端**：表单控件高 44px、圆形图标按钮 36px，安全区用 `env(safe-area-inset-*)`
+
+### 质量门禁
+
+页面用 Hallmark 的 `sloplint` 卡着（`.claude/skills/hallmark/scripts/sloplint.mjs`）：
+
+```bash
+node .claude/skills/hallmark/scripts/sloplint.mjs \
+  agent_terminal/components/web/www/index.html \
+  agent_terminal/components/web/www/app.css --scope app
+```
+
+改完样式必须重跑，当前基线是 **0 FAIL / 0 WARN**。CSS 首行的 Hallmark stamp 记录了
+本项目的豁免（纯白画布、MiniMax 自带的非 4 倍数间距）与已驳回的告警，改样式时不要删它。
+
+无障碍底线（会被判 FAIL）：装饰性 `<svg>` 必须带 `aria-hidden="true"`；
+所有颜色与字体只能来自 `:root` token；`html`/`body` 必须有 `overflow-x: clip`；
+每个交互元素要有 `:focus-visible`；动画要有 `prefers-reduced-motion` 降级。
 
 ## 对外接口
 

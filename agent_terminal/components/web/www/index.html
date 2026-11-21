@@ -5,22 +5,23 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#ffffff">
   <title>智能体终端控制台</title>
+  <meta name="description" content="ESP32-C5 智能体终端的本地控制台：实时查看设备状态与环境温度、开关继电器、管理会话与任务、配置 WiFi 网络。">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <!-- DM Sans 非阻塞加载：局域网上打不开字体站时不影响首屏，回退到 Inter / 系统字体 -->
   <link rel="stylesheet" media="print" onload="this.media='all'"
         href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="/app.css?v=2">
+  <link rel="stylesheet" href="/app.css?v=3">
 </head>
 <body>
 
 <header class="topbar">
-  <button class="icon-btn" id="backBtn" aria-label="返回" hidden>
-    <svg class="ico" viewBox="0 0 24 24"><path d="M15 4.5 7.5 12l7.5 7.5"/></svg>
+  <button class="icon-btn is-off" id="backBtn" aria-label="返回">
+    <svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 4.5 7.5 12l7.5 7.5"/></svg>
   </button>
   <h1 class="topbar-title" id="pageTitle">智能体终端控制台</h1>
   <button class="icon-btn" id="settingsBtn" aria-label="设置">
-    <svg class="ico" viewBox="0 0 24 24">
+    <svg class="ico" aria-hidden="true" viewBox="0 0 24 24">
       <circle cx="12" cy="12" r="3.2"/>
       <path d="M12 2.6v2.8M12 18.6v2.8M2.6 12h2.8M18.6 12h2.8M5.3 5.3l2 2M16.7 16.7l2 2M18.7 5.3l-2 2M7.3 16.7l-2 2"/>
     </svg>
@@ -32,14 +33,13 @@
   <!-- 1 实时数据与继电器 -->
   <section class="view" data-view="live">
     <div class="hero hero-blue">
-      <div class="hero-label">设备状态</div>
       <div class="hero-title" id="heroState">--</div>
-      <div class="hero-sub mono" id="heroIp">--</div>
     </div>
 
     <div class="card">
       <div class="card-title">网络</div>
       <div class="row"><span class="row-k">WiFi 名称</span><span class="row-v" id="netSsid">--</span></div>
+      <div class="row"><span class="row-k">本机 IP</span><span class="row-v mono" id="netIp">--</span></div>
       <div class="row"><span class="row-k">信号强度</span><span class="row-v" id="netRssi">--</span></div>
       <div class="row"><span class="row-k">配网热点</span><span class="row-v" id="netAp">--</span></div>
     </div>
@@ -74,13 +74,12 @@
   <!-- 2 会话 -->
   <section class="view" data-view="session" hidden>
     <div class="hero hero-magenta">
-      <div class="hero-label">当前会话</div>
-      <div class="hero-title" id="sessionBadge">--</div>
-      <div class="hero-sub" id="sessionHint">等待状态上报</div>
+      <div class="hero-title" id="sessionState">--</div>
     </div>
 
     <div class="card">
       <div class="card-title">会话记录</div>
+      <div class="row"><span class="row-k">当前状态</span><span class="row-v" id="sessionHint">--</span></div>
       <div class="empty">暂无会话记录</div>
     </div>
   </section>
@@ -88,16 +87,11 @@
   <!-- 3 任务 -->
   <section class="view" data-view="task" hidden>
     <div class="hero hero-coral">
-      <div class="hero-label">任务</div>
-      <div class="hero-title">0</div>
-      <div class="hero-sub">当前没有待执行的任务</div>
+      <div class="hero-title">暂无任务</div>
     </div>
 
-    <div class="card">
-      <div class="empty">暂无任务</div>
-    </div>
-
-    <button class="btn btn-primary" id="newTaskBtn">新建任务</button>
+    <button class="btn btn-primary" id="newTaskBtn" disabled>新建任务</button>
+    <p class="note">任务功能待接入。</p>
   </section>
 
   <!-- 设置 -->
@@ -106,7 +100,7 @@
       <button class="nav-item" id="toWifiBtn">
         <span class="nav-label">配置网络</span>
         <span class="nav-value" id="settingsSsid">--</span>
-        <svg class="ico arrow" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
+        <svg class="ico arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
       </button>
     </div>
     <p class="note">更多设置项待补充。</p>
@@ -137,19 +131,19 @@
 
 <nav class="tabbar" id="tabbar">
   <button class="pill-tab" data-tab="live">
-    <svg class="ico" viewBox="0 0 24 24"><path d="M3 13h4l2.5 6 4-14 2.5 8h5"/></svg>
+    <svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 13h4l2.5 6 4-14 2.5 8h5"/></svg>
     <span>实时</span>
   </button>
   <button class="pill-tab" data-tab="session">
-    <svg class="ico" viewBox="0 0 24 24"><path d="M20 12a8 8 0 0 1-8 8H7l-4 3V12a8 8 0 0 1 8-8h1a8 8 0 0 1 8 8Z"/></svg>
+    <svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12a8 8 0 0 1-8 8H7l-4 3V12a8 8 0 0 1 8-8h1a8 8 0 0 1 8 8Z"/></svg>
     <span>会话</span>
   </button>
   <button class="pill-tab" data-tab="task">
-    <svg class="ico" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg>
+    <svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg>
     <span>任务</span>
   </button>
 </nav>
 
-<script src="/app.js?v=2"></script>
+<script src="/app.js?v=3"></script>
 </body>
 </html>

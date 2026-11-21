@@ -41,6 +41,8 @@ function applyView(name) {
 
   $('pageTitle').textContent = view.title;
   $('backBtn').classList.toggle('is-off', !view.back);
+  /* 二级页已经有返回箭头，右上角的设置入口就收起来，不再重复出现 */
+  $('settingsBtn').classList.toggle('is-off', !!view.back);
   $('tabbar').hidden = !view.tab;
 
   document.querySelectorAll('.pill-tab').forEach((el) => {
@@ -52,19 +54,24 @@ function applyView(name) {
   }
 }
 
+/**
+ * 切换视图。只替换当前这一条历史记录，不往栈里堆。
+ * 返回靠 VIEWS 里的 back 目标直接跳转，不吃 history 栈 ——
+ * 栈式返回会在「设置 → 网络配置 → 设置」之间来回打转（栈是
+ * [#live, #settings, #wifi]，在设置页按返回会退回 #wifi）。
+ */
 function go(name) {
   if (name === current) {
     return;
   }
-  location.hash = name;
+  history.replaceState(null, '', '#' + name);
+  applyView(name);
 }
 
+/** 返回上一层：二级页回到它的 back 目标，顶层回实时页。 */
 function back() {
-  if (history.length > 1) {
-    history.back();
-  } else {
-    location.hash = 'live';
-  }
+  const view = VIEWS[current];
+  go(view && view.back ? view.back : 'live');
 }
 
 window.addEventListener('hashchange', () => {
@@ -89,7 +96,7 @@ function render(d) {
   $('netSsid').textContent = d.sta ? d.ssid || '--' : '--';
   $('netIp').textContent = d.sta ? d.ip || '--' : '--';
   $('netRssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
-  $('netAp').textContent = d.ap_on ? d.ap_ssid + ' / ' + d.ap_ip : '已关闭';
+  $('netAp').textContent = d.ap_on ? d.ap_ssid : '已关闭';
   $('tempValue').textContent = d.temp === null ? '--' : d.temp;
 
   $('heroState').textContent = d.sta ? '在线' : '离线';

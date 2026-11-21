@@ -1,9 +1,9 @@
-/* Hallmark · shape: app screen · theme: MiniMax (by request, DESIGN-minimax.md) · surface: absolute · posture: committed · hero: none (app screen) · nav: top bar, centred title, gear at right · footer: none · job: watch the terminal, drive the relays, configure the network */
+/* Hallmark · shape: app screen · theme: MiniMax (by request, DESIGN-minimax.md) · surface: absolute · posture: committed · hero: none (app screen) · nav: top bar, centred title, sliders at right · footer: none · job: watch the terminal, drive the relays, configure the network */
 /* Hallmark · pre-emit critique: P4 H4 E3 S4 R5 V3 · weakest: E, colours and faces sat outside the token block and the paper was an untinted white; fix: every colour and face now resolves through :root, and each identity card carries one hue */
 /* Hallmark · waive 7b · the locked system names canvas #ffffff as its paper · MiniMax ships pure white */
 /* Hallmark · waive 24b · MiniMax's own spacing scale carries 12 and 20 · MiniMax spacing is the locked design, so 12 and 20 stay */
 /* Hallmark · dismissed F4 · the two circular buttons sit in the top bar, not a hero · an app screen has no filled button pair */
-/* Hallmark · dismissed F5 · the gear uses the system's button-icon-circular recipe · canvas fill, hairline ring, 36px */
+/* Hallmark · dismissed F5 · the sliders use the system's button-icon-circular recipe · canvas fill, hairline ring, 36px */
 /* Hallmark · finish-review: subagent · 8 findings · 8 resolved · gap: no screenshots, the render tier is unverified */
 
 /* MiniMax 设计系统落地（DESIGN-minimax.md）
@@ -30,6 +30,8 @@
   /* 品牌色 */
   --primary: #0a0a0a;
   --on-primary: #ffffff;
+  --on-primary-muted: rgba(255, 255, 255, 0.74);
+  --on-primary-hairline: rgba(255, 255, 255, 0.24);
   --charcoal-press: #222222;
   --brand-coral: #ff5530;
   --brand-magenta: #ea5ec1;
@@ -156,7 +158,7 @@ body {
 /* 身份卡 —— 32px 圆角品牌色卡，与 16px 白卡形成半径对比 */
 .hero {
   border-radius: var(--r-hero);
-  padding: 32px;
+  padding: 24px;
   margin-bottom: 16px;
   color: var(--on-primary);
 }
@@ -165,12 +167,13 @@ body {
 .hero-magenta { background: var(--brand-magenta); }
 .hero-coral { background: var(--brand-coral); }
 
+/* 状态词：身份卡里还带网络信息，整块收小一档，不抢戏 */
 .hero-title {
-  font-size: 40px;
+  font-size: 24px;
   font-weight: 600;
-  line-height: 1.2;
-  letter-spacing: -1px;
-  margin-top: 4px;
+  line-height: 1.25;
+  letter-spacing: -0.3px;
+  margin-top: 2px;
   text-wrap: balance;
 }
 
@@ -178,6 +181,34 @@ body {
   font-size: 14px;
   opacity: 0.85;
   margin-top: 4px;
+}
+
+/* 身份卡里的网络信息：白字，分隔线用半透明白，卡片颜色不变 */
+.hero-net {
+  margin-top: 12px;
+}
+
+.hero-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 4px 0;
+  border-top: 1px solid var(--on-primary-hairline);
+}
+
+.hero-k {
+  flex: none;
+  font-size: 12px;
+  color: var(--on-primary-muted);
+}
+
+.hero-v {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-primary);
+  text-align: right;
+  word-break: break-all;
 }
 
 /* 白卡 —— 16px 圆角 + 1px hairline，平面无阴影 */

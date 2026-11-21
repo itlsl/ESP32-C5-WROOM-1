@@ -122,6 +122,19 @@ function render(d) {
   $('sessionHint').textContent = SESSION_HINTS[d.state] || '--';
 
   $('settingsSsid').textContent = d.sta ? d.ssid || '--' : '--';
+
+  /* 背光亮度：上限由固件给（受板上限流电阻限制） */
+  const slider = $('blSlider');
+  const blMax = typeof d.bl_max === 'number' ? d.bl_max : 100;
+  if (slider.max !== String(blMax)) {
+    slider.max = blMax;
+  }
+  /* 用户正拖着滑块时不覆盖他的操作 */
+  if (document.activeElement !== slider) {
+    const bl = typeof d.bl === 'number' ? d.bl : 0;
+    slider.value = bl;
+    $('blValue').textContent = bl + '%';
+  }
 }
 
 /* 板子掉线时明确说出来，不要让满屏 "--" 装成正常。 */
@@ -350,6 +363,26 @@ document.querySelectorAll('.seg').forEach((seg) => {
 });
 
 $('scanBtn').addEventListener('click', scan);
+
+/* 背光亮度：拖动时只改数字，松手才发请求（否则一次拖动要发几十个） */
+$('blSlider').addEventListener('input', (e) => {
+  $('blValue').textContent = e.target.value + '%';
+});
+
+$('blSlider').addEventListener('change', async (e) => {
+  try {
+    const r = await fetch('/api/backlight', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'duty=' + e.target.value,
+    });
+    if (!r.ok) {
+      throw new Error('status ' + r.status);
+    }
+  } catch (err) {
+    $('blValue').textContent = '失败';
+  }
+});
 
 /* 初始视图：URL 优先，没有 hash 就落在实时页 */
 if (!location.hash) {

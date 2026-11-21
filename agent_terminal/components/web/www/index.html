@@ -11,7 +11,7 @@
   <!-- DM Sans 非阻塞加载：局域网上打不开字体站时不影响首屏，回退到 Inter / 系统字体 -->
   <link rel="stylesheet" media="print" onload="this.media='all'"
         href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="/app.css?v=10">
+  <link rel="stylesheet" href="/app.css?v=12">
 </head>
 <body>
 
@@ -74,6 +74,16 @@
           <button class="seg-btn is-active" data-on="0">关</button>
         </div>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">屏幕亮度</div>
+      <div class="slider-row">
+        <input type="range" class="bl-slider" id="blSlider" min="0" max="30" step="5" value="15"
+               aria-label="屏幕亮度">
+        <span class="slider-val" id="blValue">15%</span>
+      </div>
+      <p class="note">上限受板上背光限流电阻限制。</p>
     </div>
   </section>
 
@@ -148,6 +158,6 @@
 </nav>
 
 <script src="/netscan.js?v=2"></script>
-<script src="/app.js?v=10"></script>
+<script src="/app.js?v=12"></script>
 </body>
 </html>

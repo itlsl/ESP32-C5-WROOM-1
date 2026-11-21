@@ -86,3 +86,4 @@
 - 2026-11-17 — **captive portal = DHCP DNS 指向热点 + UDP 53 全量应答 + HTTP 302**：`captive_dns.c` 把所有 A 查询回答成 10.10.10.10；web 未注册路径 302 回 `http://<Host>/`。参考项目 `captive_dns.c` 把应答写死成 192.168.4.1 是 bug，本项目用 `CONFIG_AGENT_AP_IP`
 - 2026-11-17 — **棕断根因实测确认并解决**：`esp_wifi_start()` 里的 `phy_init` 射频校准把 3.3V 拉到 2.51V 以下 → 复位原因 9（BROWNOUT）→ USB 重枚举 → 串口掉线循环。**外部供电（带供电 USB HUB / 独立 5V）后 WiFi 正常连接**（SELSL，IP 172.20.10.2，RSSI -40）。软件侧保留棕断检测、发射功率压到 10dBm、modem sleep、WiFi 启动放在首帧刷屏之后 500ms
 - 2026-11-17 — **首次校准可能比后续启动重**：校准数据存进 `phy_init` 分区后走部分校准。实测刷完固件后的第一次启动偶发一次棕断，第二次启动恢复正常；反复棕断优先查供电，不靠关棕断检测掩盖
+- 2026-11-21 — **背光亮度改由本地 Web 页的滑块控制，BOOT 键不再调亮度** —— BOOT 键（GPIO28）腾出来留给后续功能；亮度存 NVS（命名空间 `agent_bl`、键 `duty`）开机自动恢复，`POST /api/backlight`（duty=0..100）设置。踩坑：`bsp_led_set(true)` 若写死默认占空比，开机会把用户设的亮度盖掉 —— 它现在沿用当前占空比

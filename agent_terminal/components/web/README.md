@@ -21,7 +21,7 @@
 
 | 视图 | 入口 | 内容 |
 |---|---|---|
-| 实时 | 底部 Tab 1 | 状态与网络信息（合并在蓝色身份卡里）、环境温度（64px 大字 + 最近两分钟的温度曲线）、继电器开关 |
+| 实时 | 底部 Tab 1 | 状态与网络信息（合并在蓝色身份卡里）、环境温度（64px 大字 + 最近两分钟的温度曲线）、继电器开关、**屏幕亮度滑块**（页面最下面） |
 | 会话 | 底部 Tab 2 | 当前会话状态（来自 `app_state()`）、会话记录（待接入） |
 | 任务 | 底部 Tab 3 | 任务列表（待接入） |
 | 设置 | 顶栏右上角滑块图标 | 列表项，目前只有「配置网络」 |
@@ -145,10 +145,11 @@ esp_err_t web_start(void);   /* 必须在 net_init() 之后调用 */
 | GET | `/netscan.js` | 扫描控件脚本（控制台与配网页共用） |
 | GET | `/api/scan` | JSON：`scanning` 是否在扫、`aps[]` 附近热点。带 `?start=1` 表示发起扫描 |
 | GET | `/api/creds` | JSON：设备上已保存的 WiFi 凭据 `{"ssid":"…","password":"…"}`，用来在页面里回填密码 |
-| GET | `/api/status` | JSON：联网状态、IP、SSID、RSSI、温度、两路继电器、热点 SSID/IP、**热点是否开着**（`ap_on`）、会话状态 |
+| GET | `/api/status` | JSON：联网状态、IP、SSID、RSSI、温度、两路继电器、热点 SSID/IP、**热点是否开着**（`ap_on`）、会话状态、**当前背光亮度**（`bl`） |
 | POST | `/wifi` | 表单 `ssid` + `password`，提交新凭据 |
 | POST | `/wifi/disconnect` | 断开当前 WiFi 并清除凭据（响应发完 500ms 后才真断） |
 | POST | `/api/relay` | 表单 `id`（1/2）+ `on`（1/0） |
+| POST | `/api/backlight` | 表单 `duty`（0~100），设置屏幕背光亮度（存 NVS，重启保持） |
 | GET/HEAD | `/*` | 302 到 `http://10.10.10.10/provision`（强制门户） |
 
 ## 依赖

@@ -22,7 +22,7 @@ const SESSION_HINTS = {
 
 const stack = ['live'];
 let status = null;
-/* 继电器开关请求未回时暂停状态回填，避免把用户刚拨动的开关弹回去。 */
+/* 继电器请求未回时禁用按钮，避免连点导致状态错乱。 */
 let relayBusy = false;
 
 /* ------------------------------------------------------------ 视图切换 */
@@ -37,13 +37,9 @@ function show(name) {
   $('backBtn').hidden = !view.back;
   $('tabbar').hidden = !view.tab;
 
-  document.querySelectorAll('.tab').forEach((el) => {
-    el.classList.toggle('active', el.dataset.tab === view.tab);
+  document.querySelectorAll('.pill-tab').forEach((el) => {
+    el.classList.toggle('is-active', el.dataset.tab === view.tab);
   });
-
-  if (name === 'wifi') {
-    $('wifiSsid').textContent = status ? status.ssid || '--' : '--';
-  }
 }
 
 function go(name) {
@@ -64,13 +60,18 @@ function back() {
 /* ------------------------------------------------------------ 数据刷新 */
 
 function renderNet(prefix, d) {
-  const state = $('netState');
-  const connected = d.sta;
-  state.textContent = connected ? '已连接' : '未连接';
-  state.className = 'row-v ' + (connected ? 'ok' : 'off');
-  $(prefix + 'Ssid').textContent = connected ? d.ssid || '--' : '--';
-  $(prefix + 'Ip').textContent = connected ? d.ip || '--' : '--';
+  $(prefix + 'Ssid').textContent = d.sta ? d.ssid || '--' : '--';
   $(prefix + 'Rssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
+}
+
+function renderRelay(id, on) {
+  const seg = document.querySelector(`.seg[data-relay="${id}"]`);
+  if (!seg) {
+    return;
+  }
+  seg.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.classList.toggle('is-active', (btn.dataset.on === '1') === !!on);
+  });
 }
 
 function render(d) {
@@ -80,19 +81,19 @@ function render(d) {
   $('netAp').textContent = d.ap_ssid + ' / ' + d.ap_ip;
   $('tempValue').textContent = d.temp === null ? '--' : d.temp;
 
+  $('heroState').textContent = d.sta ? '在线' : '离线';
+  $('heroIp').textContent = d.sta ? d.ip || '--' : '未连接 WiFi';
+
   if (!relayBusy) {
-    $('relay1').checked = !!d.relay1;
-    $('relay2').checked = !!d.relay2;
+    renderRelay(1, d.relay1);
+    renderRelay(2, d.relay2);
   }
 
-  const badge = $('sessionBadge');
-  badge.textContent = d.state || '--';
-  badge.className = 'badge' + (d.state === '错误' ? ' err' : (d.state === '待机' ? '' : ' busy'));
+  $('sessionBadge').textContent = d.state || '--';
   $('sessionHint').textContent = SESSION_HINTS[d.state] || '';
 
   $('settingsSsid').textContent = d.sta ? d.ssid || '--' : '--';
   $('wifiState').textContent = d.sta ? '已连接' : '未连接';
-  $('wifiState').className = 'row-v ' + (d.sta ? 'ok' : 'off');
   $('wifiSsid').textContent = d.sta ? d.ssid || '--' : '--';
   $('wifiIp').textContent = d.sta ? d.ip || '--' : '--';
   $('wifiRssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
@@ -110,7 +111,11 @@ async function refresh() {
 /* ------------------------------------------------------------ 操作 */
 
 async function setRelay(id, on) {
+  if (relayBusy) {
+    return;
+  }
   relayBusy = true;
+  document.querySelectorAll('.seg-btn').forEach((b) => { b.disabled = true; });
   try {
     await fetch('/api/relay', {
       method: 'POST',
@@ -120,13 +125,14 @@ async function setRelay(id, on) {
   } catch (e) {
     /* 失败时下一轮轮询会纠正显示 */
   }
+  document.querySelectorAll('.seg-btn').forEach((b) => { b.disabled = false; });
   relayBusy = false;
   refresh();
 }
 
 /* ------------------------------------------------------------ 事件绑定 */
 
-document.querySelectorAll('.tab').forEach((el) => {
+document.querySelectorAll('.pill-tab').forEach((el) => {
   el.addEventListener('click', () => {
     stack.length = 1;
     stack[0] = el.dataset.tab;
@@ -138,8 +144,13 @@ $('settingsBtn').addEventListener('click', () => go('settings'));
 $('backBtn').addEventListener('click', back);
 $('toWifiBtn').addEventListener('click', () => go('wifi'));
 
-$('relay1').addEventListener('change', (e) => setRelay(1, e.target.checked));
-$('relay2').addEventListener('change', (e) => setRelay(2, e.target.checked));
+document.querySelectorAll('.seg').forEach((seg) => {
+  seg.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setRelay(Number(seg.dataset.relay), btn.dataset.on === '1');
+    });
+  });
+});
 
 $('newTaskBtn').addEventListener('click', () => alert('任务功能待接入'));
 

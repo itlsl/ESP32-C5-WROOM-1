@@ -3,9 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#0d1117">
+  <meta name="theme-color" content="#ffffff">
   <title>智能体终端控制台</title>
-  <link rel="stylesheet" href="/app.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <!-- DM Sans 非阻塞加载：局域网上打不开字体站时不影响首屏，回退到 Inter / 系统字体 -->
+  <link rel="stylesheet" media="print" onload="this.media='all'"
+        href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="/app.css?v=2">
 </head>
 <body>
 
@@ -26,45 +31,54 @@
 
   <!-- 1 实时数据与继电器 -->
   <section class="view" data-view="live">
+    <div class="hero hero-blue">
+      <div class="hero-label">设备状态</div>
+      <div class="hero-title" id="heroState">--</div>
+      <div class="hero-sub mono" id="heroIp">--</div>
+    </div>
+
     <div class="card">
-      <div class="card-title">网络状态</div>
-      <div class="row"><span class="row-k">状态</span><span class="row-v" id="netState">--</span></div>
+      <div class="card-title">网络</div>
       <div class="row"><span class="row-k">WiFi 名称</span><span class="row-v" id="netSsid">--</span></div>
-      <div class="row"><span class="row-k">本机 IP</span><span class="row-v mono" id="netIp">--</span></div>
       <div class="row"><span class="row-k">信号强度</span><span class="row-v" id="netRssi">--</span></div>
       <div class="row"><span class="row-k">配网热点</span><span class="row-v" id="netAp">--</span></div>
     </div>
 
     <div class="card">
       <div class="card-title">实时数据</div>
-      <div class="metric">
-        <div class="metric-value"><span id="tempValue">--</span><span class="metric-unit">℃</span></div>
-        <div class="metric-label">环境温度</div>
+      <div class="stat">
+        <span class="stat-value" id="tempValue">--</span><span class="stat-unit">℃</span>
       </div>
+      <div class="stat-label">环境温度</div>
     </div>
 
     <div class="card">
       <div class="card-title">继电器控制</div>
-      <div class="row row-switch">
+      <div class="row row-ctl">
         <span class="row-k">继电器 1</span>
-        <label class="switch"><input type="checkbox" id="relay1"><span class="slider"></span></label>
+        <div class="seg" data-relay="1">
+          <button class="seg-btn" data-on="1">开</button>
+          <button class="seg-btn is-active" data-on="0">关</button>
+        </div>
       </div>
-      <div class="row row-switch">
+      <div class="row row-ctl">
         <span class="row-k">继电器 2</span>
-        <label class="switch"><input type="checkbox" id="relay2"><span class="slider"></span></label>
+        <div class="seg" data-relay="2">
+          <button class="seg-btn" data-on="1">开</button>
+          <button class="seg-btn is-active" data-on="0">关</button>
+        </div>
       </div>
     </div>
   </section>
 
   <!-- 2 会话 -->
   <section class="view" data-view="session" hidden>
-    <div class="card">
-      <div class="card-title">当前会话</div>
-      <div class="badge-row">
-        <span class="badge" id="sessionBadge">--</span>
-        <span class="badge-text" id="sessionHint">等待状态上报</span>
-      </div>
+    <div class="hero hero-magenta">
+      <div class="hero-label">当前会话</div>
+      <div class="hero-title" id="sessionBadge">--</div>
+      <div class="hero-sub" id="sessionHint">等待状态上报</div>
     </div>
+
     <div class="card">
       <div class="card-title">会话记录</div>
       <div class="empty">暂无会话记录</div>
@@ -73,22 +87,29 @@
 
   <!-- 3 任务 -->
   <section class="view" data-view="task" hidden>
+    <div class="hero hero-coral">
+      <div class="hero-label">任务</div>
+      <div class="hero-title">0</div>
+      <div class="hero-sub">当前没有待执行的任务</div>
+    </div>
+
     <div class="card">
-      <div class="card-title">任务列表</div>
       <div class="empty">暂无任务</div>
     </div>
-    <button class="btn btn-block" id="newTaskBtn">新建任务</button>
+
+    <button class="btn btn-primary" id="newTaskBtn">新建任务</button>
   </section>
 
   <!-- 设置 -->
   <section class="view" data-view="settings" hidden>
-    <div class="group">
-      <button class="group-item" id="toWifiBtn">
-        <span class="group-label">配置网络</span>
-        <span class="group-value" id="settingsSsid">--</span>
+    <div class="card card-flush">
+      <button class="nav-item" id="toWifiBtn">
+        <span class="nav-label">配置网络</span>
+        <span class="nav-value" id="settingsSsid">--</span>
         <svg class="ico arrow" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
       </button>
     </div>
+    <p class="note">更多设置项待补充。</p>
   </section>
 
   <!-- 网络配置 -->
@@ -106,7 +127,7 @@
       <form id="wifiForm" autocomplete="off">
         <input type="text" name="ssid" placeholder="WiFi 名称" required>
         <input type="password" name="password" placeholder="WiFi 密码">
-        <button class="btn btn-block" type="submit">连接</button>
+        <button class="btn btn-primary" type="submit">连接</button>
       </form>
       <div class="tip" id="wifiMsg"></div>
     </div>
@@ -115,20 +136,20 @@
 </main>
 
 <nav class="tabbar" id="tabbar">
-  <button class="tab" data-tab="live">
+  <button class="pill-tab" data-tab="live">
     <svg class="ico" viewBox="0 0 24 24"><path d="M3 13h4l2.5 6 4-14 2.5 8h5"/></svg>
     <span>实时</span>
   </button>
-  <button class="tab" data-tab="session">
+  <button class="pill-tab" data-tab="session">
     <svg class="ico" viewBox="0 0 24 24"><path d="M20 12a8 8 0 0 1-8 8H7l-4 3V12a8 8 0 0 1 8-8h1a8 8 0 0 1 8 8Z"/></svg>
     <span>会话</span>
   </button>
-  <button class="tab" data-tab="task">
+  <button class="pill-tab" data-tab="task">
     <svg class="ico" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg>
     <span>任务</span>
   </button>
 </nav>
 
-<script src="/app.js"></script>
+<script src="/app.js?v=2"></script>
 </body>
 </html>

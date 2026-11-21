@@ -99,22 +99,30 @@ static int read_body(httpd_req_t *req, char *buf, size_t cap)
 
 /* ---------------------------------------------------------------- 路由 */
 
+/** 发静态资源：禁止缓存，改了样式刷新即可见。 */
+static esp_err_t send_asset(httpd_req_t *req, const char *data, size_t len, const char *ctype)
+{
+    httpd_resp_set_type(req, ctype);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, data, len);
+}
+
 static esp_err_t root_get(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, index_html_start, index_html_end - index_html_start);
+    return send_asset(req, index_html_start, index_html_end - index_html_start,
+                      "text/html; charset=utf-8");
 }
 
 static esp_err_t css_get(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "text/css; charset=utf-8");
-    return httpd_resp_send(req, app_css_start, app_css_end - app_css_start);
+    return send_asset(req, app_css_start, app_css_end - app_css_start,
+                      "text/css; charset=utf-8");
 }
 
 static esp_err_t js_get(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "application/javascript; charset=utf-8");
-    return httpd_resp_send(req, app_js_start, app_js_end - app_js_start);
+    return send_asset(req, app_js_start, app_js_end - app_js_start,
+                      "application/javascript; charset=utf-8");
 }
 
 static esp_err_t status_get(httpd_req_t *req)

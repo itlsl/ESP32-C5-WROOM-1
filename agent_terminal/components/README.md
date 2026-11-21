@@ -10,7 +10,7 @@
 | [sensor](sensor/README.md) | 温度采集 | 只做接口，型号未定 |
 | [relay](relay/README.md) | 两路继电器 | 完成 |
 | [net](net/README.md) | WiFi APSTA（配网热点 + 外部连接）+ 凭据管理 + captive DNS | 完成，WebSocket 待接 |
-| [web](web/README.md) | 本地 Web 控制台：状态 / 继电器 / 配网（HTTP :80，手机端微信式布局） | 完成 |
+| [web](web/README.md) | 本地 Web 控制台：状态 / 继电器 / 配网（HTTP :80，手机端 MiniMax 设计系统） | 完成 |
 | [app](app/README.md) | 会话状态机 | 骨架 |
 | [ui](ui/README.md) | 圆形屏幕 5 分区仪表盘 + 小智页轮播 | 完成 |
 

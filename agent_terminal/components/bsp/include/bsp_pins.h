@@ -27,12 +27,23 @@
 #define BSP_PIN_RELAY1 GPIO_NUM_10
 #define BSP_PIN_RELAY2 GPIO_NUM_15
 
-/* 音频 I2S（ES8311 编解码器） */
+/* 音频 I2S（ES8311 编解码器）
+ *
+ * 注意：板上 I2S 的收发是接反的 —— 网表里
+ *   GPIO12 → U2.7 = ASDOUT（ES8311 的 ADC 串行数据**输出**）
+ *   GPIO23 → U2.9 = DSDIN （ES8311 的 DAC 串行数据**输入**）
+ * 直接按网表名字接，就是「芯片的发送脚怼在 codec 的输出脚上」：
+ * 输出对输出打架，播放时每个 BCLK 跳变都产生电流脉冲，把 3.3V 轨拉塌成棕断复位，
+ * 喇叭里听到的「哒哒」声正是打架产生的咔哒声而不是音频。
+ * 所以这里把两个引脚的角色对调：
+ *   芯片发送（喂给 DAC）走 GPIO23 → 板上接的是 DSDIN ✔
+ *   芯片接收（来自 ADC）走 GPIO12 → 板上接的是 ASDOUT ✔
+ */
 #define BSP_PIN_I2S_MCLK GPIO_NUM_25
 #define BSP_PIN_I2S_BCLK GPIO_NUM_11
 #define BSP_PIN_I2S_LRCLK GPIO_NUM_24
-#define BSP_PIN_I2S_DIN GPIO_NUM_23 /* 芯片接收：codec ADC → ESP32 */
-#define BSP_PIN_I2S_DOUT GPIO_NUM_12 /* 芯片发送：ESP32 → codec DAC */
+#define BSP_PIN_I2S_DIN GPIO_NUM_12  /* 芯片接收：codec ADC → ESP32 */
+#define BSP_PIN_I2S_DOUT GPIO_NUM_23 /* 芯片发送：ESP32 → codec DAC */
 
 /* 功放控制（NS4150B CTRL，低电平进入关断） */
 #define BSP_PIN_AMP_CTRL GPIO_NUM_5
@@ -49,3 +60,8 @@
 /* I2C 参数 */
 #define BSP_I2C_CLK_HZ 400000
 #define BSP_I2C_TIMEOUT_MS 100
+
+/* 空闲接口 CN1：CN1.1 = GND，CN1.2 = IO4。
+   IO4 同时是 ADC1 通道 3 —— 用来测喇叭两端的波形（需外接 10K/10K 分压）。
+   原理图上 CN1 原本是给温度采集模块预留的。 */
+#define BSP_PIN_SPEAKER_ADC GPIO_NUM_4

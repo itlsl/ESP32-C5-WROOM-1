@@ -1,0 +1,580 @@
+/* Hallmark · shape: app screen · theme: MiniMax (by request, DESIGN-minimax.md) · surface: absolute · posture: committed · hero: none (app screen) · nav: top bar, centred title, gear at right · footer: none · job: watch the terminal, drive the relays, configure the network */
+/* Hallmark · pre-emit critique: P4 H4 E3 S4 R5 V3 · weakest: E, colours and faces sat outside the token block and the paper was an untinted white; fix: every colour and face now resolves through :root, and each identity card carries one hue */
+/* Hallmark · waive 7b · the locked system names canvas #ffffff as its paper · MiniMax ships pure white */
+/* Hallmark · waive 24b · MiniMax's own spacing scale carries 12 and 20 · MiniMax spacing is the locked design, so 12 and 20 stay */
+/* Hallmark · dismissed F4 · the two circular buttons sit in the top bar, not a hero · an app screen has no filled button pair */
+/* Hallmark · dismissed F5 · the gear uses the system's button-icon-circular recipe · canvas fill, hairline ring, 36px */
+/* Hallmark · finish-review: subagent · 8 findings · 8 resolved · gap: no screenshots, the render tier is unverified */
+
+/* MiniMax 设计系统落地（DESIGN-minimax.md）
+   原则：白底画布、近黑主 CTA、药丸形控件、1px hairline 边框、平面无重阴影；
+   品牌色（coral / magenta / blue / purple）只出现在「身份卡」上，不用于普通按钮与文字。 */
+
+:root {
+  /* 表面 */
+  --canvas: #ffffff;
+  --surface: #f7f8fa;
+  --surface-soft: #f2f3f5;
+  --hairline: #e5e7eb;
+  --hairline-soft: #eaecf0;
+
+  /* 文字 */
+  --ink: #0a0a0a;
+  --ink-strong: #000000;
+  --slate: #45515e;
+  --steel: #5f5f5f;
+  /* 深过规范原值：原 stone/muted 在白底上只有 3.26:1 / 2.32:1，正文读不清 */
+  --stone: #6b6e74;
+  --muted: #6f7278;
+
+  /* 品牌色 */
+  --primary: #0a0a0a;
+  --on-primary: #ffffff;
+  --charcoal-press: #222222;
+  --brand-coral: #ff5530;
+  --brand-magenta: #ea5ec1;
+  --brand-blue: #1456f0;
+  --brand-blue-deep: #1d4ed8;
+  --brand-blue-200: #bfdbfe;
+
+  /* 语义 */
+  --success-bg: #e8ffea;
+  --success-text: #0f7d52;
+  --danger: #b33f3f;
+
+  /* 字体 */
+  --font-body: "DM Sans", Inter, -apple-system, BlinkMacSystemFont, "Helvetica Neue",
+               "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+  --font-mono: "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* 圆角 */
+  --r-md: 8px;
+  --r-xl: 16px;
+  --r-hero: 32px;
+  --r-full: 9999px;
+
+  /* 尺寸 */
+  --topbar-h: 56px;
+  --tabbar-h: 64px;
+}
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+[hidden] { display: none !important; }
+
+html {
+  overflow-x: clip;
+  scrollbar-color: var(--hairline) var(--canvas);
+}
+
+body {
+  margin: 0;
+  overflow-x: clip;
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 16px;
+  line-height: 1.5;
+  overscroll-behavior-y: none;
+  -webkit-font-smoothing: antialiased;
+  caret-color: var(--brand-blue-deep);
+}
+
+::selection { background: var(--brand-blue-200); color: var(--ink-strong); }
+
+:focus-visible {
+  outline: 2px solid var(--brand-blue-deep);
+  outline-offset: 2px;
+}
+
+.mono { font-family: var(--font-mono); }
+
+/* ------------------------------------------------------------ 顶栏 */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  height: calc(var(--topbar-h) + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) 12px 0;
+  background: var(--canvas);
+  border-bottom: 1px solid var(--hairline-soft);
+}
+
+.topbar-title {
+  flex: 1;
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.icon-btn {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-full);
+  background: var(--canvas);
+  color: var(--ink);
+  cursor: pointer;
+  transition: background 150ms ease;
+}
+
+.icon-btn:active { background: var(--surface); }
+
+/* 返回按钮在主视图隐藏但保留占位，标题才不会被挤偏 */
+.icon-btn.is-off { visibility: hidden; pointer-events: none; }
+
+.ico {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ico.arrow { width: 16px; height: 16px; color: var(--stone); }
+
+/* ------------------------------------------------------------ 内容区 */
+.content {
+  padding: 16px 16px calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 24px);
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+/* 身份卡 —— 32px 圆角品牌色卡，与 16px 白卡形成半径对比 */
+.hero {
+  border-radius: var(--r-hero);
+  padding: 32px;
+  margin-bottom: 16px;
+  color: var(--on-primary);
+}
+
+.hero-blue { background: var(--brand-blue); }
+.hero-magenta { background: var(--brand-magenta); }
+.hero-coral { background: var(--brand-coral); }
+
+.hero-title {
+  font-size: 40px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -1px;
+  margin-top: 4px;
+  text-wrap: balance;
+}
+
+.hero-sub {
+  font-size: 14px;
+  opacity: 0.85;
+  margin-top: 4px;
+}
+
+/* 白卡 —— 16px 圆角 + 1px hairline，平面无阴影 */
+.card {
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-xl);
+  padding: 24px;
+  margin-bottom: 16px;
+}
+
+.card-flush { padding: 0; overflow: hidden; }
+
+.card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--steel);
+  margin-bottom: 12px;
+}
+
+/* 数据表行 —— 表格形式，只有底部细分隔线 */
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--hairline-soft);
+}
+
+.card-title + .row { border-top: 0; }
+
+.row-k { flex: none; font-size: 14px; color: var(--slate); }
+.row-v { font-size: 14px; font-weight: 500; color: var(--ink); text-align: right; word-break: break-all; }
+
+.row-ctl { padding: 16px 0; }
+
+/* 大数值 */
+.stat { display: flex; align-items: baseline; gap: 4px; }
+
+.stat-value {
+  font-size: 40px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -1px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-unit { font-size: 18px; color: var(--stone); }
+.stat-label { font-size: 13px; color: var(--stone); margin-top: 2px; }
+
+/* ------------------------------------------------------------ 药丸分段按钮 */
+.seg { display: flex; gap: 8px; flex: none; }
+
+.seg-btn {
+  min-width: 56px;
+  padding: 8px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-full);
+  background: var(--canvas);
+  color: var(--steel);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+
+.seg-btn.is-active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.seg-btn:active { background: var(--charcoal-press); color: var(--on-primary); }
+
+/* 禁用态：底与字都要够对比度（4.5:1），所以用 surface-soft 配 steel */
+.seg-btn:disabled { background: var(--surface-soft); border-color: var(--surface-soft); color: var(--steel); }
+
+/* ------------------------------------------------------------ 列表项 */
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 16px 24px;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.nav-item:active { background: var(--surface); }
+.nav-label { flex: 1; }
+.nav-value { font-size: 13px; color: var(--stone); }
+
+.note {
+  font-size: 13px;
+  color: var(--muted);
+  padding: 0 4px;
+  margin: 0 0 16px;
+  min-height: 1lh;
+}
+
+.note.ok { color: var(--success-text); }
+.note.bad { color: var(--danger); }
+
+/* ------------------------------------------------------------ 空状态 */
+.empty {
+  padding: 40px 0;
+  text-align: center;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+/* ------------------------------------------------------------ 表单 */
+input[type="text"],
+input[type="password"] {
+  display: block;
+  width: 100%;
+  height: 44px;
+  margin-bottom: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 16px;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+input::placeholder { color: var(--muted); }
+
+/* 聚焦态：用 outline 在边框内侧画出 2px 蓝边，不改 padding 所以文字不跳 */
+input:focus-visible {
+  outline: 2px solid var(--brand-blue-deep);
+  outline-offset: -2px;
+}
+
+.btn {
+  display: block;
+  width: 100%;
+  height: 44px;
+  padding: 12px 24px;
+  border: 0;
+  border-radius: var(--r-full);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 150ms ease;
+}
+
+.btn-primary { background: var(--primary); color: var(--on-primary); }
+.btn-primary:active { background: var(--charcoal-press); }
+.btn-primary:disabled { background: var(--surface-soft); color: var(--steel); }
+
+.btn-secondary {
+  background: var(--canvas);
+  color: var(--ink);
+  border: 1px solid var(--hairline);
+}
+
+.btn-secondary:active { background: var(--surface); }
+
+/* ------------------------------------------------------------ 热点列表 */
+/* 控制台的「配置网络」和配网页共用这一套组件 */
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--hairline-soft);
+}
+
+.card-head span {
+  flex: 1;
+  font-size: 14px;
+  color: var(--slate);
+}
+
+.btn-quiet {
+  width: auto;
+  height: 36px;
+  padding: 8px 16px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.btn-quiet:active { background: var(--surface-soft); }
+.btn-quiet:disabled { background: var(--surface-soft); color: var(--steel); }
+
+.ap-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--hairline-soft);
+  cursor: pointer;
+}
+
+.ap-row:last-child { border-bottom: 0; }
+.ap-row:active { background: var(--surface); }
+.ap-row.sel { background: var(--surface); }
+
+.ap-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ap-rssi {
+  flex: none;
+  font-size: 13px;
+  color: var(--stone);
+  font-variant-numeric: tabular-nums;
+}
+
+.ap-lock {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: var(--stone);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ap-empty {
+  color: var(--muted);
+  cursor: default;
+  justify-content: center;
+}
+
+/* 正在连的那个热点：标一个「已连接」，点它就是断开 */
+.ap-row.is-current { background: var(--surface); }
+
+.ap-tag {
+  flex: none;
+  padding: 2px 10px;
+  border-radius: var(--r-full);
+  background: var(--success-bg);
+  color: var(--success-text);
+  font-size: 12px;
+}
+
+/* 密码框里的显示/隐藏：纯文字按钮，不用眼睛图形 */
+.pw-wrap { position: relative; }
+
+.pw-wrap input { padding-right: 56px; }
+
+.pw-toggle {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: var(--stone);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: color 150ms ease, background 150ms ease;
+}
+
+.pw-toggle:hover { color: var(--ink); }
+.pw-toggle:active { background: var(--surface-soft); }
+
+/* 选中热点后就地展开的密码表单 */
+.ap-form {
+  padding: 4px 24px 20px;
+}
+
+.ap-form input {
+  width: 100%;
+  height: 44px;
+  margin-bottom: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 16px;
+}
+
+.ap-form .btn { height: 44px; }
+
+.ap-form-row {
+  display: flex;
+  gap: 8px;
+}
+
+.ap-form-row .btn-secondary {
+  flex: none;
+  width: auto;
+  padding: 12px 24px;
+}
+
+/* 当前连接条 */
+.strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+  padding: 12px 20px;
+  border-radius: var(--r-xl);
+  font-size: 14px;
+}
+
+.strip-info { background: var(--success-bg); color: var(--success-text); }
+
+.strip .dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: var(--r-full);
+  background: currentColor;
+}
+
+.strip b { font-weight: 600; }
+
+.tip { min-height: 1lh; margin-top: 12px; font-size: 13px; color: var(--steel); }
+.tip.ok { color: var(--success-text); }
+.tip.bad { color: var(--danger); }
+
+/* ------------------------------------------------------------ 底部 Tab */
+.tabbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  height: calc(var(--tabbar-h) + env(safe-area-inset-bottom));
+  padding: 12px 16px env(safe-area-inset-bottom);
+  background: var(--canvas);
+  border-top: 1px solid var(--hairline-soft);
+}
+
+.pill-tab {
+  flex: 1;
+  max-width: 160px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 8px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-full);
+  background: var(--canvas);
+  color: var(--steel);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.pill-tab:active { background: var(--surface); }
+
+.pill-tab .ico { width: 16px; height: 16px; }
+
+.pill-tab.is-active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------ 动效降级 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,23 @@
+/* Hallmark · shape: app screen · theme: MiniMax (by request, DESIGN-minimax.md) · surface: absolute · posture: committed · hero: none (app screen) · nav: top bar, centred title · footer: none · job: get the terminal onto the user's WiFi */
+/* Hallmark · pre-emit critique: P4 H4 E4 S4 R5 V3 · weakest: E, the shared sheet hides these basics from this page; fix: the page carries its own stamp, overflow guard and focus ring */
+
+html,
+body { overflow-x: clip; }
+
+:focus-visible {
+  outline: 2px solid var(--brand-blue-deep);
+  outline-offset: 2px;
+}
+
+/* 配网页专用样式。令牌、基础组件与热点列表全部来自 app.css
+   （同一套 MiniMax 设计系统，热点列表两个页面共用）。 */
+
+/* 页脚说明 */
+.foot {
+  margin: 0 4px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.foot b { color: var(--slate); font-weight: 600; }

@@ -73,6 +73,19 @@ esp_err_t display_push_frame(const uint16_t *frame);
  */
 esp_err_t display_copy_logo(uint16_t *dst);
 
+/**
+ * @brief 把内嵌小智图的第 y 行起、rows 行拷进调用方的缓冲（不刷屏）。
+ */
+esp_err_t display_copy_logo_band(int y, int rows, uint16_t *dst);
+
+/**
+ * @brief 刷一条横向分区（第 y 行起、rows 行）。
+ *
+ * 返回时这一笔 DMA 已经结束，调用方可以立刻复用 pixels 指向的缓冲。
+ * 供 UI 用「分区合成 + 分区刷」替代常驻整帧缓冲。
+ */
+esp_err_t display_push_band(int y, int rows, const uint16_t *pixels);
+
 /** 临时排查用：轮流尝试各种接口接法（QSPI 排列 / 4 线 SPI），每种保持几秒并刷测试图。 */
 void display_start_interface_sweep(void);
 

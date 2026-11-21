@@ -53,6 +53,15 @@
 #define C_OFF RGB565(72, 74, 80)
 #define C_TRACK RGB565(28, 33, 42)
 
+/* 当前合成窗口（屏幕坐标，左闭右开）。
+ *
+ * UI 不再持有一整帧 259KB 缓冲，而是每次只往一块 40 行的带缓冲里画。
+ * 所有绘制原语都经过 fb_put / fb_blend，这两个函数负责把窗口外的像素丢掉、
+ * 并把屏幕行号换算成带内行号 —— 其余绘制代码完全不用改。
+ */
+static int s_band_y0;
+static int s_band_y1 = FB_H;
+
 /* ---------------------------------------------------------------- 混色 */
 
 static inline uint8_t r5(uint16_t c) { return (uint8_t)((c >> 11) & 0x1F); }
@@ -78,10 +87,10 @@ static inline uint8_t mix8(uint8_t dst, uint8_t src, uint32_t a)
  */
 static void fb_blend(uint16_t *fb, int x, int y, uint16_t src, uint8_t alpha)
 {
-    if (alpha == 0 || x < 0 || x >= FB_W || y < 0 || y >= FB_H) {
+    if (alpha == 0 || x < 0 || x >= FB_W || y < s_band_y0 || y >= s_band_y1) {
         return;
     }
-    uint16_t *p = &fb[y * FB_W + x];
+    uint16_t *p = &fb[(y - s_band_y0) * FB_W + x];
     if (alpha >= 255) {
         *p = src;
         return;
@@ -103,8 +112,8 @@ static uint16_t color_mix(uint16_t a, uint16_t b, uint32_t t)
 
 static inline void fb_put(uint16_t *fb, int x, int y, uint16_t c)
 {
-    if (x >= 0 && x < FB_W && y >= 0 && y < FB_H) {
-        fb[y * FB_W + x] = c;
+    if (x >= 0 && x < FB_W && y >= s_band_y0 && y < s_band_y1) {
+        fb[(y - s_band_y0) * FB_W + x] = c;
     }
 }
 
@@ -355,10 +364,11 @@ static void fb_blit_disc(uint16_t *fb, int cx, int cy, int r, const uint16_t *sr
             int sy = dy * sh / (2 * r);
             int x = cx - r + dx;
             int y = cy - r + dy;
-            if (x < 0 || x >= FB_W || y < 0 || y >= FB_H) {
+            if (x < 0 || x >= FB_W || y < s_band_y0 || y >= s_band_y1) {
                 continue;
             }
-            fb[y * FB_W + x] = color_mix(src[sy * sw + sx], fb[y * FB_W + x], mix);
+            uint16_t *p = &fb[(y - s_band_y0) * FB_W + x];
+            *p = color_mix(src[sy * sw + sx], *p, mix);
         }
     }
 }
@@ -446,13 +456,17 @@ static void draw_relay(uint16_t *fb, int cx, int index, bool on)
     fb_text(fb, UI_FONT_S30, tx, 316, state, on ? C_GREEN : C_OFF, 0);
 }
 
-void ui_draw_dashboard(uint16_t *fb, const ui_state_t *st)
+void ui_draw_dashboard_band(uint16_t *fb, const ui_state_t *st, int y0, int rows)
 {
-    /* 底色：上深下更深的竖向渐变 */
-    for (int y = 0; y < FB_H; y++) {
+    s_band_y0 = y0;
+    s_band_y1 = y0 + rows;
+
+    /* 底色：上深下更深的竖向渐变（只填本带） */
+    for (int y = s_band_y0; y < s_band_y1; y++) {
         uint16_t c = color_mix(C_BG_TOP, C_BG_BOTTOM, (uint32_t)(y * 255 / (FB_H - 1)));
+        uint16_t *row = &fb[(y - s_band_y0) * FB_W];
         for (int x = 0; x < FB_W; x++) {
-            fb[y * FB_W + x] = c;
+            row[x] = c;
         }
     }
 
@@ -482,16 +496,17 @@ void ui_draw_dashboard(uint16_t *fb, const ui_state_t *st)
     /* 屏幕内缘的一圈细环，像设备边框 */
     fb_ring(fb, FB_CX, FB_CY, 178.0f, 0xFFFF, 26, 1.6f);
 
-    /* 圆外填黑 */
-    for (int y = 0; y < FB_H; y++) {
+    /* 圆外填黑（只填本带） */
+    for (int y = s_band_y0; y < s_band_y1; y++) {
         int half = chord_half(y);
         int x0 = 180 - half;
         int x1 = 180 + half;
+        uint16_t *row = &fb[(y - s_band_y0) * FB_W];
         for (int x = 0; x < x0; x++) {
-            fb[y * FB_W + x] = 0;
+            row[x] = 0;
         }
         for (int x = x1 + 1; x < FB_W; x++) {
-            fb[y * FB_W + x] = 0;
+            row[x] = 0;
         }
     }
 }

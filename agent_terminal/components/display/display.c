@@ -24,6 +24,7 @@
 #include "esp_lcd_st77916.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "st77916_init.h"
 
@@ -55,6 +56,15 @@ static void set_window(int nbytes, uint16_t x0, uint16_t x1, uint16_t y0, uint16
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_io;
 static uint16_t *s_buf;
+
+/* 颜色传输完成信号量。
+ *
+ * esp_lcd_panel_io_tx_color() 内部是 spi_device_queue_trans() **异步排队**，
+ * 函数返回时 DMA 可能还在读调用方的缓冲。分块刷屏时如果立刻用同一块 s_buf
+ * 准备下一块，上一块还在传输的像素就会被踩坏 —— 这就是之前块边界细横线的根因。
+ * 每笔颜色传输结束后由 lcd_trans_done() 给信号量，调用方等它再复用缓冲。
+ */
+static SemaphoreHandle_t s_color_done;
 
 /* 临时排查：接口模式扫描。
  *
@@ -121,12 +131,39 @@ static const char *s_lcd_pin_names[LCD_PIN_COUNT] = {
     "SCK", "RST", "CS", "D0", "D1", "D2", "D3",
 };
 
+/** 颜色传输完成回调（ISR 上下文）。 */
 static bool lcd_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
 {
     (void)io;
     (void)edata;
     (void)user_ctx;
-    return false;
+    BaseType_t woken = pdFALSE;
+    if (s_color_done != NULL) {
+        xSemaphoreGiveFromISR(s_color_done, &woken);
+    }
+    return woken == pdTRUE;
+}
+
+/**
+ * @brief 刷一块矩形，并等这一笔 DMA 真正结束。
+ *
+ * 调用方在返回后可以安全复用/覆盖 pixels 指向的缓冲。
+ */
+static esp_err_t draw_bitmap_sync(int x0, int y0, int x1, int y1, const void *pixels)
+{
+    if (s_color_done != NULL) {
+        xSemaphoreTake(s_color_done, 0); /* 丢掉上一笔遗留的完成信号 */
+    }
+    esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, x0, y0, x1, y1, pixels);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (s_color_done != NULL &&
+        xSemaphoreTake(s_color_done, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ESP_LOGW(TAG, "等待刷屏 DMA 完成超时");
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
 }
 
 /**
@@ -230,8 +267,7 @@ static esp_err_t flush_area(int x, int y, int w, int h, const uint16_t *src, uin
             }
         }
 
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(s_panel, x, y + row, x + w, y + row + rows, s_buf),
-                            TAG, "刷屏失败");
+        ESP_RETURN_ON_ERROR(draw_bitmap_sync(x, y + row, x + w, y + row + rows, s_buf), TAG, "刷屏失败");
         row += rows;
     }
     return ESP_OK;
@@ -538,6 +574,11 @@ esp_err_t display_init(void)
     /* 分块缓冲（40 行 / 28.8KB）改成**按需申请**：整屏 UI 自己带一块常驻缓冲，
      * 用不到 fill_rect / draw_area 的时候这 28.8KB 就留给别的组件。 */
     ESP_LOGI(TAG, "面板初始化前剩余堆 %u", (unsigned)esp_get_free_heap_size());
+
+    if (s_color_done == NULL) {
+        s_color_done = xSemaphoreCreateBinary();
+        ESP_RETURN_ON_FALSE(s_color_done != NULL, ESP_ERR_NO_MEM, TAG, "创建刷屏完成信号量失败");
+    }
 
     build_sweep_table();
     ESP_RETURN_ON_ERROR(panel_setup_qspi(&s_wiring_base, s_perm[0], &s_qspi_default), TAG, "面板初始化失败");
@@ -900,8 +941,7 @@ esp_err_t display_draw_image(void)
     }
 
     memcpy(full, s_display_img, bytes);
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(s_panel, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, full),
-                        TAG, "刷图片失败");
+    ESP_RETURN_ON_ERROR(draw_bitmap_sync(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, full), TAG, "刷图片失败");
     free(full);
     ESP_LOGI(TAG, "整屏图刷完（%u 字节，一笔传输），剩余堆 %u",
              (unsigned)bytes, (unsigned)esp_get_free_heap_size());
@@ -924,6 +964,19 @@ esp_err_t display_copy_logo(uint16_t *dst)
 }
 
 /**
+ * @brief 把内嵌小智图的第 y 行起、rows 行拷进调用方缓冲（不刷屏）。
+ */
+esp_err_t display_copy_logo_band(int y, int rows, uint16_t *dst)
+{
+    ESP_RETURN_ON_FALSE(dst != NULL, ESP_ERR_INVALID_ARG, TAG, "目标缓冲为空");
+    ESP_RETURN_ON_FALSE(y >= 0 && rows > 0 && y + rows <= DISPLAY_HEIGHT, ESP_ERR_INVALID_ARG, TAG,
+                        "分区越界");
+    memcpy(dst, &s_display_img[(size_t)y * DISPLAY_WIDTH],
+           (size_t)rows * DISPLAY_WIDTH * sizeof(uint16_t));
+    return ESP_OK;
+}
+
+/**
  * @brief 把调用方合成好的一整帧（360×360 RGB565）刷到屏幕上。
  *
  * 帧缓冲必须放在内部 SRAM（SPI 的 DMA 不能读 flash），且**必须一笔发完**：
@@ -935,9 +988,21 @@ esp_err_t display_push_frame(const uint16_t *frame)
     ESP_RETURN_ON_FALSE(s_panel != NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏未初始化");
     ESP_RETURN_ON_FALSE(frame != NULL, ESP_ERR_INVALID_ARG, TAG, "帧缓冲为空");
 
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(s_panel, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, frame),
-                        TAG, "刷整屏失败");
+    ESP_RETURN_ON_ERROR(draw_bitmap_sync(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, frame), TAG, "刷整屏失败");
     return ESP_OK;
+}
+
+/**
+ * @brief 刷一条横向分区（第 y 行起、rows 行）。
+ *
+ * 返回时这一笔 DMA 已经结束，调用方可以立刻复用 pixels。
+ */
+esp_err_t display_push_band(int y, int rows, const uint16_t *pixels)
+{
+    ESP_RETURN_ON_FALSE(s_panel != NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏未初始化");
+    ESP_RETURN_ON_FALSE(pixels != NULL && y >= 0 && rows > 0 && y + rows <= DISPLAY_HEIGHT,
+                        ESP_ERR_INVALID_ARG, TAG, "分区参数无效");
+    return draw_bitmap_sync(0, y, DISPLAY_WIDTH, y + rows, pixels);
 }
 
 esp_err_t display_draw_test_pattern(void)
@@ -964,8 +1029,7 @@ esp_err_t display_draw_test_pattern(void)
             bool white = ((px / tile) + (py / tile)) % 2 == 0;
             s_buf[i] = white ? 0xFFFF : 0x0000;
         }
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(s_panel, 0, ty, DISPLAY_WIDTH, ty + rows, s_buf),
-                            TAG, "刷棋盘格失败");
+        ESP_RETURN_ON_ERROR(draw_bitmap_sync(0, ty, DISPLAY_WIDTH, ty + rows, s_buf), TAG, "刷棋盘格失败");
     }
 
     /* 下段：8 级灰阶 */

@@ -15,7 +15,7 @@ static const char *TAG = "app";
 
 static app_state_t s_state = APP_STATE_IDLE;
 
-static const char *state_name(app_state_t state)
+const char *app_state_name(app_state_t state)
 {
     switch (state) {
     case APP_STATE_IDLE:
@@ -39,7 +39,7 @@ static void set_state(app_state_t state)
     if (s_state == state) {
         return;
     }
-    ESP_LOGI(TAG, "状态: %s -> %s", state_name(s_state), state_name(state));
+    ESP_LOGI(TAG, "状态: %s -> %s", app_state_name(s_state), app_state_name(state));
     s_state = state;
 }
 

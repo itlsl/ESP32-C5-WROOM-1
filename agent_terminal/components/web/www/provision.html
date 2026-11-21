@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff">
+  <title>配置网络 - 智能体终端控制台</title>
+  <meta name="description" content="为 ESP32-C5 智能体终端选择 WiFi 网络并设置密码。">
+  <link rel="stylesheet" href="/app.css?v=5">
+  <link rel="stylesheet" href="/provision.css?v=1">
+</head>
+<body>
+
+<header class="topbar">
+  <span class="icon-btn is-off" aria-hidden="true"></span>
+  <h1 class="topbar-title" id="pageTitle">配置网络</h1>
+  <span class="icon-btn is-off" aria-hidden="true"></span>
+</header>
+
+<main class="content">
+
+  <div class="strip strip-info" id="curBox" hidden>
+    <span class="dot"></span><span>当前连接：<b id="curSsid">--</b></span>
+  </div>
+
+  <div class="card card-flush">
+    <div class="card-head">
+      <span id="scanState">点「扫描网络」查找附近 WiFi</span>
+      <button class="btn btn-quiet" id="scanBtn">扫描网络</button>
+    </div>
+    <div id="apList">
+      <div class="ap-row ap-empty">
+        <span class="ap-name">还没有扫描</span>
+      </div>
+    </div>
+  </div>
+
+  <p class="note" id="tip"></p>
+
+  <p class="foot">
+    配网热点：<b id="apSsid">agent_terminal</b>，地址 <b id="apIp">10.10.10.10</b><br>
+    连上热点后浏览器打开上面的地址就能配网。
+  </p>
+
+</main>
+
+<script src="/netscan.js?v=2"></script>
+<script src="/provision.js?v=2"></script>
+</body>
+</html>

@@ -13,6 +13,8 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "driver/ledc.h"
+#include "driver/pulse_cnt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -34,7 +36,16 @@ extern const uint8_t voice_test_pcm_start[] asm("_binary_voice_test_pcm_start");
 extern const uint8_t voice_test_pcm_end[]   asm("_binary_voice_test_pcm_end");
 
 #define SELFTEST_CHUNK_SAMPLES 320                        /* 20ms @16kHz */
-#define SELFTEST_REC_BYTES (2 * 16000 * 2)                /* 录 2 秒 */
+#define SELFTEST_REC_BYTES (1 * 16000 * 2)                /* 每次录 1 秒 */
+
+/* 是否把录音 hex dump 到串口。32KB 数据在 115200 下要灌 64KB 文本、耗时约 6 秒，
+   会把串口占满、拖慢其它任务。调麦克风时打开，用来还原 WAV 试听；
+   平时听音测试关掉。 */
+#define SELFTEST_DUMP_PCM 1
+
+/* 电平超过此阈值才转储 PCM。低于它说明麦克风没收到声音，
+   转储出来只是一片常数，浪费串口带宽也没意义。 */
+#define SELFTEST_DUMP_THRESHOLD 100
 #define SELFTEST_IDLE_CHUNKS 25
 
 
@@ -43,12 +54,14 @@ extern const uint8_t voice_test_pcm_end[]   asm("_binary_voice_test_pcm_end");
  *
  * 用 hex 而不是原始字节：串口链路（以及日志缓冲）可能对控制字符做处理，
  * hex 是纯 ASCII，解析时容错最好。解析格式：
- *   === PCM BEGIN <字节数> ===  <若干行纯 hex>  === PCM END ===
+ *   === PCM BEGIN <字节数> ===
+ *   <偏移> <hex>        ← 每行 64 字节，行首偏移用于校验有无丢行
+ *   === PCM END ===
  */
 static void dump_hex(const uint8_t *data, size_t len)
 {
     static const char hexd[] = "0123456789abcdef";
-    char line[128]; /* 每次 64 字节 → 128 个 hex 字符 */
+    char line[160]; /* 6 位偏移 + 空格 + 128 个 hex 字符 */
 
     printf("=== PCM BEGIN %u ===\n", (unsigned)len);
     for (size_t off = 0; off < len; off += 64) {
@@ -56,11 +69,12 @@ static void dump_hex(const uint8_t *data, size_t len)
         if (n > 64) {
             n = 64;
         }
+        int pos = snprintf(line, sizeof(line), "%06x ", (unsigned)off);
         for (size_t i = 0; i < n; i++) {
-            line[i * 2] = hexd[data[off + i] >> 4];
-            line[i * 2 + 1] = hexd[data[off + i] & 0x0F];
+            line[pos + i * 2] = hexd[data[off + i] >> 4];
+            line[pos + i * 2 + 1] = hexd[data[off + i] & 0x0F];
         }
-        fwrite(line, 1, n * 2, stdout);
+        fwrite(line, 1, (size_t)(pos + (int)n * 2), stdout);
         fputc('\n', stdout);
     }
     printf("=== PCM END ===\n");
@@ -75,50 +89,31 @@ static void dump_hex(const uint8_t *data, size_t len)
  * 读操作会占住 CPU，TX 队列一旦欠载，DAC 收到的就是断帧，喇叭里只有噪声。
  * 播放任务优先级更高，保证 TX 一直有数据可发。
  */
-static void playback_task(void *arg)
+static void __attribute__((unused)) playback_task(void *arg)
 {
     (void)arg;
-    const size_t voice_bytes = (size_t)(voice_test_pcm_end - voice_test_pcm_start);
     static int16_t tone[SELFTEST_CHUNK_SAMPLES];
+    memset(tone, 0, sizeof(tone)); /* 全程只喂零数据，不提任何内容 */
 
     vTaskDelay(pdMS_TO_TICKS(1500));
     while (true) {
-        /* ---------- 阶段 A：纯静音 6 秒 ----------
-           功放使能、I2S 在跑，但数据全 0。若还能听到沙沙声 → 是功放/DAC 自身噪声。 */
-        ESP_LOGW(TAG, "===== 阶段A：纯静音 6 秒（数据全 0）=====");
-        memset(tone, 0, sizeof(tone));
-        for (int i = 0; i < 300; i++) { /* 300 × 20ms = 6s */
+        /* 这一段只回答一个问题：沙沙声是 DAC 出来的，还是功放自己出来的？
+           DAC 硬静音（REG31 静音位）时如果沙沙照旧 → 与 DAC 无关，是功放/电源。 */
+
+        ESP_LOGW(TAG, "===== 静音段 15 秒：DAC 未静音，数据全 0 =====");
+        audio_set_output_mute(false);
+        audio_set_output_volume(AUDIO_DEFAULT_OUT_VOL);
+        for (int i = 0; i < 750; i++) { /* 750 × 20ms = 15s */
             size_t w = 0;
             audio_write((const uint8_t *)tone, sizeof(tone), &w, 1000);
         }
 
-        /* ---------- 阶段 B：1kHz 正弦 6 秒 ----------
-           若听到持续的单音 → DAC 数据通路正确，问题在别处；
-           若还是沙沙声 → 数据没正确到达 DAC。 */
-        ESP_LOGW(TAG, "===== 阶段B：1kHz 正弦 6 秒 =====");
-        uint16_t phase = 0;
-        const int step = (int)(65536.0 * 1000 / AUDIO_SAMPLE_RATE);
-        for (int i = 0; i < 300; i++) {
-            for (int j = 0; j < SELFTEST_CHUNK_SAMPLES; j++) {
-                tone[j] = (int16_t)(8000 * sinf(phase * 2.0 * M_PI / 65536.0));
-                phase = (uint16_t)(phase + step);
-            }
+        ESP_LOGW(TAG, "===== 静音段 15 秒：DAC 硬静音（REG31 静音位）=====");
+        audio_set_output_mute(true);
+        for (int i = 0; i < 750; i++) { /* 750 × 20ms = 15s */
             size_t w = 0;
             audio_write((const uint8_t *)tone, sizeof(tone), &w, 1000);
         }
-
-        /* ---------- 阶段 C：小智语音 ---------- */
-        ESP_LOGW(TAG, "===== 阶段C：小智语音（音量 80）=====");
-        audio_set_output_volume(80);
-        audio_play_pcm16_mono(voice_test_pcm_start, voice_bytes);
-
-        /* ---------- 阶段 D：音量 0 播语音 ----------
-           DAC 数字音量降到 0：若沙沙声消失 → 噪声来自数据通路；
-           若沙沙声不变 → 噪声来自功放/电源等模拟部分。 */
-        ESP_LOGW(TAG, "===== 阶段D：小智语音（音量 0，应完全无声）=====");
-        audio_set_output_volume(0);
-        audio_play_pcm16_mono(voice_test_pcm_start, voice_bytes);
-        audio_set_output_volume(80);
     }
 }
 
@@ -133,10 +128,30 @@ static void playback_task(void *arg)
  * 循环执行，方便电脑端被动抓串口。
  */
 
+/**
+ * @brief 诊断任务：跑完麦克风通路诊断后阻塞住，让录音任务独占后续时间。
+ */
+static volatile bool s_diag_done;
+
+static void audio_diag_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(500));
+    audio_diag_mic_probe();
+    s_diag_done = true;
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
 static void audio_selftest_task(void *arg)
 {
     (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    /* 等诊断任务跑完：两者都读同一个 I2S RX 通道，并发会互相抢数据。 */
+    while (!s_diag_done) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    vTaskDelay(pdMS_TO_TICKS(1500));
 
     int16_t chunk[SELFTEST_CHUNK_SAMPLES];
     uint8_t *rec = heap_caps_malloc(SELFTEST_REC_BYTES, MALLOC_CAP_INTERNAL);
@@ -149,37 +164,183 @@ static void audio_selftest_task(void *arg)
              (unsigned)esp_get_free_heap_size());
 
     while (true) {
-        /* 播放由独立的 playback_task 负责，这里只负责录音：
-           录满 2 秒后整段倒回电脑。 */
+        ESP_LOGW(TAG, "===== 开始录音 %u 字节（请对着麦克风说话）=====", (unsigned)SELFTEST_REC_BYTES);
         size_t rec_len = 0;
-        int32_t peak = 0;
         while (rec_len + sizeof(chunk) <= SELFTEST_REC_BYTES) {
             size_t read = 0;
             if (audio_read(rec + rec_len, sizeof(chunk), &read, 1000) != ESP_OK) {
+                ESP_LOGE(TAG, "自检：audio_read 失败（已录 %u 字节）", (unsigned)rec_len);
                 break;
-            }
-            for (int i = 0; i < (int)(read / sizeof(int16_t)); i++) {
-                int32_t v = ((int16_t *)(rec + rec_len))[i];
-                int32_t mag = (v < 0) ? -v : v;
-                if (mag > peak) {
-                    peak = mag;
-                }
             }
             rec_len += read;
         }
-        ESP_LOGI(TAG, "自检[A 录麦]：%u 字节，峰值 %ld（t=%lld ms）", (unsigned)rec_len,
-                 (long)peak, (long long)(esp_timer_get_time() / 1000));
 
-        if (rec_len > 0) {
-            dump_hex(rec, rec_len);
+        const size_t nsamp = rec_len / sizeof(int16_t);
+        const int16_t *s = (const int16_t *)rec;
+        int32_t peak = 0;
+        int64_t sum = 0, sumsq = 0;
+        uint32_t zero_cross = 0;
+        for (size_t i = 0; i < nsamp; i++) {
+            int32_t v = s[i];
+            int32_t mag = (v < 0) ? -v : v;
+            if (mag > peak) {
+                peak = mag;
+            }
+            sum += v;
+            sumsq += (int64_t)v * v;
+            if (i > 0 && ((s[i - 1] < 0) != (v < 0))) {
+                zero_cross++;
+            }
+        }
+        int32_t dc = nsamp ? (int32_t)(sum / (int64_t)nsamp) : 0;
+        int32_t rms = nsamp ? (int32_t)sqrt((double)sumsq / (double)nsamp) : 0;
+        uint32_t zcr = nsamp ? (uint32_t)(zero_cross * AUDIO_SAMPLE_RATE / nsamp) : 0;
+
+        ESP_LOGW(TAG, "自检[录麦]：%u 字节 / %u 样本，峰值 %ld，RMS %ld，DC %ld，过零率 %lu Hz（t=%lld ms）",
+                 (unsigned)rec_len, (unsigned)nsamp, (long)peak, (long)rms, (long)dc,
+                 (unsigned long)zcr, (long long)(esp_timer_get_time() / 1000));
+        if (rec_len == 0) {
+            ESP_LOGE(TAG, "自检：完全没有读到数据");
+        } else if (peak <= 8) {
+            ESP_LOGW(TAG, "自检：电平极低（峰值 <= 8 LSB），麦克风没有有效信号");
+        } else if (peak >= 32000) {
+            ESP_LOGW(TAG, "自检：接近削顶（峰值 >= 32000），需要降低输入增益");
+        } else {
+            ESP_LOGI(TAG, "自检：录音电平正常");
         }
 
-        vTaskDelay(pdMS_TO_TICKS(1000));
+#if SELFTEST_DUMP_PCM
+        /* 只在真的有信号时才转储，否则 192KB 文本全是常数，白白堵住串口。 */
+        if (rec_len > 0 && peak > SELFTEST_DUMP_THRESHOLD) {
+            ESP_LOGW(TAG, "自检：电平超过 %d，转储 PCM", SELFTEST_DUMP_THRESHOLD);
+            dump_hex(rec, rec_len);
+        } else {
+            ESP_LOGW(TAG, "自检：电平 %ld 未超过 %d，跳过转储",
+                     (long)peak, SELFTEST_DUMP_THRESHOLD);
+        }
+#endif
+
+        vTaskDelay(pdMS_TO_TICKS(200));
     }
+}
+
+/**
+ * @brief 用 PCNT 硬件计数器测某个 GPIO 上的实际方波频率（Hz）。
+ *
+ * 用来验证 I2S 的三根时钟线（MCLK/BCLK/LRCK）到底跑在多少 Hz —— 不需要示波器。
+ * 引脚本来就是 I2S 的输出，这里把它同时打开输入通路，用 PCNT 边沿计数，
+ * 不会影响原来的输出电平。
+ */
+static uint32_t measure_freq_hz(gpio_num_t pin, uint32_t ms, int *out_count)
+{
+    /* 只打开输入缓冲。千万别用 gpio_set_direction(GPIO_MODE_INPUT_OUTPUT)：
+       它内部调 gpio_output_enable() → gpio_hal_matrix_out_default()，
+       会把脚从 I2S/LEDC 这类外设手里抢回来（变回普通 GPIO 输出），
+       此后脚上就是静止电平，测出来恒为 0。 */
+    gpio_input_enable(pin);
+
+    pcnt_unit_config_t ucfg = { .high_limit = 32000, .low_limit = -1 };
+    pcnt_unit_handle_t unit = NULL;
+    esp_err_t err = pcnt_new_unit(&ucfg, &unit);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "PCNT 建单元失败: %d", err);
+        return 0;
+    }
+    pcnt_chan_config_t ccfg = { .edge_gpio_num = pin, .level_gpio_num = -1 };
+    pcnt_channel_handle_t ch = NULL;
+    err = pcnt_new_channel(unit, &ccfg, &ch);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "PCNT 建通道失败: %d", err);
+        pcnt_del_unit(unit);
+        return 0;
+    }
+    /* 加毛刺滤波：引脚上的振铃会被当成多个边沿，导致读数偏大（MCLK 实测偏 1.4 倍就是这个）。
+       40ns 对 4MHz（周期 244ns）足够安全。 */
+    pcnt_glitch_filter_config_t filter = { .max_glitch_ns = 40 };
+    pcnt_unit_set_glitch_filter(unit, &filter);
+    pcnt_channel_set_edge_action(ch, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_HOLD);
+    pcnt_channel_set_level_action(ch, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_KEEP);
+    pcnt_unit_enable(unit);
+    pcnt_unit_clear_count(unit);
+    pcnt_unit_start(unit);
+    /* 用 esp_timer 量真实经过时间：vTaskDelay 会超时不少（实测 20ms 实际睡到 36ms），
+       按标称时长算会让频率整体偏大，必须用实测时间差做分母。 */
+    int64_t t0 = esp_timer_get_time();
+    vTaskDelay(pdMS_TO_TICKS(ms));
+    int64_t t1 = esp_timer_get_time();
+    pcnt_unit_stop(unit);
+
+    int c = 0;
+    pcnt_unit_get_count(unit, &c);
+    pcnt_del_channel(ch);
+    pcnt_del_unit(unit);
+
+    if (out_count) {
+        *out_count = c;
+    }
+    int64_t dt_us = t1 - t0;
+    if (dt_us <= 0) {
+        return 0;
+    }
+    return (uint32_t)((int64_t)c * 1000000 / dt_us);
+}
+
+/**
+ * @brief 用 LEDC 在空闲脚注入已知频率，验证 measure_freq_hz() 本身准不准。
+ *
+ * 不做这一步的话，「实测 0 Hz」既可能是时钟真的没输出，也可能是测量方法坏了，
+ * 分不清。GPIO4 = CN1.2（板上空闲接口），拿它当信号源不碰任何在用的脚。
+ */
+static void selfcheck_measure(void)
+{
+    ledc_timer_config_t t = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_1_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = 100000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ledc_channel_config_t c = {
+        .gpio_num = BSP_PIN_SPEAKER_ADC,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 1,
+        .hpoint = 0,
+    };
+    if (ledc_timer_config(&t) != ESP_OK || ledc_channel_config(&c) != ESP_OK) {
+        ESP_LOGE(TAG, "PCNT 自检：LEDC 配置失败");
+        return;
+    }
+    int cnt = 0;
+    uint32_t f = measure_freq_hz(BSP_PIN_SPEAKER_ADC, 20, &cnt);
+    ESP_LOGW(TAG, "PCNT 自检：GPIO%d 注入 100000Hz，实测 %" PRIu32 " Hz（计 %d 个沿）",
+             BSP_PIN_SPEAKER_ADC, f, cnt);
+    ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+}
+
+/**
+ * @brief 打印 I2S 三根时钟线的实测频率，并与期望值对比。
+ */
+static void log_i2s_clock_truth(void)
+{
+    int c = 0;
+    /* 每次测量时长按「计数不超过 32000」来选：MCLK 最快，测 5ms。 */
+    uint32_t mclk = measure_freq_hz(BSP_PIN_I2S_MCLK, 2, &c);
+    ESP_LOGW(TAG, "实测 MCLK(GPIO%d) = %" PRIu32 " Hz（期望 4096000）", BSP_PIN_I2S_MCLK, mclk);
+    uint32_t bclk = measure_freq_hz(BSP_PIN_I2S_BCLK, 20, &c);
+    ESP_LOGW(TAG, "实测 BCLK(GPIO%d) = %" PRIu32 " Hz（期望 512000）", BSP_PIN_I2S_BCLK, bclk);
+    uint32_t lrck = measure_freq_hz(BSP_PIN_I2S_LRCLK, 500, &c);
+    ESP_LOGW(TAG, "实测 LRCK(GPIO%d) = %" PRIu32 " Hz（期望 16000，500ms 计 %d 个沿）",
+             BSP_PIN_I2S_LRCLK, lrck, c);
 }
 
 void app_main(void)
 {
+    /* 让 I2S 驱动把内部算出来的 sclk/mclk/bclk 真实值打出来，
+       排查音频时不用示波器也能核对时钟。 */
+    esp_log_level_set("i2s_std", ESP_LOG_DEBUG);
+
     ESP_LOGI(TAG, "==== agent_terminal 启动 ====");
     s_prev_brownout = (esp_reset_reason() == ESP_RST_BROWNOUT);
     ESP_LOGI(TAG, "复位原因 %d（9=棕断）%s", (int)esp_reset_reason(),
@@ -197,8 +358,17 @@ void app_main(void)
 
     /* 音频：ES8311 + I2S + 功放使能 */
     ESP_ERROR_CHECK(audio_init());
-    xTaskCreate(playback_task, "playback", 4096, NULL, 5, NULL);
-    xTaskCreate(audio_selftest_task, "audio_selftest", 4096, NULL, 4, NULL);
+    audio_dump_regs(); /* 把 ES8311 实际寄存器状态打出来，对照数据手册核对 */
+    selfcheck_measure();   /* 先验证测量方法本身 */
+    log_i2s_clock_truth(); /* 实测 MCLK/BCLK/LRCK 频率，排除时钟问题 */
+    /* 调试麦克风期间只跑录音，排除播放干扰：
+       - audio_diag_echo_zero() 会改写 REG44 并占用 TX，关闭；
+       - playback_task 会持续占用 TX，关闭。 */
+    // audio_diag_echo_zero();
+    // xTaskCreate(playback_task, "playback", 4096, NULL, 5, NULL);
+    /* 诊断单独放一个任务：app_main 的栈只有 3584 字节，跑不动诊断里的缓冲区。 */
+    xTaskCreate(audio_diag_task, "audio_diag", 4096, NULL, 5, NULL);
+    xTaskCreate(audio_selftest_task, "audio_selftest", 4096, NULL, 5, NULL);
 
     /* 外设 */
     ESP_ERROR_CHECK(sensor_init());

@@ -5,12 +5,15 @@
 ## 职责
 
 - 托管一个 httpd 实例，AP（10.10.10.10）和 STA 的局域网 IP 访问同一套页面
-- 页面由编译进 flash 的静态文件组成（`www/index.html` + `www/app.css` + `www/app.js`），
+- 页面由编译进 flash 的静态文件组成（`www/index.html` + `www/app.css` + `www/app.js`，
+  配网页 `www/provision.*`，两个页面共用的扫描控件 `www/netscan.js`），
   前端自己切换视图，不依赖文件系统
 - 状态：`/api/status` 返回 JSON，页面用 JS 每 2 秒轮询
 - 控制：`/api/relay` 操作两路继电器
 - 配网：表单提交 SSID/密码 → `net_submit_credentials()`（先试后存，失败回滚）
-- 强制门户：未注册路径一律 302 回首页，手机网关探测时自动弹配网页
+- 断网：`/wifi/disconnect` → `net_disconnect()`（断开并清凭据，不再自动重连）
+- 强制门户：未注册路径一律 302 到 `http://10.10.10.10/provision`，手机网关探测时自动弹配网页
+  （Location 固定用热点 IP，**不能**用 Host 头 —— 那是手机的探测域名）
 
 ## 页面结构
 
@@ -22,7 +25,51 @@
 | 会话 | 底部 Tab 2 | 当前会话状态（来自 `app_state()`）、会话记录（待接入） |
 | 任务 | 底部 Tab 3 | 任务列表（待接入） |
 | 设置 | 顶栏右上角齿轮 | 列表项，目前只有「配置网络」 |
-| 网络配置 | 设置 → 配置网络 | 当前连接信息 + WiFi 连接表单 |
+| 网络配置 | 设置 → 配置网络 | **扫描附近 WiFi**（点热点就地填密码，密码框有显示/隐藏按钮；已连接的那个标「已连接」，点它就是断开） |
+
+## 两种形态：配网页与控制台
+
+同一个 httpd，**按设备状态自动切换**，客户端不用区分：
+
+| 设备状态 | 访问什么 | 看到什么 |
+|---|---|---|
+| **没连上外网**（`net_sta_connected()` 为假） | `/`、`/provision` | **配网页**：附近网络列表 → 选网络 → 填密码 → 连接 |
+| **已连上外网** | `/` | **控制台**：实时 / 会话 / 任务 / 设置 |
+
+配网页（`www/provision.html` + `provision.css` + `provision.js`）的结构照
+`ESP32-WROOM-32E/multi_zone_thermo` 的配网页：网络列表卡（头部带扫描按钮、当前连接条、
+热点行带信号强度与锁图标）→ 选中热点**就地展开**密码表单 → 页脚写热点名与 `10.10.10.10`。
+视觉沿用本项目的 MiniMax 设计系统（复用 `app.css` 的令牌与基础组件）。
+
+**扫描不自动触发**：ESP32 单射频，扫描那几秒 SoftAP 发不出信标，手机会当场掉线。
+所以只有用户点了「扫描网络」才扫（`/api/scan?start=1` 发起，`/api/scan` 取结果）。
+
+**扫描控件是两个页面共用的一份实现**：`www/netscan.js` 暴露 `window.NetScan`
+（`scan()` / `renderAps()` / `closeForm()`），控制台的「配置网络」和配网页都调它，
+热点列表、密码表单这套 UI 不写两遍。样式同理放在 `app.css` 里
+（`.ap-row` / `.ap-form` / `.strip` / `.card-head`），`provision.css` 只留页面专属部分。
+
+**控制台的「配置网络」也能扫热点**：只有一个扫描卡。
+**没有手动输入框**：隐藏 SSID 的热点扫不到，要连只能自己想办法（比如把热点改成可见的），
+所以页面里不提供手填入口。
+**当前连接的信息不在这页**，实时页的「网络」卡里已经有（状态、SSID、IP、RSSI、配网热点开关）。
+**断开连接的做法**：扫描后，正在连的那个热点会标上「已连接」，
+点它就是断开（不再重复连一次）。断开后设备回到未联网状态，
+`/` 自动切回配网页，用户连热点就能重新配网。
+换网后设备的局域网 IP 可能变，页面会轮询到新地址并跳过去；跳不过去就提示走热点。
+
+**密码框有显示/隐藏按钮**（`netscan.js` 里的 `.pw-toggle`）：**纯文字按钮**「显示 / 隐藏」，
+点击在 `type="password"` 与 `type="text"` 之间切换，同时更新 `aria-label` 与 `aria-pressed`。
+控制台和配网页共用这一个控件。
+
+**点已连接的网络会展开表单，不是直接断开**：表单里回填之前保存的密码
+（`GET /api/creds` 取），点「显示」就能直接看见，按钮是「取消 / 断开连接」；
+未连接的网络按钮是「取消 / 连接」，密码框为空。
+
+> ⚠️ `/api/creds` 会把 WiFi 密码明文交给页面。本设备没有登录鉴权，
+> 同一个局域网里任何人都能拿到这个密码 —— 与已有的「谁都能开关继电器」是同一个风险面。
+
+**配网热点会随网络自动开关**（在 `net` 层实现）：连上外网热点关掉，外网断了立刻开回来。
 
 布局：顶栏（标题「智能体终端控制台」+ 右侧设置按钮）+ 内容区 + 底部三键 Tab。
 二级页（设置、网络配置）隐藏底部 Tab，顶栏左侧出现返回箭头（隐藏时保留占位，标题才始终居中）。
@@ -51,13 +98,22 @@
 页面用 Hallmark 的 `sloplint` 卡着（`.claude/skills/hallmark/scripts/sloplint.mjs`）：
 
 ```bash
+# 控制台
 node .claude/skills/hallmark/scripts/sloplint.mjs \
   agent_terminal/components/web/www/index.html \
   agent_terminal/components/web/www/app.css --scope app
+
+# 配网页（要带上它实际加载的两张样式表）
+node .claude/skills/hallmark/scripts/sloplint.mjs \
+  agent_terminal/components/web/www/provision.html \
+  agent_terminal/components/web/www/app.css \
+  agent_terminal/components/web/www/provision.css --scope app
 ```
 
 改完样式必须重跑，当前基线是 **0 FAIL / 0 WARN**。CSS 首行的 Hallmark stamp 记录了
 本项目的豁免（纯白画布、MiniMax 自带的非 4 倍数间距）与已驳回的告警，改样式时不要删它。
+注意：`app.css` 的 7b 豁免理由**不能和 `provision.css` 写一样的措辞**，
+同一次运行里理由重复会被判「reason reused」而驳回。
 
 无障碍底线（会被判 FAIL）：装饰性 `<svg>` 必须带 `aria-hidden="true"`；
 所有颜色与字体只能来自 `:root` token；`html`/`body` 必须有 `overflow-x: clip`；
@@ -73,18 +129,25 @@ esp_err_t web_start(void);   /* 必须在 net_init() 之后调用 */
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/` | 控制台页面（内嵌 HTML） |
-| GET | `/app.css` | 页面样式 |
-| GET | `/app.js` | 页面脚本 |
-| GET | `/api/status` | JSON：联网状态、IP、SSID、RSSI、温度、两路继电器、热点 SSID/IP、会话状态 |
+| GET | `/` | 控制台页面（内嵌 HTML）。设备没连外网时给配网页 |
+| GET | `/app.css` | 页面样式（控制台与配网页共用） |
+| GET | `/app.js` | 控制台脚本 |
+| GET | `/provision` | 配网页 |
+| GET | `/provision.css` | 配网页样式（页面专属部分） |
+| GET | `/provision.js` | 配网页脚本 |
+| GET | `/netscan.js` | 扫描控件脚本（控制台与配网页共用） |
+| GET | `/api/scan` | JSON：`scanning` 是否在扫、`aps[]` 附近热点。带 `?start=1` 表示发起扫描 |
+| GET | `/api/creds` | JSON：设备上已保存的 WiFi 凭据 `{"ssid":"…","password":"…"}`，用来在页面里回填密码 |
+| GET | `/api/status` | JSON：联网状态、IP、SSID、RSSI、温度、两路继电器、热点 SSID/IP、**热点是否开着**（`ap_on`）、会话状态 |
 | POST | `/wifi` | 表单 `ssid` + `password`，提交新凭据 |
+| POST | `/wifi/disconnect` | 断开当前 WiFi 并清除凭据（响应发完 500ms 后才真断） |
 | POST | `/api/relay` | 表单 `id`（1/2）+ `on`（1/0） |
-| GET/HEAD | `/*` | 302 到 `http://<Host>/`（强制门户） |
+| GET/HEAD | `/*` | 302 到 `http://10.10.10.10/provision`（强制门户） |
 
 ## 依赖
 
 - `esp_http_server`：HTTP 服务
-- `net`：联网状态、IP、凭据提交
+- `net`：联网状态、IP、凭据提交、附近热点扫描
 - `relay`：两路继电器读写
 - `sensor`：温度
 - `app`：会话状态（`app_state()` / `app_state_name()`）
@@ -110,6 +173,8 @@ esp_err_t web_start(void);   /* 必须在 net_init() 之后调用 */
 
 - 没有登录鉴权，局域网内任何人都能开关继电器；后续需要时再加口令。
 - 会话记录、任务列表还没有后端，页面上是空状态占位。
-- 没有 SSID 扫描，配网靠手动输入 WiFi 名称。
+- 配网页只支持「连接路由器」，没有参考项目那种「仅本地使用（不联网）」模式 ——
+  本项目没有本地模式业务，后端也没这条支撑。
+- 扫描期间手机可能短暂掉线（单射频的固有限制，参考项目同样如此）。
 - **依赖 WiFi 能起来**：本板 `esp_wifi_start()` 的射频校准有瞬时电流尖峰会触发棕断复位，
   已用 `CONFIG_ESP_PHY_RF_CAL_NONE=y` 跳过（详见 `memory/gotchas.md` 2026-11-21 那条）。

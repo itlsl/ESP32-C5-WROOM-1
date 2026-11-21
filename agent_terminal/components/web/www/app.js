@@ -46,6 +46,10 @@ function applyView(name) {
   document.querySelectorAll('.pill-tab').forEach((el) => {
     el.classList.toggle('is-active', el.dataset.tab === view.tab);
   });
+
+  if (name !== 'wifi') {
+    NetScan.closeForm();
+  }
 }
 
 function go(name) {
@@ -85,7 +89,7 @@ function render(d) {
   $('netSsid').textContent = d.sta ? d.ssid || '--' : '--';
   $('netIp').textContent = d.sta ? d.ip || '--' : '--';
   $('netRssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
-  $('netAp').textContent = d.ap_ssid + ' / ' + d.ap_ip;
+  $('netAp').textContent = d.ap_on ? d.ap_ssid + ' / ' + d.ap_ip : '已关闭';
   $('tempValue').textContent = d.temp === null ? '--' : d.temp;
 
   $('heroState').textContent = d.sta ? '在线' : '离线';
@@ -99,10 +103,6 @@ function render(d) {
   $('sessionHint').textContent = SESSION_HINTS[d.state] || '--';
 
   $('settingsSsid').textContent = d.sta ? d.ssid || '--' : '--';
-  $('wifiState').textContent = d.sta ? '已连接' : '未连接';
-  $('wifiSsid').textContent = d.sta ? d.ssid || '--' : '--';
-  $('wifiIp').textContent = d.sta ? d.ip || '--' : '--';
-  $('wifiRssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
 }
 
 /* 板子掉线时明确说出来，不要让满屏 "--" 装成正常。 */
@@ -157,6 +157,114 @@ async function setRelay(id, on) {
   refresh();
 }
 
+/* ------------------------------------------------------------ 网络配置 */
+
+/** 提交一套凭据去连网。 */
+async function connect(ssid, password) {
+  const msg = $('wifiMsg');
+  msg.className = 'tip';
+  msg.textContent = '正在连接…';
+
+  try {
+    const r = await fetch('/wifi', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'ssid=' + encodeURIComponent(ssid) + '&password=' + encodeURIComponent(password),
+    });
+    if (!r.ok) {
+      msg.textContent = '提交失败';
+      msg.className = 'tip bad';
+      return;
+    }
+  } catch (e) {
+    msg.textContent = '提交失败，设备无响应';
+    msg.className = 'tip bad';
+    return;
+  }
+
+  msg.textContent = '已提交，正在连接…';
+  msg.className = 'tip ok';
+  watchSwitch();
+}
+
+/**
+ * 换网之后设备的局域网 IP 可能变了，手机还在旧地址上。
+ * 轮询到新地址就跳过去；连不上就提示走热点。
+ */
+async function watchSwitch(tries) {
+  try {
+    const r = await fetch('/api/status', { cache: 'no-store' });
+    const d = await r.json();
+    if (d.sta) {
+      $('wifiMsg').textContent = '已连接，地址 ' + d.ip;
+      $('wifiMsg').className = 'tip ok';
+      setTimeout(() => { location.href = 'http://' + d.ip + '/'; }, 900);
+      return;
+    }
+  } catch (e) {
+    /* 切换途中连不上是正常的 */
+  }
+
+  if (tries <= 0) {
+    $('wifiMsg').textContent = '设备已离开当前网络，地址可能已变。连上热点 agent_terminal 打开 10.10.10.10 查看。';
+    $('wifiMsg').className = 'tip bad';
+    return;
+  }
+  setTimeout(() => watchSwitch(tries - 1), 1500);
+}
+
+/** 取设备上已保存的密码，用来回填到密码框。 */
+async function fetchSavedPassword() {
+  const r = await fetch('/api/creds', { cache: 'no-store' });
+  const d = await r.json();
+  return d.password || '';
+}
+
+/** 断开当前 WiFi 并清除凭据。 */
+async function disconnect() {
+  const msg = $('wifiMsg');
+  msg.className = 'tip';
+  msg.textContent = '正在断开…';
+  NetScan.closeForm();
+
+  try {
+    const r = await fetch('/wifi/disconnect', { method: 'POST' });
+    if (!r.ok) {
+      throw new Error('status ' + r.status);
+    }
+    msg.textContent = '已断开。设备不再自动重连；连上热点 agent_terminal 打开 10.10.10.10 可重新配网。';
+  } catch (e) {
+    msg.textContent = '断开失败，设备可能已掉线';
+    msg.className = 'tip bad';
+  }
+  refresh();
+}
+
+/** 扫附近热点。扫描要占住射频，所以只有用户点了才扫。 */
+async function scan() {
+  const btn = $('scanBtn');
+  btn.disabled = true;
+  $('scanState').textContent = '正在扫描…';
+
+  let aps;
+  try {
+    aps = await NetScan.scan();
+  } catch (e) {
+    btn.disabled = false;
+    $('scanState').textContent = '扫描失败';
+    return;
+  }
+
+  /* 已经在连的那个热点标成「已连接」，展开的是「取消 / 断开连接」 */
+  NetScan.renderAps($('apList'), aps, connect, {
+    connectedSsid: status && status.sta ? status.ssid : '',
+    onDisconnect: disconnect,
+    getPassword: fetchSavedPassword,
+  });
+  btn.disabled = false;
+  $('scanState').textContent = aps.length ? '找到 ' + aps.length + ' 个网络' : '没扫到网络';
+}
+
 /* ------------------------------------------------------------ 事件绑定 */
 
 document.querySelectorAll('.pill-tab').forEach((el) => {
@@ -175,31 +283,7 @@ document.querySelectorAll('.seg').forEach((seg) => {
   });
 });
 
-$('wifiForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const body = new URLSearchParams(new FormData(e.target));
-  const msg = $('wifiMsg');
-  msg.className = 'tip';
-  msg.textContent = '正在连接…';
-  try {
-    const r = await fetch('/wifi', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body,
-    });
-    if (r.ok) {
-      msg.textContent = '已提交，正在连接…';
-      msg.className = 'tip ok';
-    } else {
-      msg.textContent = '提交失败';
-      msg.className = 'tip bad';
-    }
-  } catch (err) {
-    msg.textContent = '提交失败，设备无响应';
-    msg.className = 'tip bad';
-  }
-  setTimeout(refresh, 1500);
-});
+$('scanBtn').addEventListener('click', scan);
 
 /* 初始视图：URL 优先，没有 hash 就落在实时页 */
 if (!location.hash) {

@@ -38,6 +38,7 @@
   --brand-blue-200: #bfdbfe;
 
   /* 语义 */
+  --success-bg: #e8ffea;
   --success-text: #0f7d52;
   --danger: #b33f3f;
 
@@ -277,7 +278,16 @@ body {
 .nav-label { flex: 1; }
 .nav-value { font-size: 13px; color: var(--stone); }
 
-.note { font-size: 13px; color: var(--muted); padding: 0 4px; }
+.note {
+  font-size: 13px;
+  color: var(--muted);
+  padding: 0 4px;
+  margin: 0 0 16px;
+  min-height: 1lh;
+}
+
+.note.ok { color: var(--success-text); }
+.note.bad { color: var(--danger); }
 
 /* ------------------------------------------------------------ 空状态 */
 .empty {
@@ -330,6 +340,181 @@ input:focus-visible {
 .btn-primary { background: var(--primary); color: var(--on-primary); }
 .btn-primary:active { background: var(--charcoal-press); }
 .btn-primary:disabled { background: var(--surface-soft); color: var(--steel); }
+
+.btn-secondary {
+  background: var(--canvas);
+  color: var(--ink);
+  border: 1px solid var(--hairline);
+}
+
+.btn-secondary:active { background: var(--surface); }
+
+/* ------------------------------------------------------------ 热点列表 */
+/* 控制台的「配置网络」和配网页共用这一套组件 */
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--hairline-soft);
+}
+
+.card-head span {
+  flex: 1;
+  font-size: 14px;
+  color: var(--slate);
+}
+
+.btn-quiet {
+  width: auto;
+  height: 36px;
+  padding: 8px 16px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.btn-quiet:active { background: var(--surface-soft); }
+.btn-quiet:disabled { background: var(--surface-soft); color: var(--steel); }
+
+.ap-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--hairline-soft);
+  cursor: pointer;
+}
+
+.ap-row:last-child { border-bottom: 0; }
+.ap-row:active { background: var(--surface); }
+.ap-row.sel { background: var(--surface); }
+
+.ap-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ap-rssi {
+  flex: none;
+  font-size: 13px;
+  color: var(--stone);
+  font-variant-numeric: tabular-nums;
+}
+
+.ap-lock {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: var(--stone);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ap-empty {
+  color: var(--muted);
+  cursor: default;
+  justify-content: center;
+}
+
+/* 正在连的那个热点：标一个「已连接」，点它就是断开 */
+.ap-row.is-current { background: var(--surface); }
+
+.ap-tag {
+  flex: none;
+  padding: 2px 10px;
+  border-radius: var(--r-full);
+  background: var(--success-bg);
+  color: var(--success-text);
+  font-size: 12px;
+}
+
+/* 密码框里的显示/隐藏：纯文字按钮，不用眼睛图形 */
+.pw-wrap { position: relative; }
+
+.pw-wrap input { padding-right: 56px; }
+
+.pw-toggle {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: var(--stone);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: color 150ms ease, background 150ms ease;
+}
+
+.pw-toggle:hover { color: var(--ink); }
+.pw-toggle:active { background: var(--surface-soft); }
+
+/* 选中热点后就地展开的密码表单 */
+.ap-form {
+  padding: 4px 24px 20px;
+}
+
+.ap-form input {
+  width: 100%;
+  height: 44px;
+  margin-bottom: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 16px;
+}
+
+.ap-form .btn { height: 44px; }
+
+.ap-form-row {
+  display: flex;
+  gap: 8px;
+}
+
+.ap-form-row .btn-secondary {
+  flex: none;
+  width: auto;
+  padding: 12px 24px;
+}
+
+/* 当前连接条 */
+.strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+  padding: 12px 20px;
+  border-radius: var(--r-xl);
+  font-size: 14px;
+}
+
+.strip-info { background: var(--success-bg); color: var(--success-text); }
+
+.strip .dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: var(--r-full);
+  background: currentColor;
+}
+
+.strip b { font-weight: 600; }
 
 .tip { min-height: 1lh; margin-top: 12px; font-size: 13px; color: var(--steel); }
 .tip.ok { color: var(--success-text); }

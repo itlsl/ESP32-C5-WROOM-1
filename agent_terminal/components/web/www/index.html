@@ -11,7 +11,7 @@
   <!-- DM Sans 非阻塞加载：局域网上打不开字体站时不影响首屏，回退到 Inter / 系统字体 -->
   <link rel="stylesheet" media="print" onload="this.media='all'"
         href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="/app.css?v=3">
+  <link rel="stylesheet" href="/app.css?v=5">
 </head>
 <body>
 
@@ -108,23 +108,20 @@
 
   <!-- 网络配置 -->
   <section class="view" data-view="wifi" hidden>
-    <div class="card">
-      <div class="card-title">当前连接</div>
-      <div class="row"><span class="row-k">状态</span><span class="row-v" id="wifiState">--</span></div>
-      <div class="row"><span class="row-k">WiFi 名称</span><span class="row-v" id="wifiSsid">--</span></div>
-      <div class="row"><span class="row-k">本机 IP</span><span class="row-v mono" id="wifiIp">--</span></div>
-      <div class="row"><span class="row-k">信号强度</span><span class="row-v" id="wifiRssi">--</span></div>
+    <div class="card card-flush">
+      <div class="card-head">
+        <span id="scanState">点「扫描网络」查找附近 WiFi</span>
+        <button class="btn btn-quiet" id="scanBtn">扫描网络</button>
+      </div>
+      <div id="apList">
+        <div class="ap-row ap-empty">
+          <span class="ap-name">还没有扫描</span>
+        </div>
+      </div>
     </div>
 
-    <div class="card">
-      <div class="card-title">连接到 WiFi</div>
-      <form id="wifiForm" autocomplete="off">
-        <input type="text" name="ssid" placeholder="WiFi 名称" required>
-        <input type="password" name="password" placeholder="WiFi 密码">
-        <button class="btn btn-primary" type="submit">连接</button>
-      </form>
-      <div class="tip" id="wifiMsg"></div>
-    </div>
+    <p class="note">点已连接的网络可以断开连接。当前连接的信息在「实时」页。</p>
+    <div class="tip" id="wifiMsg"></div>
   </section>
 
 </main>
@@ -144,6 +141,7 @@
   </button>
 </nav>
 
-<script src="/app.js?v=3"></script>
+<script src="/netscan.js?v=2"></script>
+<script src="/app.js?v=5"></script>
 </body>
 </html>

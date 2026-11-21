@@ -7,10 +7,22 @@
 - 开机同时开两路 WiFi：
   - **AP**：SSID `agent_terminal`，固定 IP `10.10.10.10`，手机连上就能打开配网页；
   - **STA**：用 NVS 里的凭据连接外部热点（首次用 Kconfig 默认值 `SELSL`）。
+- **热点随网络自动开关**：STA 拿到 IP 就把热点关掉（手机列表里少一个），外网一断
+  立刻把热点开回来 —— 用户永远留着配网的退路，不用重启设备。
 - 断线退避重连：5 → 10 → 30 → 60 秒封顶。
 - 配网凭据「先试后存」：拿到 IP 才写 NVS；20 秒没连上回滚旧凭据。
+- **用户主动断开**：断开后清掉 NVS 里的凭据并打「不要自动连」的标记，
+  设备保持离线，直到重新配网。
 - captive DNS：所有域名查询都解析成热点 IP，配合 web 的 302 做强制门户。
 - 给 `ui` 提供联网状态与 STA IP，给 `web` 提供状态、IP、配网提交接口。
+
+## 可访问地址与扫描
+
+| 接口 | 做什么 |
+|---|---|
+| `net_get_access_ip()` | **该访问设备的地址**：连上外网给 STA 的 IP，没连上就给配网热点的固定 IP `10.10.10.10`。屏幕显示的就是它，用户照着连热点、开浏览器就能配网 |
+| `net_scan_start()` | 发起一次附近热点扫描（异步）。扫描要占住射频，**SoftAP 这几秒发不出信标，手机会当场掉线**，所以只能由用户在页面上点按钮才触发，不能进页面就自动扫 |
+| `net_scan_get()` | 取最近一次扫描结果（按信号强度从强到弱排，同名 SSID 只留最强的那个） |
 
 ## 对外接口
 
@@ -18,6 +30,9 @@
 esp_err_t net_init(void);       /* NVS + lwIP + WiFi APSTA + AP 固定 IP + captive DNS */
 esp_err_t net_start(void);      /* 用当前凭据连外部 WiFi */
 esp_err_t net_stop(void);
+esp_err_t net_disconnect(void); /* 断开外部 WiFi 并清除凭据，不再自动重连 */
+esp_err_t net_get_credentials(char *ssid, size_t ssid_len, char *pass, size_t pass_len); /* 取已保存的凭据 */
+bool net_ap_enabled(void);      /* 配网热点当前是否开着 */
 net_state_t net_state(void);
 bool net_sta_connected(void);
 esp_err_t net_get_ip(char *out, size_t len);      /* STA IP */
@@ -46,12 +61,32 @@ esp_err_t net_send(const uint8_t *data, size_t len);  /* 传输层待接 */
 - **AP 的固定 IP 必须在 `esp_wifi_start()` 之前设置**，顺序是
   `dhcps_stop → set_ip_info → set_dns_info → dhcps_start`，否则 DHCP 会按默认
   `192.168.4.1` 下发，手机访问不到 `10.10.10.10`。
+- **热点的开关靠切 WiFi 模式实现**：`ap_enable()` 在 `WIFI_MODE_APSTA`（开）与
+  `WIFI_MODE_STA`（关）之间切。切回 APSTA 后要把热点配置**重新下发一遍**
+  （`esp_wifi_set_config`），否则会退回默认配置；DHCP 也要重新拉起。
+  **顺序必须是「先切模式、后下发配置」** —— STA-only 模式下驱动直接拒绝
+  `esp_wifi_set_config(WIFI_IF_AP, ...)`，调了热点就再也开不回来。
+- **热点开回来要延后 10 秒**（`WIFI_AP_REOPEN_DELAY_MS`）：STA 一断就立刻开热点，
+  手机列表里的热点会跟着 STA 的抖动来回闪。延时 10 秒，期间 STA 自己连回来了
+  热点就保持关闭，外网真的断了才开。
+- **WiFi 存储改成 `WIFI_STORAGE_RAM`**：驱动默认会把自己那份 sta.ssid/sta.pswd 也写进
+  NVS 的 `nvs.net80211` 命名空间，并在开机时自动重连 —— 那会让「用户主动断开」
+  在重启后失效。改成只存内存后，凭据只有本模块的 `agent_wifi` 命名空间说了算。
 - **DHCP 下发的 DNS 指向热点自己**，再由 `captive_dns.c`（UDP 53）把所有 A 查询
   回答成热点 IP；HTTP 未注册路径 302 回首页，手机就会自动弹配网页。
+  DNS socket **只绑热点的固定 IP**（不是 `INADDR_ANY`），热点关着的时候
+  设备不会在局域网里替别人应答 DNS。
 - **配网不能在 HTTP 处理函数里立刻断开 STA**：响应还没发出去，TCP 就跟着断了。
-  现在提交后延时 500ms 再切换凭据（`switch_timer`）。
+  现在提交后延时 500ms 再切换凭据（`switch_timer`）；主动断开同理
+  （`disconnect_timer`）。
 - **凭据先试后存**：`IP_EVENT_STA_GOT_IP` 里才 `creds_save()`；失败由
   `rollback_timer`（20 秒）读回 NVS 旧凭据。
+- **重复提交同一个网直接返回**：已经在连这个网、密码也一样时不做任何切换。
+  切网会先断再连，实测要等一轮「重连 + 20 秒回滚」才恢复（三十多秒断网），
+  用户不小心点一下已经连着的网络就白等。
+- **「用户主动断开」用 NVS 里的 `on` 标记表达**，不靠空字符串：
+  `creds_clear()` 删掉 `ssid`/`pass` 并写 `on="0"`，`creds_load()` 读到 `on="0"`
+  就不自动连。空字符串存 NVS 的读回行为不明确，别用。
 - **发射功率压到 10dBm**（`esp_wifi_set_max_tx_power(40)`），降低射频电流尖峰。
 - **必须开 modem sleep 与 NVS 校准数据存储**（IDF 默认已开）。
 

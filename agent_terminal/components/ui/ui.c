@@ -54,9 +54,11 @@ static void collect_state(ui_state_t *st)
     net_state_t ns = net_state();
     st->wifi_connected = (ns == NET_STATE_WIFI_CONNECTED || ns == NET_STATE_TRANSPORT_CONNECTING ||
                           ns == NET_STATE_CONNECTED);
-    st->has_ip = (net_get_ip(st->ip, sizeof(st->ip)) == ESP_OK);
+    /* 没连上外网就显示配网热点的固定 IP（10.10.10.10）——
+       用户照着这个地址连热点、开浏览器就能配网。 */
+    st->has_ip = (net_get_access_ip(st->ip, sizeof(st->ip)) == ESP_OK);
     if (!st->has_ip) {
-        strcpy(st->ip, "--.--.--.--");
+        strcpy(st->ip, "0.0.0.0");
     }
 
     float temp;

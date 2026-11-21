@@ -129,7 +129,9 @@ esp_err_t captive_dns_start(void)
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(DNS_PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    /* 只绑配网热点的固定 IP：热点关掉（连上外网后会自动关）时，
+       设备就不会在局域网里替别人应答 DNS。 */
+    addr.sin_addr.s_addr = htonl(ap_ip);
     if (bind(s_sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         ESP_LOGE(TAG, "绑定 UDP:%d 失败", DNS_PORT);
         close(s_sock);

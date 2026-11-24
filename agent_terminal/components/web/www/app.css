@@ -1,9 +1,9 @@
-/* Hallmark · shape: app screen · theme: MiniMax (by request, DESIGN-minimax.md) · surface: absolute · posture: committed · hero: none (app screen) · nav: top bar, centred title, gear at right · footer: none · job: watch the terminal, drive the relays, configure the network */
+/* Hallmark · shape: app screen · theme: MiniMax (by request, DESIGN-minimax.md) · surface: absolute · posture: committed · hero: none (app screen) · nav: top bar, centred title, sliders at right · footer: none · job: watch the terminal, drive the relays, configure the network */
 /* Hallmark · pre-emit critique: P4 H4 E3 S4 R5 V3 · weakest: E, colours and faces sat outside the token block and the paper was an untinted white; fix: every colour and face now resolves through :root, and each identity card carries one hue */
 /* Hallmark · waive 7b · the locked system names canvas #ffffff as its paper · MiniMax ships pure white */
 /* Hallmark · waive 24b · MiniMax's own spacing scale carries 12 and 20 · MiniMax spacing is the locked design, so 12 and 20 stay */
 /* Hallmark · dismissed F4 · the two circular buttons sit in the top bar, not a hero · an app screen has no filled button pair */
-/* Hallmark · dismissed F5 · the gear uses the system's button-icon-circular recipe · canvas fill, hairline ring, 36px */
+/* Hallmark · dismissed F5 · the sliders use the system's button-icon-circular recipe · canvas fill, hairline ring, 36px */
 /* Hallmark · finish-review: subagent · 8 findings · 8 resolved · gap: no screenshots, the render tier is unverified */
 
 /* MiniMax 设计系统落地（DESIGN-minimax.md）
@@ -30,6 +30,8 @@
   /* 品牌色 */
   --primary: #0a0a0a;
   --on-primary: #ffffff;
+  --on-primary-muted: rgba(255, 255, 255, 0.74);
+  --on-primary-hairline: rgba(255, 255, 255, 0.24);
   --charcoal-press: #222222;
   --brand-coral: #ff5530;
   --brand-magenta: #ea5ec1;
@@ -156,7 +158,7 @@ body {
 /* 身份卡 —— 32px 圆角品牌色卡，与 16px 白卡形成半径对比 */
 .hero {
   border-radius: var(--r-hero);
-  padding: 32px;
+  padding: 24px;
   margin-bottom: 16px;
   color: var(--on-primary);
 }
@@ -165,12 +167,13 @@ body {
 .hero-magenta { background: var(--brand-magenta); }
 .hero-coral { background: var(--brand-coral); }
 
+/* 状态词：身份卡里还带网络信息，整块收小一档，不抢戏 */
 .hero-title {
-  font-size: 40px;
+  font-size: 24px;
   font-weight: 600;
-  line-height: 1.2;
-  letter-spacing: -1px;
-  margin-top: 4px;
+  line-height: 1.25;
+  letter-spacing: -0.3px;
+  margin-top: 2px;
   text-wrap: balance;
 }
 
@@ -178,6 +181,34 @@ body {
   font-size: 14px;
   opacity: 0.85;
   margin-top: 4px;
+}
+
+/* 身份卡里的网络信息：白字，分隔线用半透明白，卡片颜色不变 */
+.hero-net {
+  margin-top: 12px;
+}
+
+.hero-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 4px 0;
+  border-top: 1px solid var(--on-primary-hairline);
+}
+
+.hero-k {
+  flex: none;
+  font-size: 12px;
+  color: var(--on-primary-muted);
+}
+
+.hero-v {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-primary);
+  text-align: right;
+  word-break: break-all;
 }
 
 /* 白卡 —— 16px 圆角 + 1px hairline，平面无阴影 */
@@ -215,19 +246,66 @@ body {
 
 .row-ctl { padding: 16px 0; }
 
-/* 大数值 */
+/* 大数值 —— 温度是这个页面的主角，数字放到 64px */
 .stat { display: flex; align-items: baseline; gap: 4px; }
 
 .stat-value {
-  font-size: 40px;
+  font-size: 64px;
   font-weight: 600;
-  line-height: 1.2;
-  letter-spacing: -1px;
+  line-height: 1;
+  letter-spacing: -2px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+/* 单位用实时页的身份色点一下 */
+.stat-unit {
+  font-size: 24px;
+  font-weight: 600;
+  color: var(--brand-blue);
   font-variant-numeric: tabular-nums;
 }
 
-.stat-unit { font-size: 18px; color: var(--stone); }
-.stat-label { font-size: 13px; color: var(--stone); margin-top: 2px; }
+/* 温度曲线：每 2 秒一个点，画最近两分钟 */
+.temp-chart {
+  margin-top: 20px;
+}
+
+.temp-chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.temp-chart .tc-area {
+  fill: var(--brand-blue-200);
+  opacity: 0.55;
+}
+
+.temp-chart .tc-line {
+  fill: none;
+  stroke: var(--brand-blue);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.temp-chart .tc-base {
+  stroke: var(--hairline);
+  stroke-width: 1;
+}
+
+.temp-chart-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--stone);
+  font-variant-numeric: tabular-nums;
+}
+
+.temp-note { color: var(--muted); }
 
 /* ------------------------------------------------------------ 药丸分段按钮 */
 .seg { display: flex; gap: 8px; flex: none; }
@@ -519,6 +597,64 @@ input:focus-visible {
 .tip { min-height: 1lh; margin-top: 12px; font-size: 13px; color: var(--steel); }
 .tip.ok { color: var(--success-text); }
 .tip.bad { color: var(--danger); }
+
+/* ------------------------------------------------------------ 亮度滑块 */
+.slider-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.bl-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  background: none;
+  cursor: pointer;
+}
+
+.bl-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--surface-soft);
+}
+
+.bl-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 24px;
+  height: 24px;
+  margin-top: -9px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: var(--primary);
+}
+
+.bl-slider::-moz-range-track {
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--surface-soft);
+}
+
+.bl-slider::-moz-range-thumb {
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: var(--primary);
+}
+
+.slider-val {
+  flex: none;
+  width: 44px;
+  text-align: right;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
 
 /* ------------------------------------------------------------ 底部 Tab */
 .tabbar {

@@ -12,6 +12,8 @@
 #include "driver/ledc.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -27,17 +29,55 @@ static const char *TAG = "bsp";
 #define BL_PWM_RES     10
 #define BL_PWM_MAX     ((1U << BL_PWM_RES) - 1)
 
-/* BOOT 键短按循环的背光档位。R15 短接成 0Ω 时靠占空比限流，
-   现场按着调比反复烧录方便。 */
-static const uint8_t s_bl_duty_steps[] = {5, 10, 15, 20, 30, 50, 100};
-#define BL_DUTY_STEP_COUNT (sizeof(s_bl_duty_steps) / sizeof(s_bl_duty_steps[0]))
+/* 背光亮度存在 NVS 里，重启后恢复上次设定。
+   命名空间单独开一个，不跟 net 的 WiFi 凭据混在一起。 */
+#define NVS_NS_BLINIGHT "agent_bl"
+#define NVS_KEY_DUTY "duty"
 
 static uint8_t s_bl_duty = BSP_BACKLIGHT_DEFAULT_DUTY;
 
-static void bsp_key_task(void *arg);
-
 static i2c_master_bus_handle_t s_i2c_bus;
 static bool s_led_on;
+
+/** 读回上次保存的背光占空比；没有记录就用默认值。 */
+static void bl_load(void)
+{
+    ESP_LOGI(TAG, "背光亮度：开始读取上次设定");
+    ESP_ERROR_CHECK(nvs_flash_init());
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS_BLINIGHT, NVS_READONLY, &h);
+    if (err != ESP_OK) {
+        ESP_LOGI(TAG, "背光亮度：命名空间打不开(%s)，用默认 %u%%", esp_err_to_name(err), s_bl_duty);
+        return;
+    }
+    uint8_t v = 0;
+    err = nvs_get_u8(h, NVS_KEY_DUTY, &v);
+    if (err == ESP_OK && v <= BSP_BACKLIGHT_DUTY_MAX) {
+        s_bl_duty = v;
+        ESP_LOGI(TAG, "恢复背光占空比 %u%%", v);
+    } else {
+        ESP_LOGI(TAG, "背光亮度：读取失败(%s)，用默认 %u%%", esp_err_to_name(err), s_bl_duty);
+    }
+    nvs_close(h);
+}
+
+/** 保存背光占空比。存失败只影响「重启后保持」，不打断当前操作。 */
+static void bl_save(uint8_t duty)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS_BLINIGHT, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "背光亮度：写入前打开命名空间失败(%s)", esp_err_to_name(err));
+        return;
+    }
+    err = nvs_set_u8(h, NVS_KEY_DUTY, duty);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    ESP_LOGI(TAG, "背光亮度：写入 %u%% -> %s", duty, esp_err_to_name(err));
+    nvs_close(h);
+}
 
 esp_err_t bsp_init(void)
 {
@@ -64,7 +104,9 @@ esp_err_t bsp_init(void)
     ESP_ERROR_CHECK(ledc_channel_config(&bl_ch));
     s_led_on = false;
 
-    /* BOOT 键：GPIO28，板上有 R16 10K 上拉，按下接地 */
+    /* BOOT 键：GPIO28，板上有 R16 10K 上拉，按下接地。
+       只做输入，不再承担背光调节 —— 亮度改由本地 Web 页的滑块控制，
+       这个键留给后面的功能用。 */
     gpio_config_t key_cfg = {
         .pin_bit_mask = 1ULL << BSP_PIN_KEY_BOOT,
         .mode = GPIO_MODE_INPUT,
@@ -74,8 +116,9 @@ esp_err_t bsp_init(void)
     };
     ESP_ERROR_CHECK(gpio_config(&key_cfg));
 
-    /* 按键任务：BOOT 短按循环背光档位，方便现场调亮度 */
-    xTaskCreate(bsp_key_task, "bsp_key", 2048, NULL, 4, NULL);
+    /* 恢复上次保存的背光亮度（没有记录就是默认值 15%） */
+    bl_load();
+    bsp_backlight_set_duty(s_bl_duty);
 
     /* 共享 I2C 总线：ES8311 与温度采集模块挂在同一条线上 */
     i2c_master_bus_config_t bus_cfg = {
@@ -95,14 +138,16 @@ esp_err_t bsp_init(void)
 void bsp_led_set(bool on)
 {
     /* 高电平点亮：GPIO2 高 → Q1 导通 → LEDK 接地 → 背光有电流。
-       点亮用默认占空比而不是 100% —— R15 短接成 0Ω 后必须靠 PWM 限流。 */
-    bsp_backlight_set_duty(on ? BSP_BACKLIGHT_DEFAULT_DUTY : 0);
+       点亮时沿用**当前设定**的占空比，不要用默认值把用户在 Web 上调好的亮度盖掉
+       （R15 短接成 0Ω 后还得靠 PWM 限流，所以也不能直接给 100%）。 */
+    bsp_backlight_set_duty(on ? s_bl_duty : 0);
 }
 
 esp_err_t bsp_backlight_set_duty(uint8_t duty_percent)
 {
-    if (duty_percent > 100) {
-        duty_percent = 100;
+    /* 最后一道防线：R15 是 0Ω 短接，占空比再高会压塌 3.3V 轨 */
+    if (duty_percent > BSP_BACKLIGHT_DUTY_MAX) {
+        duty_percent = BSP_BACKLIGHT_DUTY_MAX;
     }
 
     uint32_t duty = (uint32_t)duty_percent * BL_PWM_MAX / 100;
@@ -111,47 +156,14 @@ esp_err_t bsp_backlight_set_duty(uint8_t duty_percent)
 
     s_led_on = (duty_percent > 0);
     s_bl_duty = duty_percent;
+    bl_save(duty_percent);
     ESP_LOGI(TAG, "背光占空比 %u%%", duty_percent);
     return ESP_OK;
 }
 
-/**
- * @brief 按键扫描任务：BOOT 短按一次，背光档位在预设表里循环。
- *
- * 去抖：连续两次采样（100ms）都是按下状态才算一次有效按下。
- */
-static void bsp_key_task(void *arg)
+uint8_t bsp_backlight_get_duty(void)
 {
-    (void)arg;
-    bool last_pressed = false;
-    int stable_count = 0;
-
-    while (true) {
-        bool pressed = (gpio_get_level(BSP_PIN_KEY_BOOT) == 0);
-
-        if (pressed == last_pressed) {
-            stable_count++;
-        } else {
-            stable_count = 0;
-            last_pressed = pressed;
-        }
-
-        /* 稳定按下 100ms 且刚才是抬起状态 → 一次有效短按 */
-        if (pressed && stable_count == 1) {
-            size_t idx = 0;
-            for (size_t i = 0; i < BL_DUTY_STEP_COUNT; i++) {
-                if (s_bl_duty_steps[i] == s_bl_duty) {
-                    idx = i;
-                    break;
-                }
-            }
-            idx = (idx + 1) % BL_DUTY_STEP_COUNT;
-            ESP_LOGI(TAG, "BOOT 键：背光档位 -> %u%%", s_bl_duty_steps[idx]);
-            bsp_backlight_set_duty(s_bl_duty_steps[idx]);
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
+    return s_bl_duty;
 }
 
 bool bsp_led_get(void)

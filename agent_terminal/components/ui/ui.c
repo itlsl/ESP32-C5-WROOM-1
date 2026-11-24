@@ -33,18 +33,6 @@ static const char *TAG = "ui";
 static uint16_t *s_band;
 
 /**
- * @brief 模拟温度。
- *
- * 温度模块型号未定（sensor_read_temperature 一直返回 ESP_ERR_NOT_SUPPORTED），
- * 先用一条缓慢起伏的曲线顶着，接口一通就能换真值。
- */
-static float simulated_temperature(uint64_t uptime_ms)
-{
-    double t = (double)uptime_ms / 1000.0;
-    return 24.0f + 1.5f * (float)sin(t / 23.0) + 0.4f * (float)sin(t / 7.0);
-}
-
-/**
  * @brief 采集一屏要显示的状态。
  */
 static void collect_state(ui_state_t *st)
@@ -62,11 +50,8 @@ static void collect_state(ui_state_t *st)
     }
 
     float temp;
-    if (sensor_read_temperature(&temp) == ESP_OK) {
-        st->temperature = temp;
-    } else {
-        st->temperature = simulated_temperature(esp_timer_get_time() / 1000);
-    }
+    st->temp_valid = (sensor_read_temperature(&temp) == ESP_OK);
+    st->temperature = st->temp_valid ? temp : 0.0f;
 
     st->relay_on[0] = relay_get(RELAY_1);
     st->relay_on[1] = relay_get(RELAY_2);
@@ -99,8 +84,14 @@ static esp_err_t draw_dashboard(void)
     }
 
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "仪表盘已刷：%.1f℃，继电器 %d/%d，IP %s",
-                 (double)st.temperature, st.relay_on[0] ? 1 : 0, st.relay_on[1] ? 1 : 0, st.ip);
+        char temp_txt[16];
+        if (st.temp_valid) {
+            snprintf(temp_txt, sizeof(temp_txt), "%.1f", (double)st.temperature);
+        } else {
+            snprintf(temp_txt, sizeof(temp_txt), "--");
+        }
+        ESP_LOGI(TAG, "仪表盘已刷：%s℃，继电器 %d/%d，IP %s",
+                 temp_txt, st.relay_on[0] ? 1 : 0, st.relay_on[1] ? 1 : 0, st.ip);
     }
     return err;
 }

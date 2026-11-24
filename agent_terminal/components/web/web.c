@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "app.h"
+#include "bsp.h"
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -192,10 +193,11 @@ static esp_err_t status_get(httpd_req_t *req)
     snprintf(json, sizeof(json),
              "{\"sta\":%s,\"ip\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"temp\":%s,"
              "\"relay1\":%d,\"relay2\":%d,\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\","
-             "\"ap_on\":%s,\"state\":\"%s\"}",
+             "\"ap_on\":%s,\"state\":\"%s\",\"bl\":%u,\"bl_max\":%u}",
              sta ? "true" : "false", ip, ssid, rssi, temp, relay_get(RELAY_1) ? 1 : 0,
              relay_get(RELAY_2) ? 1 : 0, CONFIG_AGENT_AP_SSID, CONFIG_AGENT_AP_IP,
-             net_ap_enabled() ? "true" : "false", app_state_name(app_state()));
+             net_ap_enabled() ? "true" : "false", app_state_name(app_state()),
+             bsp_backlight_get_duty(), BSP_BACKLIGHT_DUTY_MAX);
 
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
@@ -322,6 +324,38 @@ static esp_err_t wifi_disconnect_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, "已断开，正在清除凭据…");
 }
 
+/** 设置屏幕背光亮度：表单 duty=0..100。 */
+static esp_err_t backlight_post(httpd_req_t *req)
+{
+    char body[64];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "请求体无效");
+        return ESP_FAIL;
+    }
+
+    char duty_s[8];
+    if (!form_get(body, "duty", duty_s, sizeof(duty_s))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "缺少 duty");
+        return ESP_FAIL;
+    }
+
+    int duty = atoi(duty_s);
+    if (duty < 0 || duty > BSP_BACKLIGHT_DUTY_MAX) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "duty 超出范围（当前上限受 R15 限流电阻限制）");
+        return ESP_FAIL;
+    }
+
+    esp_err_t err = bsp_backlight_set_duty((uint8_t)duty);
+    if (err != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
 static esp_err_t relay_post(httpd_req_t *req)
 {
     char body[96];
@@ -379,6 +413,7 @@ static const httpd_uri_t s_routes[] = {
     {.uri = "/wifi", .method = HTTP_POST, .handler = wifi_post},
     {.uri = "/wifi/disconnect", .method = HTTP_POST, .handler = wifi_disconnect_post},
     {.uri = "/api/relay", .method = HTTP_POST, .handler = relay_post},
+    {.uri = "/api/backlight", .method = HTTP_POST, .handler = backlight_post},
     {.uri = "/*", .method = HTTP_GET, .handler = captive_redirect},
     {.uri = "/*", .method = HTTP_HEAD, .handler = captive_redirect},
 };

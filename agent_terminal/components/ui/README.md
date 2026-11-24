@@ -51,7 +51,7 @@ esp_err_t ui_start(void);   /* 建 UI 任务，屏幕从此由 UI 独占 */
 ## 依赖
 
 - `display`：分区刷屏（`display_push_band`）与小智图分区拷贝（`display_copy_logo_band`）
-- `sensor`：温度（型号未定，当前返回 `ESP_ERR_NOT_SUPPORTED`，用模拟曲线顶着）
+- `sensor`：温度（CN1 上的 NTC，读数无效时显示 `--`）
 - `relay`：两路继电器状态
 - `net`：网络状态与本地 IP
 

@@ -312,9 +312,9 @@ static esp_err_t panel_create(const st77916_lcd_init_cmd_t *cmds, size_t cmds_si
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(s_panel), TAG, "复位面板失败");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "初始化面板失败");
 
-    /* 方向：屏厂官方序列不含 0x36(MADCTL)，面板上电默认就是 0x00
-     * （MV=0、不镜像、RGB 顺序）。所以这里**不能**再调 swap_xy()/mirror() ——
-     * 一调就把方向拧歪（之前设 swap_xy(true) 导致 0x36 = 0x20，画面转了 90°）。
+    /* 方向：屏厂官方序列不含 0x36(MADCTL)，方向由我们自己的初始化序列
+     * st77916_init.c 里的 0x36 = 0xA8（MY|MV|BGR）决定 —— 画面整体逆时针转 90°。
+     * 所以这里**不能**再调 swap_xy()/mirror() —— 那会覆盖掉驱动的 MADCTL 缓存。
      *
      * 地址窗口：官方序列也没给 0x2A/0x2B，面板上电默认窗口不是整屏。
      * init 之后显式补发 0~359，正好覆盖 360×360 全屏。 */

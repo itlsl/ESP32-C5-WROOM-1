@@ -25,6 +25,19 @@ extern "C" {
  */
 #define BSP_BACKLIGHT_DEFAULT_DUTY 15
 
+/**
+ * @brief 背光占空比上限（%）。
+ *
+ * **R15 现在被短接成 0Ω**，限流只剩背光 LED 自身的 I-V 曲线：
+ * 峰值电流 150~300mA，平均电流 ≈ 峰值 × 占空比。
+ * 30% 对应约 45~90mA —— 再往上就和 WiFi 的电流尖峰叠加，
+ * 会把 3.3V 轨压塌触发棕断复位（本板已经因为 phy_init 射频校准棕断过一次）。
+ *
+ * 把 R15 换成 4.7~5.1Ω 后（那是设计要的阻值），100% 对应约 60mA，
+ * 就可以把这个上限改成 100，同时去掉 Web 端的限制。
+ */
+#define BSP_BACKLIGHT_DUTY_MAX 30
+
 /** 初始化板级外设（LED 关闭、背光关闭、BOOT 键输入、I2C 总线）。 */
 esp_err_t bsp_init(void);
 
@@ -47,6 +60,9 @@ void bsp_display_backlight_set(bool on);
  * @return ESP_OK 成功；LEDC 调用失败时返回对应错误码。
  */
 esp_err_t bsp_backlight_set_duty(uint8_t duty_percent);
+
+/** 当前背光占空比（%）。 */
+uint8_t bsp_backlight_get_duty(void);
 
 /** BOOT 键当前是否被按下（GPIO0，板上有上拉）。 */
 bool bsp_key_boot_pressed(void);

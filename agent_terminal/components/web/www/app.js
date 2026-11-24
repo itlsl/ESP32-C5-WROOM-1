@@ -11,6 +11,10 @@ const VIEWS = {
   wifi: { title: '网络配置', back: 'settings' },
 };
 
+/* 温度曲线的采样窗口：页面每 2 秒刷新一次，60 个点就是最近两分钟 */
+const TEMP_HISTORY_MAX = 60;
+const tempHistory = [];
+
 const SESSION_HINTS = {
   待机: '设备空闲，等待唤醒',
   聆听: '正在采集语音',
@@ -41,6 +45,8 @@ function applyView(name) {
 
   $('pageTitle').textContent = view.title;
   $('backBtn').classList.toggle('is-off', !view.back);
+  /* 二级页已经有返回箭头，右上角的设置入口就收起来，不再重复出现 */
+  $('settingsBtn').classList.toggle('is-off', !!view.back);
   $('tabbar').hidden = !view.tab;
 
   document.querySelectorAll('.pill-tab').forEach((el) => {
@@ -52,19 +58,24 @@ function applyView(name) {
   }
 }
 
+/**
+ * 切换视图。只替换当前这一条历史记录，不往栈里堆。
+ * 返回靠 VIEWS 里的 back 目标直接跳转，不吃 history 栈 ——
+ * 栈式返回会在「设置 → 网络配置 → 设置」之间来回打转（栈是
+ * [#live, #settings, #wifi]，在设置页按返回会退回 #wifi）。
+ */
 function go(name) {
   if (name === current) {
     return;
   }
-  location.hash = name;
+  history.replaceState(null, '', '#' + name);
+  applyView(name);
 }
 
+/** 返回上一层：二级页回到它的 back 目标，顶层回实时页。 */
 function back() {
-  if (history.length > 1) {
-    history.back();
-  } else {
-    location.hash = 'live';
-  }
+  const view = VIEWS[current];
+  go(view && view.back ? view.back : 'live');
 }
 
 window.addEventListener('hashchange', () => {
@@ -89,8 +100,16 @@ function render(d) {
   $('netSsid').textContent = d.sta ? d.ssid || '--' : '--';
   $('netIp').textContent = d.sta ? d.ip || '--' : '--';
   $('netRssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
-  $('netAp').textContent = d.ap_on ? d.ap_ssid + ' / ' + d.ap_ip : '已关闭';
-  $('tempValue').textContent = d.temp === null ? '--' : d.temp;
+  $('netAp').textContent = d.ap_on ? d.ap_ssid : '已关闭';
+  $('tempValue').textContent = d.temp === null ? '--' : d.temp.toFixed(1);
+  /* 曲线图：每 2 秒收一个点，保留最近两分钟 */
+  if (d.temp !== null) {
+    tempHistory.push(d.temp);
+    if (tempHistory.length > TEMP_HISTORY_MAX) {
+      tempHistory.shift();
+    }
+  }
+  drawTempChart();
 
   $('heroState').textContent = d.sta ? '在线' : '离线';
 
@@ -103,6 +122,19 @@ function render(d) {
   $('sessionHint').textContent = SESSION_HINTS[d.state] || '--';
 
   $('settingsSsid').textContent = d.sta ? d.ssid || '--' : '--';
+
+  /* 背光亮度：上限由固件给（受板上限流电阻限制） */
+  const slider = $('blSlider');
+  const blMax = typeof d.bl_max === 'number' ? d.bl_max : 100;
+  if (slider.max !== String(blMax)) {
+    slider.max = blMax;
+  }
+  /* 用户正拖着滑块时不覆盖他的操作 */
+  if (document.activeElement !== slider) {
+    const bl = typeof d.bl === 'number' ? d.bl : 0;
+    slider.value = bl;
+    $('blValue').textContent = bl + '%';
+  }
 }
 
 /* 板子掉线时明确说出来，不要让满屏 "--" 装成正常。 */
@@ -114,6 +146,53 @@ function renderOffline() {
   $('tempValue').textContent = '--';
   $('sessionState').textContent = '--';
   $('sessionHint').textContent = '设备无响应';
+}
+
+/**
+ * 画温度曲线。
+ *
+ * 纵轴按这批点的最小/最大值自适应并留 1℃ 余量；两点挨得太近（温度几乎不变）
+ * 时把量程撑到 2℃，否则线会贴在一条边上看着像坏了。
+ */
+function drawTempChart() {
+  const svg = $('tempChart');
+  const pts = tempHistory;
+
+  if (pts.length < 2) {
+    svg.innerHTML = '<line class="tc-base" x1="0" y1="44" x2="300" y2="44"></line>';
+    $('tempMin').textContent = '--';
+    $('tempMax').textContent = '--';
+    return;
+  }
+
+  const W = 300;
+  const H = 72;
+  const PAD = 4;
+  /* 真实数据的最低/最高 —— 用来标注 */
+  const dataLo = Math.min.apply(null, pts);
+  const dataHi = Math.max.apply(null, pts);
+  /* 画图用的量程：温度几乎不变时撑到 2℃，否则线会贴着一条边看着像坏了 */
+  let lo = dataLo;
+  let hi = dataHi;
+  if (hi - lo < 2) {
+    const mid = (hi + lo) / 2;
+    lo = mid - 1;
+    hi = mid + 1;
+  }
+
+  const x = (i) => PAD + (i * (W - 2 * PAD)) / (pts.length - 1);
+  const y = (v) => H - PAD - ((v - lo) / (hi - lo)) * (H - 2 * PAD);
+
+  const line = pts.map((v, i) => x(i).toFixed(1) + ',' + y(v).toFixed(1)).join(' ');
+  const area = 'M' + x(0).toFixed(1) + ',' + (H - PAD) + ' L' + line.split(' ').join(' L') +
+               ' L' + x(pts.length - 1).toFixed(1) + ',' + (H - PAD) + ' Z';
+
+  svg.innerHTML =
+    '<path class="tc-area" d="' + area + '"></path>' +
+    '<polyline class="tc-line" points="' + line + '"></polyline>';
+
+  $('tempMin').textContent = '低 ' + dataLo.toFixed(1) + '℃';
+  $('tempMax').textContent = '高 ' + dataHi.toFixed(1) + '℃';
 }
 
 async function refresh() {
@@ -284,6 +363,26 @@ document.querySelectorAll('.seg').forEach((seg) => {
 });
 
 $('scanBtn').addEventListener('click', scan);
+
+/* 背光亮度：拖动时只改数字，松手才发请求（否则一次拖动要发几十个） */
+$('blSlider').addEventListener('input', (e) => {
+  $('blValue').textContent = e.target.value + '%';
+});
+
+$('blSlider').addEventListener('change', async (e) => {
+  try {
+    const r = await fetch('/api/backlight', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'duty=' + e.target.value,
+    });
+    if (!r.ok) {
+      throw new Error('status ' + r.status);
+    }
+  } catch (err) {
+    $('blValue').textContent = '失败';
+  }
+});
 
 /* 初始视图：URL 优先，没有 hash 就落在实时页 */
 if (!location.hash) {

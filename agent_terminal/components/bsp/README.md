@@ -7,7 +7,8 @@
 - 集中定义引脚（`include/bsp_pins.h`），推导依据是 `hardware/` 网表 + ESP32-C5 数据手册表 3-1
 - 显示屏背光（GPIO2 → Q1，LEDC PWM 调光；板上 LED1 是常亮电源灯，不接 GPIO）
 - BOOT 键读取
-- 共享 I2C 总线：ES8311 与温度采集模块挂在同一条线上
+- I2C 总线（GPIO26/27）给 ES8311 用
+- 温度传感器的模拟输入脚 CN1.2 = IO4（`BSP_PIN_TEMP_ADC`）
 
 ## 对外接口
 
@@ -17,25 +18,41 @@ void      bsp_led_set(bool on);
 bool      bsp_led_get(void);
 void      bsp_display_backlight_set(bool on);
 esp_err_t bsp_backlight_set_duty(uint8_t duty_percent);
+uint8_t  bsp_backlight_get_duty(void);
 bool      bsp_key_boot_pressed(void);
 i2c_master_bus_handle_t bsp_i2c_bus(void);
 esp_err_t bsp_i2c_add_device(uint8_t addr, i2c_master_dev_handle_t *out_dev);
 ```
 
+## 背光亮度
+
+- 背光走 GPIO2 的 LEDC PWM，占空比即亮度（0~100%）
+- **亮度存在 NVS 里**（命名空间 `agent_bl`，键 `duty`），开机自动恢复上次设定；
+  没有记录就用 `BSP_BACKLIGHT_DEFAULT_DUTY`（15%）
+- 由本地 Web 页的「屏幕亮度」滑块调整（`POST /api/backlight`，
+  `duty=0..BSP_BACKLIGHT_DUTY_MAX`），`GET /api/status` 里的 `bl` 是当前值、
+  `bl_max` 是当前上限
+- **占空比有硬上限 30%**（`BSP_BACKLIGHT_DUTY_MAX`）：R15 现在是 0Ω 短接，
+  限流只剩 LED 自身的 I-V 曲线，30% 对应约 45~90mA；
+  Web 端会拒绝超限请求，`bsp` 层还会再 clamp 一次当最后防线。
+  把 R15 换成 4.7~5.1Ω 后，把这个常量改成 100 即可全量程调
+
 ## 按键
 
-BOOT 键（GPIO28，板上有 R16 10K 上拉，按下接地）在 `bsp` 里有一个扫描任务
-（`bsp_key_task`，50ms 采样、连续两次一致算去抖）：**短按一次，背光档位在
-`5% → 10% → 15% → 20% → 30% → 50% → 100%` 里循环**，方便现场调亮度而不用反复烧录。
-上层（`app`）也读同一个键，用来推进会话状态机。
+BOOT 键（GPIO28，板上有 R16 10K 上拉，按下接地）**只做输入**：
+原先短按循环背光档位的扫描任务已删除，亮度改由 Web 页控制，这个键留给后面的功能用。
+上层（`app`）读这个键推进会话状态机。
 
 ## 依赖
 
-只依赖 IDF 的 `driver`（gpio、i2c_master、ledc），不依赖任何上层组件。
+只依赖 IDF 的 `driver`（gpio、i2c_master、ledc）与 `nvs_flash`，不依赖任何上层组件。
 
 ## 踩过的坑
 
 - **引脚号不是 GPIO 号**：网表里写的是模组管脚号（U1.x），要按数据手册表 3-1 换成 GPIO。
+- **`bsp_led_set(true)` 不能用默认占空比**：它若写死 `BSP_BACKLIGHT_DEFAULT_DUTY`，
+  开机就会把用户在 Web 上调好的亮度盖掉（NVS 里存的是 65%，开机却又被设成 15%）。
+  现在它沿用**当前占空比** `s_bl_duty`。
 - **LED 与背光共用 GPIO2**：`bsp_led_set()` 和 `bsp_display_backlight_set()` 实际是同一个动作，
   写成一个函数只是为了让调用点读起来符合语义。
 - **背光是高电平点亮，不是低电平**：Q1 是 S8050（NPN）低边开关 —— 发射极接地、

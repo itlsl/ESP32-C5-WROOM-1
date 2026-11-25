@@ -11,7 +11,7 @@
   <!-- DM Sans 非阻塞加载：局域网上打不开字体站时不影响首屏，回退到 Inter / 系统字体 -->
   <link rel="stylesheet" media="print" onload="this.media='all'"
         href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="/app.css?v=12">
+  <link rel="stylesheet" href="/app.css?v=13">
 </head>
 <body>
 
@@ -36,10 +36,7 @@
     <div class="hero hero-blue">
       <div class="hero-title" id="heroState">--</div>
       <div class="hero-net">
-        <div class="hero-row"><span class="hero-k">WiFi 名称</span><span class="hero-v" id="netSsid">--</span></div>
-        <div class="hero-row"><span class="hero-k">本机 IP</span><span class="hero-v mono" id="netIp">--</span></div>
-        <div class="hero-row"><span class="hero-k">信号强度</span><span class="hero-v" id="netRssi">--</span></div>
-        <div class="hero-row"><span class="hero-k">配网热点</span><span class="hero-v" id="netAp">--</span></div>
+        <div class="hero-row"><span class="hero-k">WiFi</span><span class="hero-v" id="netWifi">--</span></div>
       </div>
     </div>
 
@@ -158,6 +155,6 @@
 </nav>
 
 <script src="/netscan.js?v=2"></script>
-<script src="/app.js?v=12"></script>
+<script src="/app.js?v=13"></script>
 </body>
 </html>

@@ -97,10 +97,10 @@ function renderRelay(id, on) {
 function render(d) {
   status = d;
 
-  $('netSsid').textContent = d.sta ? d.ssid || '--' : '--';
-  $('netIp').textContent = d.sta ? d.ip || '--' : '--';
-  $('netRssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
-  $('netAp').textContent = d.ap_on ? d.ap_ssid : '已关闭';
+  /* 在线卡里的网络信息只留一行：WiFi 名 + 信号强度，如「SELSL -37dBm」 */
+  $('netWifi').textContent = d.sta
+    ? (d.ssid || '--') + (d.rssi ? ' ' + d.rssi + 'dBm' : '')
+    : '--';
   $('tempValue').textContent = d.temp === null ? '--' : d.temp.toFixed(1);
   /* 曲线图：每 2 秒收一个点，保留最近两分钟 */
   if (d.temp !== null) {
@@ -140,9 +140,7 @@ function render(d) {
 /* 板子掉线时明确说出来，不要让满屏 "--" 装成正常。 */
 function renderOffline() {
   $('heroState').textContent = '无响应';
-  $('netSsid').textContent = '--';
-  $('netIp').textContent = '--';
-  $('netRssi').textContent = '--';
+  $('netWifi').textContent = '--';
   $('tempValue').textContent = '--';
   $('sessionState').textContent = '--';
   $('sessionHint').textContent = '设备无响应';

@@ -47,7 +47,6 @@
   /* 字体 */
   --font-body: "DM Sans", Inter, -apple-system, BlinkMacSystemFont, "Helvetica Neue",
                "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
-  --font-mono: "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
   /* 圆角 */
   --r-md: 8px;
@@ -88,8 +87,6 @@ body {
   outline: 2px solid var(--brand-blue-deep);
   outline-offset: 2px;
 }
-
-.mono { font-family: var(--font-mono); }
 
 /* ------------------------------------------------------------ 顶栏 */
 .topbar {

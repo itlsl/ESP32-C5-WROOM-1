@@ -342,7 +342,7 @@ static esp_err_t backlight_post(httpd_req_t *req)
     int duty = atoi(duty_s);
     if (duty < 0 || duty > BSP_BACKLIGHT_DUTY_MAX) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "duty 超出范围（当前上限受 R15 限流电阻限制）");
+                            "duty 超出范围（0~100）");
         return ESP_FAIL;
     }
 

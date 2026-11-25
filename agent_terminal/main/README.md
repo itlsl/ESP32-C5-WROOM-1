@@ -19,15 +19,18 @@
 UI 任务放在 `relay_init()` 之后，任务第一帧就能读到真实的继电器状态；
 WiFi 放在首帧之后，避免射频校准尖峰与整屏刷屏的电流叠加。
 
-## 当前临时状态（2026-11-18）
+## 当前临时状态（2026-11-25）
 
 显示问题已解决（见 display 组件 README）。音频通路已能初始化并出声，但有两处硬件缺陷待修板（见 audio 组件 README）。
 `app_main.c` 里还有几处被临时注释掉，都有明确原因，逐条放开：
 
 | 被注释的 | 原因 |
 |---|---|
-| `net_init()` / `net_start()` / `web_start()` | 调试音频时先断开 WiFi：纯 USB 供电即可跑，而 WiFi 射频校准尖峰在本板必然棕断。音频调通后放开 |
-| `display_backlight_set(true)` + 背光 PWM 自检 | R15 被短接成 0Ω 时背光是 200~300mA 无阻流负载，要先把 R15 换成 5.1Ω |
+| 背光 PWM 自检 | 排查背光 PWM 用，正式固件不需要。R15 换成 5.1Ω 后已经可以全量程扫 |
+
+> WiFi 三件套（`net_init()` / `net_start()` / `web_start()`）与 `display_backlight_set(true)`
+> 已放开：射频校准棕断由 `CONFIG_ESP_PHY_RF_CAL_NONE` 规避，背光的电气限制
+> 也随 R15 从 0Ω 短接换成 5.1Ω 而解除。
 
 `app_main.c` 里还有一个临时任务 `audio_selftest_task`，分 5 段做音频自检
 （录麦 → 静音写入 → 小信号 → 正常音量 → 边播边录），用来自检 I2S 通路与端到端声学链路。

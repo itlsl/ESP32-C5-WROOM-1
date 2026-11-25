@@ -123,7 +123,7 @@ function render(d) {
 
   $('settingsSsid').textContent = d.sta ? d.ssid || '--' : '--';
 
-  /* 背光亮度：上限由固件给（受板上限流电阻限制） */
+  /* 背光亮度：上限由固件给（板上 R15 限流电阻决定的电流上限） */
   const slider = $('blSlider');
   const blMax = typeof d.bl_max === 'number' ? d.bl_max : 100;
   if (slider.max !== String(blMax)) {

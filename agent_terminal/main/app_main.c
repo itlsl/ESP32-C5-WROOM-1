@@ -357,9 +357,9 @@ void app_main(void)
     ESP_ERROR_CHECK(net_start());
     ESP_ERROR_CHECK(web_start());
 
-    /* 背光：临时全关。R15 短接成 0Ω 后背光是 200~300mA 无阻流负载，
-     * 与 WiFi 尖峰叠加会再次压塌 3.3V 轨。排查显示问题期间先不点。 */
-    // ESP_ERROR_CHECK(display_backlight_set(true));
+    /* 背光：R15 已换成 5.1Ω，满占空比约 60mA（屏的 IF 规格内），
+     * 之前「0Ω 短接 → 200~300mA 压塌 3.3V 轨」的顾虑已解除。 */
+    ESP_ERROR_CHECK(display_backlight_set(true));
 
     /* 应用状态机 */
     ESP_ERROR_CHECK(app_init());
@@ -367,7 +367,7 @@ void app_main(void)
     bsp_led_set(true);
 
     /* 临时：背光 PWM 自检 —— 逐档点亮 5% → 10% → 默认占空比，扫 3 轮，最后停在默认占空比。
-       只在安全占空比范围内扫：R15 短接成 0Ω 后，100% 占空比是持续 200~300mA，会烧背光。 */
+       排查用，正式固件不需要；R15 换 5.1Ω 后已经可以全量程扫了。 */
     // static const uint8_t duties[] = {5, 10, BSP_BACKLIGHT_DEFAULT_DUTY};
     // for (int round = 0; round < 3; round++) {
     //     for (int i = 0; i < 3; i++) {

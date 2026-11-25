@@ -8,11 +8,13 @@
 #include "audio.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "bsp.h"
 #include "bsp_pins.h"
 #include "driver/i2s_std.h"
+#include "driver/ledc.h"
 #include "esp_check.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
@@ -528,80 +530,69 @@ esp_err_t audio_set_output_mute(bool mute)
     return esp_codec_dev_set_out_mute(s_codec, mute) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
 }
 
-/**
- * @brief 读一段 ADC 数据并统计（峰值/RMS/DC/过零率/不同取值个数/读取耗时）。
+/* ==========================================================================
+ * 麦克风通路对照诊断（2026-11-25）
  *
- * 先「冲洗」一段再统计：I2S RX 的 DMA 环在通道启动瞬间就填满了数据，
- * 若不先丢掉，统计到的全是陈旧样本。冲洗时长取 500ms（16kHz 下 8000 样本）。
- */
-static void audio_read_stats(const char *tag)
-{
-    enum { N = 2048, BUF = 64, FLUSH_SAMPLES = 8000 };
-    int32_t peak = 0, dc_sum = 0;
-    int64_t sumsq = 0;
-    uint32_t zc = 0;
-    int16_t prev = 0;
-    int distinct = 0;
-    int16_t first[BUF]; /* 前 BUF 个样本，用来判断取值是不是恒定 */
-    int16_t chunk[BUF];
-    int64_t t0, t1;
-    int nsamp = 0;
+ * ── 第一轮实测已经排除掉的 ──────────────────────────────────────────────
+ * ① ALC / 自动静音 / 噪声门不是元凶：REG18=0x00、REG19=0x00、REG1A=0x00，
+ *    这三项上电默认就是关的，F5 开关对比读数一模一样。
+ * ② 模拟前端（PGA / LINSEL）不是元凶：PGAGAIN 扫 11 档、LINSEL 扫 4 档，
+ *    输出纹丝不动（恒定 +1 / -2），连 1 LSB 的变化都没有。
+ * ③ 位宽与帧格式是对的：REG09=REG0A=0x0C → WL=3(16bit)、FMT=0(I2S)，
+ *    MCLK/BCLK/LRCK 使能位全开；读到的 +1/-2 恰好互为反码，
+ *    说明 ASDOUT 送上来的就是一个 32 位周期 0x0001_FFFE。
+ *
+ * ── 剩下的可能 ──────────────────────────────────────────────────────────
+ * A. ESP32 的 I2S RX 侧不对（引脚/采样点/DMA/声道顺序）
+ * B. ES8311 内部时钟没对上（MCLK/LRCK 比例不在 256/384/512/768/1024 内，
+ *    则 ADC 的采样时钟错，输出恒定；而 DAC 数字直通不依赖它，所以旧回环测不出来）
+ * C. REG44 的 ADCDAT_SEL 编码与 Linux 表格不一致（导致我们一直没取到真 ADC 数据）
+ *
+ * F6~F10 就是为了把这三条一次分开。
+ * ========================================================================== */
 
-    memset(first, 0, sizeof(first));
+/* ES8311 寄存器与位定义（位定义以 Linux 内核驱动 sound/soc/codecs/es8311.h 为准） */
+#define ES8311_REG_CLKMGR1   0x01 /* MCLK_SEL[7] MCLK_ON[5] BCLK_ON[4] CLKADC_ON[3] ... */
+#define ES8311_REG_CLKMGR2   0x02 /* DIV_PRE[7:5] MULT_PRE[4:3] */
+#define ES8311_REG_SDPIN     0x09 /* 串行数据输入格式 */
+#define ES8311_REG_SDPOUT    0x0A /* 串行数据输出格式 */
+#define ES8311_REG_SYS10     0x14 /* DMIC_ON[6] / LINSEL[5:4] / PGAGAIN[3:0] */
+#define ES8311_REG_ADC3      0x17 /* ADC 数字音量[7:0] */
+#define ES8311_REG_ADC4      0x18 /* ALC_EN[7] / AUTOMUTE_EN[6] / ALC_WINSIZE[3:0] */
+#define ES8311_REG_ADC6      0x1A /* AUTOMUTE_WS[7:4] / 噪声门限 NG[3:0] */
+#define ES8311_REG_GPIO      0x44 /* ADC2DAC_SEL[7] / ADCDAT_SEL[6:4] */
 
-    t0 = esp_timer_get_time();
-    while (nsamp < N + FLUSH_SAMPLES) {
-        size_t rd = 0;
-        if (audio_read((uint8_t *)chunk, sizeof(chunk), &rd, 1000) != ESP_OK || rd == 0) {
-            ESP_LOGE(TAG, "%s: 读取失败于样本 %d", tag, nsamp);
-            return;
-        }
-        int n = (int)(rd / sizeof(int16_t));
-        for (int i = 0; i < n; i++) {
-            int idx = nsamp + i;
-            if (idx < FLUSH_SAMPLES) {
-                continue; /* 冲洗期：丢掉陈旧数据 */
-            }
-            int32_t v = chunk[i];
-            int32_t mag = (v < 0) ? -v : v;
-            if (mag > peak) {
-                peak = mag;
-            }
-            dc_sum += v;
-            sumsq += (int64_t)v * v;
-            if (idx > FLUSH_SAMPLES && ((prev < 0) != (v < 0))) {
-                zc++;
-            }
-            if (idx - FLUSH_SAMPLES < BUF) {
-                first[idx - FLUSH_SAMPLES] = v;
-            }
-            prev = v;
-        }
-        nsamp += n;
-    }
-    t1 = esp_timer_get_time();
+#define ES8311_ALC_EN_BIT      0x80 /* REG18 bit7：ALC 总开关 */
+#define ES8311_AUTOMUTE_EN_BIT 0x40 /* REG18 bit6：自动静音开关 */
+#define ES8311_NOISE_GATE_MASK 0x0F /* REG1A bit[3:0]：噪声门限 */
+#define ES8311_ADCDAT_SEL_SHIFT 4   /* REG44 bit[6:4] */
+#define ES8311_LINSEL_SHIFT    4     /* REG14 bit[5:4] */
+#define ES8311_PGAGAIN_MAX     0x0A  /* REG14 bit[3:0] 的最大值 */
+#define ES8311_DEFAULT_LINSEL  1     /* MIC1P-MIC1N 差分 */
+#define ES8311_DEFAULT_PGAGAIN 0x0A  /* 托管组件上电写的值（REG14=0x1A） */
+#define ES8311_DEFAULT_REG14   ((ES8311_DEFAULT_LINSEL << ES8311_LINSEL_SHIFT) | \
+                                 ES8311_DEFAULT_PGAGAIN)
 
-    for (int i = 0; i < BUF; i++) {
-        int dup = 0;
-        for (int j = 0; j < i; j++) {
-            if (first[j] == first[i]) {
-                dup = 1;
-                break;
-            }
-        }
-        if (!dup) {
-            distinct++;
-        }
-    }
-
-    ESP_LOGW(TAG, "%s: 峰值 %ld, RMS %ld, DC %ld, 过零率 %lu Hz, 前%u样本不同取值 %d, 读 %d 样本耗 %lld ms",
-             tag, (long)peak, (long)(int32_t)sqrt((double)sumsq / N),
-             (long)(dc_sum / N), (unsigned long)(zc * AUDIO_SAMPLE_RATE / N),
-             (unsigned)BUF, distinct, nsamp, (long long)((t1 - t0) / 1000));
-}
+/* 诊断参数 */
+#define DIAG_CAPTURE_PAIRS 8000 /* 每次采集 8000 对立体声帧 = 0.5 秒 */
+#define DIAG_FLUSH_MS      300  /* 换配置后丢弃 DMA 环里旧数据的时长 */
+#define DIAG_TONE_PEAK     800  /* F2 对照正弦峰值：远高于噪声底，又小到不会从喇叭漏回麦克风 */
+#define DIAG_TONE_HZ       1000
+#define DIAG_HIST_BINS     17   /* 直方图桶数：|v| = 0,1,2-3,4-7,... */
+#define DIAG_RAMP_LEN      2048 /* 斜坡周期（样本数） */
+#define DIAG_RAMP_STEP     16   /* 斜坡每样本增量 */
 
 /* 诊断用的原始立体声缓冲：能同时看到 ASDOUT 两个槽的内容 */
 static int16_t s_diag_rx[AUDIO_CHUNK_SAMPLES * AUDIO_CODEC_CHANNELS];
+
+/* 1kHz 正弦查找表（256 点） */
+static int16_t s_tone_table[256];
+static bool s_tone_ready;
+
+/* ALC / 自动静音 / 噪声门的原始寄存器值，用于恢复 */
+static int s_r18_saved;
+static int s_r1a_saved;
+static bool s_auto_saved;
 
 /**
  * @brief 直接读 N 对立体声样本到 s_diag_rx（不做声道选择）。
@@ -616,89 +607,12 @@ static esp_err_t audio_read_raw(int pairs)
     return ret == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
 }
 
-/* 斜坡：第 i 个样本 = i*16（i 取 0..2047，值两两不同且都是 16 的倍数）。
-   周期 2048 对 = 128ms。 */
-#define RAMP_LEN 2048
-#define RAMP_STEP 16
-
-/**
- * @brief 交错写读回环：写一段斜坡到 DAC，立刻读回同样多的样本。
- *
- * RX 的 DMA 环只有 16×320 帧 = 5120 对 = 320ms。若「写满再读」，
- * 环里留下的是最早写进去的数据而不是刚写的，之前的测试就是这么误判的。
- * 这里每轮写 256 对（16ms）就立刻读 256 对，环永不溢出，读到的就是刚写的。
- *
- * 斜坡每 16 个 LSB 递增、周期 2048 对（128ms），所以两个判据都与相位无关：
- *   - 相邻样本差值恒为 +16 → 数字链路逐比特正确；
- *   - 每个样本都是 16 的倍数且 < 32768 → 排除常数、噪声、位错位。
- */
-static void audio_diag_ramp_roundtrip(const char *tag, int *out_matched, int *out_total, int *out_bad_step)
-{
-    enum { PAIRS = 256, ROUNDS = 48, WARMUP = 8 };
-
-    int matched = 0, total = 0, bad_step = 0;
-    int phase = 0;
-    int16_t prev = 0;
-    bool have_prev = false;
-
-    for (int r = 0; r < ROUNDS; r++) {
-        for (int i = 0; i < PAIRS; i++) {
-            int16_t v = (int16_t)(((phase + i) % RAMP_LEN) * RAMP_STEP);
-            s_tx_stereo[i * 2] = v;
-            s_tx_stereo[i * 2 + 1] = v;
-        }
-        if (esp_codec_dev_write(s_codec, s_tx_stereo,
-                                PAIRS * AUDIO_CODEC_CHANNELS * (int)sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
-            ESP_LOGE(TAG, "[回环%s] 写入失败", tag);
-            break;
-        }
-        phase = (phase + PAIRS) % RAMP_LEN;
-
-        if (audio_read_raw(PAIRS) != ESP_OK) {
-            ESP_LOGE(TAG, "[回环%s] 读取失败", tag);
-            break;
-        }
-        if (r < WARMUP) {
-            /* 前几轮读到的是 DMA 环里的残留数据，不参与统计 */
-            continue;
-        }
-        for (int i = 0; i < PAIRS; i++) {
-            int16_t v = s_diag_rx[i * 2];   /* 左槽 */
-            if (v >= 0 && (v % RAMP_STEP) == 0 && (v / RAMP_STEP) < RAMP_LEN) {
-                matched++;
-            }
-            if (have_prev) {
-                /* 斜坡回绕处会出现一次大跳变，单独容忍 */
-                int16_t d = (int16_t)(v - prev);
-                if (d != RAMP_STEP && d != (int16_t)(RAMP_STEP - RAMP_LEN * RAMP_STEP)) {
-                    bad_step++;
-                }
-            }
-            prev = v;
-            have_prev = true;
-            total++;
-        }
-    }
-
-    ESP_LOGW(TAG, "[回环%s] 前8帧 L=%d,%d,%d,%d,%d,%d,%d,%d",
-             tag, s_diag_rx[0], s_diag_rx[2], s_diag_rx[4], s_diag_rx[6],
-             s_diag_rx[8], s_diag_rx[10], s_diag_rx[12], s_diag_rx[14]);
-    ESP_LOGW(TAG, "[回环%s] %d/%d 样本是合法斜坡值，差值异常 %d 个 -> %s",
-             tag, matched, total, bad_step,
-             (total > 0 && matched * 2 > total && bad_step * 64 <= total)
-                 ? "数字通路正常" : "数字通路异常（读回的不是我发的数据）");
-
-    *out_matched = matched;
-    *out_total = total;
-    *out_bad_step = bad_step;
-}
-
 /**
  * @brief 把 I2S 接收脚切到指定 GPIO（运行时切换，用于定位问题在哪一侧）。
  *
  * GPIO12 = ES8311 的 ASDOUT（真实通路）；GPIO23 = ESP32 自己的 TX 输出脚（自环对照）。
  */
-static void audio_diag_set_rx_pin(gpio_num_t pin)
+static void diag_set_rx_pin(gpio_num_t pin)
 {
     i2s_std_gpio_config_t gpio_cfg = {
         .mclk = BSP_PIN_I2S_MCLK,
@@ -726,38 +640,936 @@ static void audio_diag_set_rx_pin(gpio_num_t pin)
 }
 
 /**
- * @brief 数字通路回环测试。
+ * @brief 丢弃 I2S RX 的 DMA 环里残留的旧数据。
  *
- * REG44 的 ADCDAT_SEL=6（DACL + DACR）时，ASDOUT 上应出现 DAC 的数字数据。
- * 于是「写斜坡 → 读回来」就能验证 ESP32→ES8311→ASDOUT→ESP32 整条数字链路。
- *
- * 读写必须交错进行（见 audio_diag_ramp_roundtrip），否则 RX 的 DMA 环里
- * 留下的是早先写进去的数据，会误判成「数字通路异常」。
+ * 每次改完 codec 配置必须先冲一次，否则量到的是配置切换之前的样本。
  */
-static void audio_diag_loopback(const char *tag)
+static void diag_flush_rx(int ms)
 {
-    /* REG44 ADCDAT_SEL=6 → DACL + DACR，两个槽都是 DAC 数据 */
-    esp_codec_dev_write_reg(s_codec, 0x44, 0x68);
-    vTaskDelay(pdMS_TO_TICKS(20));
-    int r44 = 0;
-    esp_codec_dev_read_reg(s_codec, 0x44, &r44);
-    ESP_LOGW(TAG, "[回环%s] 写 REG44=0x68 后读回 0x%02x", tag, r44);
-
-    int matched = 0, total = 0, bad_step = 0;
-    audio_diag_ramp_roundtrip(tag, &matched, &total, &bad_step);
+    int pairs = (AUDIO_SAMPLE_RATE / 1000) * ms; /* 16kHz → 16 对/ms */
+    while (pairs > 0) {
+        int n = pairs > AUDIO_CHUNK_SAMPLES ? AUDIO_CHUNK_SAMPLES : pairs;
+        if (audio_read_raw(n) != ESP_OK) {
+            return;
+        }
+        pairs -= n;
+    }
 }
 
 /**
- * @brief 麦克风通路诊断（见 audio.h 的说明）。
+ * @brief 生成 1kHz 正弦查找表。
+ */
+static void diag_tone_init(void)
+{
+    if (s_tone_ready) {
+        return;
+    }
+    for (int i = 0; i < 256; i++) {
+        double a = 2.0 * 3.14159265358979 * i / 256.0;
+        s_tone_table[i] = (int16_t)(DIAG_TONE_PEAK * sin(a));
+    }
+    s_tone_ready = true;
+}
+
+/**
+ * @brief 往 s_tx_stereo 填一段 1kHz 正弦（左右槽同值）。
  *
- * 第一步（数字侧）：把 RX 脚分别接到 GPIO12（ES8311 的 ASDOUT）和 GPIO23
- *   （ESP32 自己的 TX 输出脚）各跑一次回环。
- *   - GPIO23 上读回斜坡 → ESP32 的 I2S 收发通路健康；
- *   - GPIO12 上读不回斜坡 → 问题在 ES8311 侧（ASDOUT 没送出数据）。
+ * 相位步进 = 采样率/频率 = 16，正好一个周期 16 个样本。
+ */
+static void diag_fill_tone(uint16_t *stereo, int pairs, int *phase)
+{
+    for (int i = 0; i < pairs; i++) {
+        uint16_t v = (uint16_t)s_tone_table[*phase];
+        stereo[i * 2] = v;
+        stereo[i * 2 + 1] = v;
+        *phase = (*phase + (AUDIO_SAMPLE_RATE / DIAG_TONE_HZ)) & 0xFF;
+    }
+}
+
+/**
+ * @brief 往 s_tx_stereo 填一段可自校验的斜坡（左右槽同值）。
  *
- * 第二步（模拟侧）：切换 REG14 的 LINSEL 看 ADC 输出是否变化。
- *   本板 ES8311 只有 MIC1P/MIC1N 两个模拟输入脚（MIC2 不存在），
- *   若切到 LINSEL=10（不存在的脚）输出仍完全一样，说明 ADC 核心没有在采样。
+ * 第 i 个样本 = i*16，周期 2048 样本。相邻样本差值恒为 +16（回绕处除外），
+ * 所以「读回值是否逐比特等于发送值」是一个没有歧义的判据。
+ */
+static void diag_fill_ramp(uint16_t *stereo, int pairs, int *phase)
+{
+    for (int i = 0; i < pairs; i++) {
+        uint16_t v = (uint16_t)(((*phase + i) % DIAG_RAMP_LEN) * DIAG_RAMP_STEP);
+        stereo[i * 2] = v;
+        stereo[i * 2 + 1] = v;
+    }
+    *phase = (*phase + pairs) % DIAG_RAMP_LEN;
+}
+
+/**
+ * @brief 一段采集的统计量（左右两槽各一份）。
+ */
+typedef struct {
+    int32_t peak[2];
+    int64_t sum[2];
+    int64_t sumsq[2];
+    uint32_t zc[2];
+    int16_t prev[2];
+    int32_t hist[2][DIAG_HIST_BINS];
+    int distinct[2]; /* 第一块里出现过的不同取值个数，-1 = 还没算 */
+    int pairs;
+} diag_stat_t;
+
+static void diag_stat_init(diag_stat_t *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->distinct[0] = -1;
+    st->distinct[1] = -1;
+}
+
+/**
+ * @brief 把一段立体声数据并进统计量。
+ */
+static void diag_stat_add(diag_stat_t *st, const int16_t *stereo, int pairs)
+{
+    for (int c = 0; c < 2; c++) {
+        for (int i = 0; i < pairs; i++) {
+            int32_t v = stereo[i * 2 + c];
+            int32_t mag = (v < 0) ? -v : v;
+            if (mag > st->peak[c]) {
+                st->peak[c] = mag;
+            }
+            st->sum[c] += v;
+            st->sumsq[c] += (int64_t)v * v;
+            if (st->pairs + i > 0 && ((st->prev[c] < 0) != (v < 0))) {
+                st->zc[c]++;
+            }
+            st->prev[c] = (int16_t)v;
+
+            /* 对数分桶：|v| = 0, 1, 2~3, 4~7, ... */
+            int b = 0;
+            while (mag > 0 && b < DIAG_HIST_BINS - 1) {
+                mag >>= 1;
+                b++;
+            }
+            st->hist[c][b]++;
+        }
+    }
+    st->pairs += pairs;
+}
+
+/**
+ * @brief 统计前若干个样本里出现了多少个不同的取值。
+ *
+ * 这是区分「ADC 输出是常量」和「有信号但很小」的关键：
+ * 只有 1 个取值 → 采集通路根本没在采样；多个取值 → 通路在工作。
+ */
+static int diag_count_distinct(const int16_t *stereo, int pairs, int slot)
+{
+    int limit = pairs < 256 ? pairs : 256;
+    int distinct = 0;
+    for (int i = 0; i < limit; i++) {
+        int dup = 0;
+        for (int j = 0; j < i; j++) {
+            if (stereo[j * 2 + slot] == stereo[i * 2 + slot]) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            distinct++;
+        }
+    }
+    return distinct;
+}
+
+/**
+ * @brief 打印统计结果。
+ */
+static void diag_stat_report(const diag_stat_t *st, const char *tag)
+{
+    for (int c = 0; c < 2; c++) {
+        int n = st->pairs > 0 ? st->pairs : 1;
+        int32_t rms = (int32_t)sqrt((double)st->sumsq[c] / n);
+        int32_t dc = (int32_t)(st->sum[c] / n);
+        uint32_t zcr = (uint32_t)((uint64_t)st->zc[c] * AUDIO_SAMPLE_RATE / n);
+        ESP_LOGW(TAG, "[%s] 槽%d: 峰值 %ld, RMS %ld, DC %ld, 过零率 %lu Hz, 不同取值 %d",
+                 tag, c, (long)st->peak[c], (long)rms, (long)dc,
+                 (unsigned long)zcr, st->distinct[c]);
+        for (int b = 0; b < DIAG_HIST_BINS; b++) {
+            if (st->hist[c][b] == 0) {
+                continue;
+            }
+            int lo = (b == 0) ? 0 : (1 << (b - 1));
+            int hi = (1 << b) - 1;
+            ESP_LOGW(TAG, "[%s]   槽%d |v| %d~%d : %ld", tag, c, lo, hi, (long)st->hist[c][b]);
+        }
+    }
+}
+
+/**
+ * @brief 只读一段双槽数据并统计。
+ */
+static void diag_capture(const char *tag, int pairs)
+{
+    diag_stat_t st;
+    diag_stat_init(&st);
+
+    int done = 0;
+    while (done < pairs) {
+        int n = pairs - done;
+        if (n > AUDIO_CHUNK_SAMPLES) {
+            n = AUDIO_CHUNK_SAMPLES;
+        }
+        if (audio_read_raw(n) != ESP_OK) {
+            ESP_LOGE(TAG, "[%s] 读取失败于 %d 对", tag, done);
+            break;
+        }
+        if (st.distinct[0] < 0) {
+            st.distinct[0] = diag_count_distinct(s_diag_rx, n, 0);
+            st.distinct[1] = diag_count_distinct(s_diag_rx, n, 1);
+        }
+        diag_stat_add(&st, s_diag_rx, n);
+        done += n;
+    }
+    diag_stat_report(&st, tag);
+}
+
+/**
+ * @brief F0：把关键寄存器的实测值打出来。
+ *
+ * 上电默认值不该靠猜 —— 托管组件写了什么、芯片复位后是什么，运行时读一遍最准。
+ */
+static void diag_f0_dump_regs(void)
+{
+    static const uint8_t regs[] = {
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
+        0x0D, 0x0E, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x44
+    };
+    ESP_LOGW(TAG, "[F0] ==== 关键寄存器实测值 ====");
+    for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+        int v = 0;
+        if (esp_codec_dev_read_reg(s_codec, regs[i], &v) == ESP_CODEC_DEV_OK) {
+            ESP_LOGW(TAG, "[F0] REG%02X = 0x%02X", regs[i], v);
+        } else {
+            ESP_LOGE(TAG, "[F0] REG%02X 读取失败", regs[i]);
+        }
+    }
+}
+
+/**
+ * @brief 关掉 ES8311 的自动处理：ALC、自动静音、噪声门。
+ */
+static void diag_auto_gain_disable(void)
+{
+    if (!s_auto_saved) {
+        esp_codec_dev_read_reg(s_codec, ES8311_REG_ADC4, &s_r18_saved);
+        esp_codec_dev_read_reg(s_codec, ES8311_REG_ADC6, &s_r1a_saved);
+        s_auto_saved = true;
+    }
+    int n18 = s_r18_saved & ~(ES8311_ALC_EN_BIT | ES8311_AUTOMUTE_EN_BIT);
+    int n1a = s_r1a_saved & ~ES8311_NOISE_GATE_MASK;
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_ADC4, n18);
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_ADC6, n1a);
+    ESP_LOGW(TAG, "[自动处理] 关：REG18 0x%02X→0x%02X, REG1A 0x%02X→0x%02X",
+             s_r18_saved, n18, s_r1a_saved, n1a);
+}
+
+/**
+ * @brief 恢复 ALC / 自动静音 / 噪声门到上电默认。
+ */
+static void diag_auto_gain_restore(void)
+{
+    if (!s_auto_saved) {
+        return;
+    }
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_ADC4, s_r18_saved);
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_ADC6, s_r1a_saved);
+    ESP_LOGW(TAG, "[自动处理] 恢复：REG18=0x%02X, REG1A=0x%02X", s_r18_saved, s_r1a_saved);
+}
+
+/**
+ * @brief F2：同一采集窗口里同时拿到「真实 ADC」和「已知良好的 DAC」。
+ *
+ * REG44 = 0x58 → ADCDAT_SEL=5 → 左槽 = 真实 ADC 数据，右槽 = DAC 数据。
+ * 右槽正常而左槽为 0，就说明激励、槽位、传输、DSP、MUX 路由全都没问题，
+ * 故障在 ADC 侧（麦克风器件 / PGA / 调制器 / 偏置 / MIC 脚焊接）。
+ */
+static void diag_f2_dual_slot(void)
+{
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_GPIO, 0x58);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    diag_flush_rx(DIAG_FLUSH_MS);
+
+    diag_stat_t st;
+    diag_stat_init(&st);
+
+    int phase = 0;
+    while (st.pairs < DIAG_CAPTURE_PAIRS) {
+        int n = DIAG_CAPTURE_PAIRS - st.pairs;
+        if (n > AUDIO_CHUNK_SAMPLES) {
+            n = AUDIO_CHUNK_SAMPLES;
+        }
+        diag_fill_tone(s_tx_stereo, n, &phase);
+        if (esp_codec_dev_write(s_codec, s_tx_stereo,
+                                n * AUDIO_CODEC_CHANNELS * (int)sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
+            ESP_LOGE(TAG, "[F2 双槽对照] 写 DAC 失败");
+            break;
+        }
+        if (audio_read_raw(n) != ESP_OK) {
+            ESP_LOGE(TAG, "[F2 双槽对照] 读取失败");
+            break;
+        }
+        if (st.distinct[0] < 0) {
+            st.distinct[0] = diag_count_distinct(s_diag_rx, n, 0);
+            st.distinct[1] = diag_count_distinct(s_diag_rx, n, 1);
+        }
+        diag_stat_add(&st, s_diag_rx, n);
+    }
+    diag_stat_report(&st, "F2 双槽对照");
+
+    /* 别让这段正弦继续在喇叭里响，更别从喇叭漏回麦克风造成假信号 */
+    esp_codec_dev_set_out_mute(s_codec, true);
+}
+
+/**
+ * @brief F3：扫 LINSEL，看 ADC 的输入选择有没有起作用。
+ */
+static void diag_f3_linsel(void)
+{
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_GPIO, 0x08);
+    for (int sel = 0; sel <= 3; sel++) {
+        int reg14 = (sel << ES8311_LINSEL_SHIFT) | ES8311_DEFAULT_PGAGAIN;
+        esp_codec_dev_write_reg(s_codec, ES8311_REG_SYS10, reg14);
+        int rb = 0;
+        esp_codec_dev_read_reg(s_codec, ES8311_REG_SYS10, &rb);
+        ESP_LOGW(TAG, "[F3] 写 REG14=0x%02X，读回 0x%02X", reg14, rb);
+        vTaskDelay(pdMS_TO_TICKS(30));
+        diag_flush_rx(DIAG_FLUSH_MS);
+
+        char tag[40];
+        snprintf(tag, sizeof(tag), "F3 LINSEL=%d(0x%02X)", sel, reg14);
+        diag_capture(tag, DIAG_CAPTURE_PAIRS);
+    }
+}
+
+/**
+ * @brief F4：扫 PGAGAIN 全部 11 档。
+ */
+static void diag_f4_pga_gain(void)
+{
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_GPIO, 0x08);
+    for (int g = 0; g <= ES8311_PGAGAIN_MAX; g++) {
+        int reg14 = (ES8311_DEFAULT_LINSEL << ES8311_LINSEL_SHIFT) | g;
+        esp_codec_dev_write_reg(s_codec, ES8311_REG_SYS10, reg14);
+        int rb = 0;
+        esp_codec_dev_read_reg(s_codec, ES8311_REG_SYS10, &rb);
+        ESP_LOGW(TAG, "[F4] 写 REG14=0x%02X，读回 0x%02X", reg14, rb);
+        vTaskDelay(pdMS_TO_TICKS(30));
+        diag_flush_rx(DIAG_FLUSH_MS);
+
+        char tag[40];
+        snprintf(tag, sizeof(tag), "F4 PGAGAIN=%d(0x%02X)", g, reg14);
+        diag_capture(tag, DIAG_CAPTURE_PAIRS);
+    }
+}
+
+/**
+ * @brief F5：对比「自动处理开」与「自动处理关」的电平。
+ */
+static void diag_f5_alc_gate(void)
+{
+    diag_auto_gain_restore();
+    vTaskDelay(pdMS_TO_TICKS(30));
+    diag_flush_rx(DIAG_FLUSH_MS);
+    diag_capture("F5 自动处理=开", DIAG_CAPTURE_PAIRS);
+
+    diag_auto_gain_disable();
+    vTaskDelay(pdMS_TO_TICKS(30));
+    diag_flush_rx(DIAG_FLUSH_MS);
+    diag_capture("F5 自动处理=关", DIAG_CAPTURE_PAIRS);
+}
+
+/**
+ * @brief F6：打印 MCLK 的期望值与比例。
+ *
+ * 真实配置以 IDF 初始化时 I2S_IF 打的 INFO 日志为准（那是驱动自己算的）：
+ *   STD: TX/RX, data_bit: 16, slot_bit: 16, ws_width: 16, slot_mode: STEREO,
+ *        slot_mask: 0x3, sample_rate_hz: 16000, mclk_multiple: 256
+ * PCNT 数 MCLK 会因引脚振铃把计数放大，不可信；app_main 里实测的那行只作旁证。
+ */
+static void diag_f6_print_i2s_config(void)
+{
+    ESP_LOGW(TAG, "[F6] 期望 MCLK = %d Hz × 256 = %d Hz，MCLK/LRCK 比例 256:1"
+                  "（ES8311 从机只支持 256/384/512/768/1024）",
+             AUDIO_SAMPLE_RATE, AUDIO_SAMPLE_RATE * 256);
+}
+
+/**
+ * @brief 灌一段斜坡并立刻读回，统计两个槽各自「相邻样本差值恒为 +16」的比例与幅度跨度。
+ *
+ * 不能用「读回值 == 发送值」来判：写与读之间有 DMA 延迟，读到的往往是前几轮写进去的，
+ * 相位对不上，绝对值自然不等（第一轮 F7 自环就是这么误判成 0% 的）。
+ * 相邻差值是相位无关的判据：斜坡每步 +16，只有回绕处会出现 -32752。
+ *
+ * 幅度跨度（max-min）是更直观的判据：DAC 通道送出的斜坡跨度约 32752；
+ * 真实 ADC 数据（哪怕只是底噪）跨度只有几十。两相对比就能认出哪个槽是 DAC。
+ *
+ * @param out_step0/out_step1  两槽里「相邻差合法」的样本数
+ * @param out_span0/out_span1  两槽的幅度跨度
+ * @param out_total            总样本数
+ */
+static void diag_ramp_probe(int *out_step0, int *out_step1,
+                             int *out_span0, int *out_span1, int *out_total)
+{
+    enum { ROUNDS = 40, WARMUP = 6 };
+    int step0 = 0, step1 = 0, total = 0;
+    int32_t min0 = 32767, max0 = -32768, min1 = 32767, max1 = -32768;
+    int phase = 0;
+
+    for (int r = 0; r < ROUNDS; r++) {
+        diag_fill_ramp(s_tx_stereo, AUDIO_CHUNK_SAMPLES, &phase);
+        if (esp_codec_dev_write(s_codec, s_tx_stereo,
+                                AUDIO_CHUNK_SAMPLES * AUDIO_CODEC_CHANNELS * (int)sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
+            ESP_LOGE(TAG, "[斜坡探针] 写失败");
+            break;
+        }
+        if (audio_read_raw(AUDIO_CHUNK_SAMPLES) != ESP_OK) {
+            ESP_LOGE(TAG, "[斜坡探针] 读失败");
+            break;
+        }
+        if (r < WARMUP) {
+            continue; /* 前几轮是 DMA 环里的残留，不参与统计 */
+        }
+        for (int i = 0; i < AUDIO_CHUNK_SAMPLES; i++) {
+            int16_t v0 = s_diag_rx[i * 2];
+            int16_t v1 = s_diag_rx[i * 2 + 1];
+            if (v0 < min0) { min0 = v0; }
+            if (v0 > max0) { max0 = v0; }
+            if (v1 < min1) { min1 = v1; }
+            if (v1 > max1) { max1 = v1; }
+            if (i > 0) {
+                int16_t d0 = (int16_t)(v0 - s_diag_rx[(i - 1) * 2]);
+                int16_t d1 = (int16_t)(v1 - s_diag_rx[(i - 1) * 2 + 1]);
+                if (d0 == DIAG_RAMP_STEP || d0 == (int16_t)(DIAG_RAMP_STEP - 32768)) {
+                    step0++;
+                }
+                if (d1 == DIAG_RAMP_STEP || d1 == (int16_t)(DIAG_RAMP_STEP - 32768)) {
+                    step1++;
+                }
+            }
+            total++;
+        }
+    }
+
+    *out_step0 = step0;
+    *out_step1 = step1;
+    *out_span0 = max0 - min0;
+    *out_span1 = max1 - min1;
+    *out_total = total;
+}
+
+/**
+ * @brief F7：ESP32 侧 I2S 自环 —— 把这一轮的分水岭。
+ *
+ * RX 脚接到 ESP32 自己的 TX 输出脚（GPIO23，板上接 ES8311 的 DSDIN），
+ * 于是「TX → RX 直连」，读回的必须与发送逐比特相同。
+ *
+ * 这一步把 ESP32 侧的 I2S 通路（RX 引脚、采样点、DMA、声道顺序）一次验干净：
+ *   通 → ESP32 侧健康，问题在 ES8311（时钟/配置/ADC）；
+ *   不通 → 问题在 ESP32 侧，跟 ES8311 和麦克风都无关。
+ */
+static void diag_f7_i2s_loopback(void)
+{
+    diag_set_rx_pin(BSP_PIN_I2S_DOUT);
+
+    int st0 = 0, st1 = 0, sp0 = 0, sp1 = 0, total = 0;
+    diag_flush_rx(DIAG_FLUSH_MS);
+    diag_ramp_probe(&st0, &st1, &sp0, &sp1, &total);
+
+    if (total > 0) {
+        ESP_LOGW(TAG, "[F7 自环] 槽0 相邻差合法 %d/%d (%.1f%%) 跨度 %d | 槽1 %d/%d (%.1f%%) 跨度 %d",
+                 st0, total, 100.0 * st0 / total, sp0,
+                 st1, total, 100.0 * st1 / total, sp1);
+        ESP_LOGW(TAG, "[F7 自环] 判据：某一槽步进合法率接近 100%% 且跨度接近 32752 → "
+                      "ESP32 I2S 通路正常，问题在 ES8311 侧");
+    } else {
+        ESP_LOGE(TAG, "[F7 自环] 没能采到数据");
+    }
+    ESP_LOGW(TAG, "[F7 自环] 读回前 8 对：%d,%d / %d,%d",
+             s_diag_rx[0], s_diag_rx[1], s_diag_rx[2], s_diag_rx[3]);
+
+    diag_set_rx_pin(BSP_PIN_I2S_DIN);
+    diag_flush_rx(DIAG_FLUSH_MS);
+}
+
+/**
+ * @brief F8：扫 REG44 的全部候选值，灌斜坡看数据落在哪一槽。
+ *
+ * REG44 bit[6:4] 是 ADCDAT_SEL（ASDOUT 的数据源选择）。Linux 驱动的表格是
+ * 「0=ADC+ADC 1=ADC+0 2=0+ADC 3=0+0 4=DACL+ADC 5=ADC+DACR 6=DACL+DACR」，
+ * 但 F1 实测三档读数完全一样，说明这张表与本板对不上。
+ *
+ * 灌一段可自校验的斜坡（DAC 数据），哪一槽逐比特等于发送值，那一槽就是 DAC 通道；
+ * 另一槽就是 ADC（或别的源）。这样就把 ADCDAT_SEL 的真实编码直接测出来。
+ */
+static void diag_f8_reg44_scan(void)
+{
+    /* bit[6:4] = ADCDAT_SEL（ASDOUT 的数据源），bit7 = ADC2DAC_SEL
+       （把 ADC 的输出直接送进 DAC 的输入）。两组都扫：
+         bit7=0 时 ASDOUT 上能看到我灌进 DAC 的数据；
+         bit7=1 且 ADCDAT_SEL 选到 DACL 时，左槽变成 ADC 的数据 —— 这就把
+         「ADC 通道本身有没有输出」与「MUX 路由」彻底分开。 */
+    static const uint8_t vals[] = {
+        0x08, 0x18, 0x28, 0x38, 0x48, 0x58, 0x68, 0x78,
+        0x88, 0x98, 0xA8, 0xB8, 0xC8, 0xD8, 0xE8, 0xF8
+    };
+    ESP_LOGW(TAG, "[F8] ==== 扫 REG44（ADCDAT_SEL 编码）====");
+    for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+        uint8_t v = vals[i];
+        esp_codec_dev_write_reg(s_codec, ES8311_REG_GPIO, v);
+        int rb = 0;
+        esp_codec_dev_read_reg(s_codec, ES8311_REG_GPIO, &rb);
+        vTaskDelay(pdMS_TO_TICKS(30));
+        diag_flush_rx(DIAG_FLUSH_MS);
+
+        int st0 = 0, st1 = 0, sp0 = 0, sp1 = 0, total = 0;
+        diag_ramp_probe(&st0, &st1, &sp0, &sp1, &total);
+
+        if (total > 0) {
+            ESP_LOGW(TAG, "[F8] REG44=0x%02X（读回 0x%02X）槽0 步进 %.1f%% 跨度 %d | "
+                          "槽1 步进 %.1f%% 跨度 %d",
+                     v, rb, 100.0 * st0 / total, sp0, 100.0 * st1 / total, sp1);
+        }
+    }
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_GPIO, 0x08);
+}
+
+/**
+ * @brief F9：切 MCLK 源，看 ES8311 内部时钟是不是没对上。
+ *
+ * 配置A（当前）：MCLK 由 ESP32 提供，REG01 bit7=0（外部 MCLK）。
+ * 配置B：ES8311 用 BCLK 自己生成 MCLK，REG01 bit7=1、REG02=0x18。
+ *
+ * ES8311 从机模式的 MCLK/LRCK 比例只支持 256/384/512/768/1024。
+ * 比例不对时 ADC 的采样时钟就是错的，输出恒定；而 DAC 的数字直通
+ * 不经过 ADC 采样，所以旧回环测不出来 —— 这正是要区分的点。
+ */
+static void diag_f9_mclk_source(void)
+{
+    struct {
+        int reg01;
+        int reg02;
+        const char *name;
+    } cfgs[] = {
+        {0x3F, 0x00, "外部MCLK(256Fs)"},
+        {0xBF, 0x18, "内部MCLK(由BCLK生成)"},
+    };
+
+    for (size_t i = 0; i < sizeof(cfgs) / sizeof(cfgs[0]); i++) {
+        esp_codec_dev_write_reg(s_codec, ES8311_REG_CLKMGR1, cfgs[i].reg01);
+        esp_codec_dev_write_reg(s_codec, ES8311_REG_CLKMGR2, cfgs[i].reg02);
+        int r1 = 0, r2 = 0;
+        esp_codec_dev_read_reg(s_codec, ES8311_REG_CLKMGR1, &r1);
+        esp_codec_dev_read_reg(s_codec, ES8311_REG_CLKMGR2, &r2);
+        ESP_LOGW(TAG, "[F9] %s：写 REG01=0x%02X REG02=0x%02X，读回 0x%02X / 0x%02X",
+                 cfgs[i].name, cfgs[i].reg01, cfgs[i].reg02, r1, r2);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        diag_flush_rx(DIAG_FLUSH_MS);
+
+        char tag[48];
+        snprintf(tag, sizeof(tag), "F9 %s", cfgs[i].name);
+        diag_capture(tag, DIAG_CAPTURE_PAIRS);
+    }
+
+    /* 恢复外部 MCLK */
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_CLKMGR1, 0x3F);
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_CLKMGR2, 0x00);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    diag_flush_rx(DIAG_FLUSH_MS);
+}
+
+/**
+ * @brief H1：扫 ADC 数字音量寄存器 REG17。
+ *
+ * REG17(0x17) 是 ADC 的数字音量（0~255），驱动上电写 0xBF。
+ * 如果它的编码里带静音位（bit7 之类），ADC 可能一直被静音着 ——
+ * 那就能解释「输出恒定」且「改 PGA / LINSEL 全都无效」这两个看似矛盾的现象。
+ */
+static void diag_h1_adc_volume(void)
+{
+    static const uint8_t vals[] = {0x00, 0x20, 0x40, 0x7F, 0xBF, 0xFF};
+    ESP_LOGW(TAG, "[H1] ==== 扫 REG17（ADC 数字音量）====");
+    for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+        esp_codec_dev_write_reg(s_codec, ES8311_REG_ADC3, vals[i]);
+        int rb = 0;
+        esp_codec_dev_read_reg(s_codec, ES8311_REG_ADC3, &rb);
+        vTaskDelay(pdMS_TO_TICKS(30));
+        diag_flush_rx(DIAG_FLUSH_MS);
+
+        char tag[40];
+        snprintf(tag, sizeof(tag), "H1 REG17=0x%02X(读回0x%02X)", vals[i], rb);
+        diag_capture(tag, DIAG_CAPTURE_PAIRS);
+    }
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_ADC3, 0xBF);
+}
+
+/**
+ * @brief H2：扫串行输出端口寄存器 REG0A。
+ *
+ * REG0A(0x0A) 的位：bit[4:2] = 输出字长（0=24bit 1=20bit 2=18bit 3=16bit 4=32bit）、
+ * bit6 = SDP 静音、bit7 = 未定义（Linux 驱动没给，可能与输出源选择有关）。
+ *
+ * 判据特别有意思：**如果把字长从 16 位改成 24 位后，ASDOUT 上从「恒定 +1/-2」
+ * 变成了「在变化但明显错位」的数据，就证明 ES8311 的 ADC 一直在输出数据，
+ * 问题是 ESP32 按 16 位采、而 ES8311 送的是 24 位。**
+ */
+static void diag_h2_output_port(void)
+{
+    static const uint8_t vals[] = {
+        0x0C, /* 16bit, 静音位0, bit7=0 ← 当前配置 */
+        0x08, /* 18bit */
+        0x04, /* 20bit */
+        0x00, /* 24bit */
+        0x10, /* 32bit */
+        0x4C, /* 16bit, 静音位=1 */
+        0x8C, /* 16bit, bit7=1 */
+        0xCC, /* 16bit, 静音位=1, bit7=1 */
+    };
+    ESP_LOGW(TAG, "[H2] ==== 扫 REG0A（串行输出端口）====");
+    for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+        esp_codec_dev_write_reg(s_codec, ES8311_REG_SDPOUT, vals[i]);
+        int rb = 0;
+        esp_codec_dev_read_reg(s_codec, ES8311_REG_SDPOUT, &rb);
+        vTaskDelay(pdMS_TO_TICKS(30));
+        diag_flush_rx(DIAG_FLUSH_MS);
+
+        char tag[44];
+        snprintf(tag, sizeof(tag), "H2 REG0A=0x%02X(读回0x%02X)", vals[i], rb);
+        diag_capture(tag, DIAG_CAPTURE_PAIRS);
+    }
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_SDPOUT, 0x0C);
+}
+
+/**
+ * @brief 读出时钟管理寄存器，看 ES8311 自动检测到了什么。
+ */
+static void diag_h4_dump_clock_regs(const char *tag)
+{
+    static const uint8_t regs[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+    ESP_LOGW(TAG, "[H4 %s] 时钟寄存器：", tag);
+    for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+        int v = 0;
+        if (esp_codec_dev_read_reg(s_codec, regs[i], &v) == ESP_CODEC_DEV_OK) {
+            ESP_LOGW(TAG, "[H4 %s]   REG%02X = 0x%02X", tag, regs[i], v);
+        }
+    }
+}
+
+/**
+ * @brief H3：完整重配 ES8311，MCLK 源可选，然后重新测量。
+ *
+ * 序列抄自 esp_codec_dev 的 es8311_open() + es8311_start()，
+ * 只把 REG01 的 bit7（MCLK_SEL：0=外部 MCLK，1=ES8311 用 BCLK 自己生成）做成变量，
+ * 其余一字不改，这样两种配置之间只有这一个变量。
+ *
+ * ES8311 从机模式只支持 MCLK/LRCK = 256/384/512/768/1024。
+ * 比例不对时 ADC 的采样时钟就是错的 → 输出恒定；而 DAC 的数字直通不经过
+ * ADC 采样，所以旧的回环测不出来。
+ */
+static void diag_h3_full_reconfig(bool use_mclk)
+{
+    const char *tag = use_mclk ? "外部MCLK" : "内部MCLK(BCLK生成)";
+    ESP_LOGW(TAG, "[H3] ==== 完整重配：%s ====", tag);
+
+    /* --- 抄自 es8311_open() --- */
+    esp_codec_dev_write_reg(s_codec, 0x0D, 0xFA);
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_GPIO, 0x08);
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_GPIO, 0x08);
+    esp_codec_dev_write_reg(s_codec, 0x01, 0x30);
+    esp_codec_dev_write_reg(s_codec, 0x02, 0x00);
+    esp_codec_dev_write_reg(s_codec, 0x03, 0x10);
+    esp_codec_dev_write_reg(s_codec, 0x16, 0x24);
+    esp_codec_dev_write_reg(s_codec, 0x04, 0x10);
+    esp_codec_dev_write_reg(s_codec, 0x05, 0x00);
+    esp_codec_dev_write_reg(s_codec, 0x0B, 0x00);
+    esp_codec_dev_write_reg(s_codec, 0x0C, 0x00);
+    esp_codec_dev_write_reg(s_codec, 0x10, 0x1F);
+    esp_codec_dev_write_reg(s_codec, 0x11, 0x7F);
+    esp_codec_dev_write_reg(s_codec, 0x00, 0x80); /* 复位 */
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    /* 从机模式：清 REG00 的 bit6（master/slave） */
+    int reg00 = 0;
+    esp_codec_dev_read_reg(s_codec, 0x00, &reg00);
+    esp_codec_dev_write_reg(s_codec, 0x00, reg00 & 0xBF);
+
+    /* MCLK 源 */
+    esp_codec_dev_write_reg(s_codec, 0x01, use_mclk ? 0x3F : 0xBF);
+
+    int reg06 = 0;
+    esp_codec_dev_read_reg(s_codec, 0x06, &reg06);
+    esp_codec_dev_write_reg(s_codec, 0x06, reg06 & ~0x20);
+
+    esp_codec_dev_write_reg(s_codec, 0x13, 0x10);
+    esp_codec_dev_write_reg(s_codec, 0x1B, 0x0A);
+    esp_codec_dev_write_reg(s_codec, 0x1C, 0x6A);
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_GPIO, 0x08);
+
+    /* --- 抄自 es8311_start() --- */
+    int reg09 = 0, reg0a = 0;
+    esp_codec_dev_read_reg(s_codec, ES8311_REG_SDPIN, &reg09);
+    esp_codec_dev_read_reg(s_codec, ES8311_REG_SDPOUT, &reg0a);
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_SDPIN, reg09 & ~0xC0);
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_SDPOUT, reg0a & ~0xC0);
+
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_ADC3, 0xBF);
+    esp_codec_dev_write_reg(s_codec, 0x0E, 0x02);
+    esp_codec_dev_write_reg(s_codec, 0x12, 0x00);
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_SYS10, ES8311_DEFAULT_REG14);
+    esp_codec_dev_write_reg(s_codec, 0x0D, 0x02); /* VMID 正常工作 */
+    esp_codec_dev_write_reg(s_codec, 0x15, 0x40);
+    esp_codec_dev_write_reg(s_codec, 0x37, 0x08);
+    esp_codec_dev_write_reg(s_codec, 0x45, 0x00);
+
+    vTaskDelay(pdMS_TO_TICKS(100));
+    diag_h4_dump_clock_regs(tag);
+    diag_flush_rx(DIAG_FLUSH_MS);
+
+    char ctag[48];
+    snprintf(ctag, sizeof(ctag), "H3 %s", tag);
+    diag_capture(ctag, DIAG_CAPTURE_PAIRS);
+
+    /* 同时用斜坡探针看 DAC 通道通不通（相位无关判据） */
+    int st0 = 0, st1 = 0, sp0 = 0, sp1 = 0, total = 0;
+    diag_ramp_probe(&st0, &st1, &sp0, &sp1, &total);
+    if (total > 0) {
+        ESP_LOGW(TAG, "[H3 %s] 斜坡：槽0 步进 %.1f%% 跨度 %d | 槽1 步进 %.1f%% 跨度 %d",
+                 tag, 100.0 * st0 / total, sp0, 100.0 * st1 / total, sp1);
+    }
+}
+
+/**
+ * @brief H8：读 ES8311 的芯片 ID，确认对面确实是这颗片子。
+ */
+static void diag_h8_chip_id(void)
+{
+    int id1 = 0, id2 = 0, ver = 0;
+    esp_codec_dev_read_reg(s_codec, 0xFD, &id1);
+    esp_codec_dev_read_reg(s_codec, 0xFE, &id2);
+    esp_codec_dev_read_reg(s_codec, 0xFF, &ver);
+    ESP_LOGW(TAG, "[H8] 芯片 ID：REGFD=0x%02X（期望 0x83）REGFE=0x%02X（期望 0x11）REGFF=0x%02X",
+             id1, id2, ver);
+}
+
+/**
+ * @brief J1：把 I2S 接收脚接到各个时钟脚上，用 RX 去采样它们。
+ *
+ * 目的：判断 GPIO25(MCLK) / GPIO11(BCLK) / GPIO24(LRCK) 上到底有没有信号。
+ * 判据很干脆：RX 采的是 16kHz，而 MCLK 是 4.096MHz 的方波，
+ * 欠采样后得到的是 0 与满量程交替的 pattern —— **不同取值个数会很大**；
+ * 如果那个脚上是静止电平，读出来就是恒定值（不同取值个数 = 1）。
+ *
+ * 这一步不需要示波器，也不需要改动任何硬件。
+ */
+static void diag_j1_clock_pins(void)
+{
+    struct {
+        gpio_num_t pin;
+        const char *name;
+    } pins[] = {
+        {BSP_PIN_I2S_MCLK,  "MCLK(GPIO25)"},
+        {BSP_PIN_I2S_BCLK,  "BCLK(GPIO11)"},
+        {BSP_PIN_I2S_LRCLK, "LRCK(GPIO24)"},
+    };
+
+    ESP_LOGW(TAG, "[J1] ==== 用 RX 采样各时钟脚 ====");
+    for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
+        diag_set_rx_pin(pins[i].pin);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        diag_flush_rx(DIAG_FLUSH_MS);
+
+        char tag[40];
+        snprintf(tag, sizeof(tag), "J1 %s", pins[i].name);
+        diag_capture(tag, DIAG_CAPTURE_PAIRS);
+    }
+    diag_set_rx_pin(BSP_PIN_I2S_DIN);
+    diag_flush_rx(DIAG_FLUSH_MS);
+}
+
+/**
+ * @brief J4：扫 I2S 的 mclk_multiple，重新配置时钟后让 ES8311 重新锁定。
+ *
+ * ES8311 从机模式只支持 MCLK/LRCK = 256/384/512/768/1024。
+ * 如果 ESP32-C5 输出的 MCLK 与 LRCK 的实际比例不在这个表里，
+ * ES8311 的内部时钟树就锁不住 → 串行输出端口只吐固定 pattern，
+ * 而寄存器读写（走 I2C，独立时钟）一切正常 —— 与实测现象完全一致。
+ *
+ * 只重配 TX 的时钟：全双工时 RX 是 slave，它的 BCLK/LRCK 由 TX 提供。
+ */
+static void diag_j4_mclk_multiple(void)
+{
+    static const i2s_mclk_multiple_t mults[] = {
+        I2S_MCLK_MULTIPLE_256, I2S_MCLK_MULTIPLE_384, I2S_MCLK_MULTIPLE_512
+    };
+
+    ESP_LOGW(TAG, "[J4] ==== 扫 I2S mclk_multiple ====");
+    for (size_t i = 0; i < sizeof(mults) / sizeof(mults[0]); i++) {
+        i2s_std_clk_config_t clk = {
+            .sample_rate_hz = AUDIO_SAMPLE_RATE,
+            .clk_src = I2S_CLK_SRC_DEFAULT,
+            .mclk_multiple = mults[i],
+            .bclk_div = 8,
+        };
+
+        i2s_channel_disable(s_tx_chan);
+        esp_err_t err = i2s_channel_reconfig_std_clock(s_tx_chan, &clk);
+        i2s_channel_enable(s_tx_chan);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "[J4] mclk_multiple=%d 重配失败：%s", (int)mults[i], esp_err_to_name(err));
+            continue;
+        }
+        ESP_LOGW(TAG, "[J4] mclk_multiple=%d（期望 MCLK %d Hz）",
+                 (int)mults[i], AUDIO_SAMPLE_RATE * (int)mults[i]);
+        vTaskDelay(pdMS_TO_TICKS(50));
+
+        /* 让 ES8311 重新锁定时钟 */
+        diag_h3_full_reconfig(true);
+
+        char tag[48];
+        snprintf(tag, sizeof(tag), "J4 mclk_multiple=%d", (int)mults[i]);
+        diag_capture(tag, DIAG_CAPTURE_PAIRS);
+    }
+
+    /* 恢复 256 */
+    i2s_std_clk_config_t clk = {
+        .sample_rate_hz = AUDIO_SAMPLE_RATE,
+        .clk_src = I2S_CLK_SRC_DEFAULT,
+        .mclk_multiple = I2S_MCLK_MULTIPLE_256,
+        .bclk_div = 8,
+    };
+    i2s_channel_disable(s_tx_chan);
+    i2s_channel_reconfig_std_clock(s_tx_chan, &clk);
+    i2s_channel_enable(s_tx_chan);
+    diag_h3_full_reconfig(true);
+}
+
+/**
+ * @brief K1：注入测试 —— 用 GPIO4 输出 1kHz 方波到 MIC1P 节点，看 ADC 能不能采到。
+ *
+ * 这是唯一能把「ES8311 芯片的 ADC 通路」和「麦克风器件/线路」一刀切开的实验：
+ *   采到 1kHz → ADC 通路（含 PGA、调制器、ASDOUT）是活的，
+ *                问题在麦克风器件、它的地线或 C4/C5；
+ *   仍然恒定  → ES8311 的 ADC 通路本身是死的，与麦克风无关。
+ *
+ * 硬件配合：
+ *   - 从 **CN1.2（GPIO4，2.54mm 排针，好插）** 拉一根杜邦线到 C4 的任一端，串 1kΩ 电阻；
+ *     CN1.1 就是 GND，可作回流；
+ *   - 不用 GPIO5（那是功放 CTRL 脚，方波驱动它会让功放反复开关，
+ *     3.3V 轨余量本来就小 —— 实测就是因此掉过线）；
+ *   - 麦克风可以不拆 —— MEMS 麦的输出阻抗高（约 1kΩ），与注入源并联不冲突；
+ *   - GPIO5 现在是功放使能脚，注入期间功放会跟着方波开关，无所谓。
+ *
+ * 判据用**过零率**：1kHz 信号每周期过零两次 → 过零率约 2000 Hz；
+ * 恒定信号过零率是 0。PGA 临时降到 0dB，避免注入信号被放大后削顶。
+ */
+static void diag_k1_inject_once(const char *label, const char *where)
+{
+
+    /* PGA 降到 0dB、关掉自动处理，量到的才是真实电平 */
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_SYS10, 0x10);
+    diag_auto_gain_disable();
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_GPIO, 0x08);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    diag_flush_rx(DIAG_FLUSH_MS);
+
+    /* 先提示要接到哪里，并留几秒给开发者对位置。
+       提示必须在启动方波之前打印，否则基线就被自己的注入污染了。 */
+    ESP_LOGW(TAG, "[K1] >>> 请把线接到 %s，4 秒后开始测量", where);
+    vTaskDelay(pdMS_TO_TICKS(4000));
+
+    /* 先测基线：没有注入时是什么样 */
+    char tag[56];
+    snprintf(tag, sizeof(tag), "K1 %s 基线", label);
+    diag_capture(tag, DIAG_CAPTURE_PAIRS);
+
+    /* GPIO4（CN1.2）改成 LEDC 输出 1kHz 方波。
+       故意不用 GPIO5：那是功放 CTRL，方波驱动它会让功放不停开关，
+       3.3V 轨只有 500mA 余量，实测因此掉过 USB。 */
+    ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .timer_num = LEDC_TIMER_2,   /* 背光 PWM 占了 TIMER_0/CHANNEL_0，避开 */
+        .freq_hz = 1000,
+        .clk_cfg = LEDC_SLOW_CLK_XTAL, /* 40MHz XTAL 分频出 1kHz，整除、频率准 */
+    };
+    esp_err_t err = ledc_timer_config(&timer);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "[K1] LEDC 定时器配置失败：%s", esp_err_to_name(err));
+        return;
+    }
+    ledc_channel_config_t ch = {
+        .gpio_num = BSP_PIN_TEMP_ADC,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_2,
+        .timer_sel = LEDC_TIMER_2,
+        .duty = 512, /* 50% 占空比 */
+        .hpoint = 0,
+    };
+    err = ledc_channel_config(&ch);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "[K1] LEDC 通道配置失败：%s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGW(TAG, "[K1] %s：GPIO%d(CN1.2) 已输出 1kHz 方波", label, BSP_PIN_TEMP_ADC);
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    diag_flush_rx(DIAG_FLUSH_MS);
+    snprintf(tag, sizeof(tag), "K1 %s 注入中", label);
+    diag_capture(tag, DIAG_CAPTURE_PAIRS);
+
+    /* 停掉方波，把 GPIO4 交还给温度采集（ADC1_CH3） */
+    ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2, 0);
+    gpio_config_t tmp_io = {
+        .pin_bit_mask = BIT64(BSP_PIN_TEMP_ADC),
+        .mode = GPIO_MODE_INPUT,
+    };
+    gpio_config(&tmp_io);
+
+    ESP_LOGW(TAG, "[K1] 判据：注入期间过零率应≈2000 Hz（1kHz 信号）；"
+                  "若仍为 0 Hz，说明 ES8311 的 ADC 通路本身是死的");
+}
+
+/**
+ * @brief K1 注入监测：反复输出 1kHz 方波并测量，直到调用者停止。
+ *
+ * 做成持续运行的，是因为注入线什么时候接上不好预判 ——
+ * 开发者随时接上线，日志里下一轮就能看到结果，不用为了赶时间重启板子。
+ *
+ * 每轮都会打印「注入中」的过零率：1kHz → ≈2000 Hz；恒定 → 0 Hz。
+ */
+void audio_diag_inject_monitor(void)
+{
+    bool first = true;
+    while (true) {
+        if (first) {
+            ESP_LOGW(TAG, "[K1] ==== 注入监测启动：GPIO%d(CN1.2) 输出 1kHz 方波 ====", BSP_PIN_TEMP_ADC);
+            ESP_LOGW(TAG, "[K1] 从 CN1.2 拉线（串 1kΩ）到 C4 的任一端都行，两端轮流测：");
+            ESP_LOGW(TAG, "[K1]   ① MICP 端（量到 0.61V 的那端）→ 测整条链路");
+            ESP_LOGW(TAG, "[K1]   ② MIC1P 端（量到 1.63V 的那端）→ 只测 ES8311，绕过麦克风和 C4");
+            first = false;
+        }
+        /* 两个注入点各测一次：
+           MICP（C4 的麦克风侧）—— 测「麦克风 + C4 + ES8311」整条；
+           MIC1P（C4 的芯片侧）—— 绕过麦克风和 C4，只测 ES8311 自身。
+           两者的组合能直接区分「C4 虚焊开路」和「麦克风坏了」。 */
+        diag_k1_inject_once("MICP侧", "C4 的麦克风侧（你量到 0.61V 的那端）");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        diag_k1_inject_once("MIC1P侧", "C4 的芯片侧（你量到 1.63V 的那端）");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+/**
+ * @brief 麦克风通路对照诊断：分步把故障定位到唯一一层。
+ *
+ * 详细判据见 audio.h 的说明与 components/audio/README.md。
  */
 void audio_diag_mic_probe(void)
 {
@@ -766,34 +1578,36 @@ void audio_diag_mic_probe(void)
         return;
     }
 
-    ESP_LOGW(TAG, "==== 麦克风通路诊断开始 ====");
+    ESP_LOGW(TAG, "==================== 麦克风通路对照诊断开始 ====================");
+    diag_tone_init();
 
-    audio_diag_set_rx_pin(BSP_PIN_I2S_DIN);
-    audio_diag_loopback("RX=GPIO12 ASDOUT");
+    diag_f0_dump_regs();
+    diag_f6_print_i2s_config();
 
-    audio_diag_set_rx_pin(BSP_PIN_I2S_DOUT);
-    audio_diag_loopback("RX=GPIO23 自环对照");
+    /* 之后所有实验都在「关掉 ALC/自动静音/噪声门」的前提下做 */
+    diag_auto_gain_disable();
 
-    /* 恢复 RX 脚与 REG44 */
-    audio_diag_set_rx_pin(BSP_PIN_I2S_DIN);
-    esp_codec_dev_write_reg(s_codec, 0x44, 0x08);
+    diag_f7_i2s_loopback();   /* 分水岭：ESP32 侧还是 ES8311 侧 */
+    diag_f8_reg44_scan();     /* ADCDAT_SEL 的真实编码 */
+    diag_f2_dual_slot();      /* 双槽对照 */
+    diag_f3_linsel();         /* 输入选择 */
+    diag_f4_pga_gain();       /* 增益线性 */
+    diag_f5_alc_gate();       /* 自动处理开关对比 */
+    diag_f9_mclk_source();    /* MCLK 源切换 */
 
-    /* LINSEL 取值：0=无选择, 1=MIC1P-MIC1N, 2=MIC2P-MIC2N, 3=两对都选。
-       PGAGAIN 固定 30dB（=0b1010）。 */
-    esp_codec_dev_write_reg(s_codec, 0x14, 0x1A); /* LINSEL=01 MIC1P-MIC1N */
-    vTaskDelay(pdMS_TO_TICKS(20));
-    audio_read_stats("[LINSEL=01] MIC1P-MIC1N");
+    diag_h8_chip_id();
+    diag_h1_adc_volume();     /* ADC 数字音量/静音位 */
+    diag_h2_output_port();    /* 串行输出端口：字长/静音位/bit7 */
+    diag_h3_full_reconfig(true);  /* 完整重配：外部 MCLK */
+    diag_h3_full_reconfig(false); /* 完整重配：ES8311 用 BCLK 自己生成 MCLK */
+    diag_j1_clock_pins();         /* 各时钟脚到底有没有信号 */
+    diag_j4_mclk_multiple();      /* 扫 MCLK/LRCK 比例 */
 
-    esp_codec_dev_write_reg(s_codec, 0x14, 0x2A); /* LINSEL=10 MIC2P-MIC2N（本板无此脚） */
-    vTaskDelay(pdMS_TO_TICKS(20));
-    audio_read_stats("[LINSEL=10] MIC2（不存在的脚）");
+    /* 恢复驱动默认配置 */
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_GPIO, 0x08);
+    esp_codec_dev_write_reg(s_codec, ES8311_REG_SYS10, ES8311_DEFAULT_REG14);
+    diag_auto_gain_restore();
+    esp_codec_dev_set_out_mute(s_codec, false);
 
-    esp_codec_dev_write_reg(s_codec, 0x14, 0x0A); /* LINSEL=00 无输入选择 */
-    vTaskDelay(pdMS_TO_TICKS(20));
-    audio_read_stats("[LINSEL=00] 无输入选择");
-
-    /* 恢复驱动默认：LINSEL=01，PGAGAIN=30dB */
-    esp_codec_dev_write_reg(s_codec, 0x14, 0x1A);
-
-    ESP_LOGW(TAG, "==== 麦克风通路诊断结束 ====");
+    ESP_LOGW(TAG, "==================== 麦克风通路对照诊断结束 ====================");
 }

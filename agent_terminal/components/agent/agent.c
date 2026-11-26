@@ -66,6 +66,19 @@ static bool s_active;
 static history_item_t s_history[HISTORY_MAX];
 static int s_hist_count;
 
+/* 连通性测试的参数与结果。
+   放在静态区而不是会话任务的栈上：任务栈要留给 TLS 握手。 */
+static struct {
+    bool pending;   /**< 已排队，等着跑 */
+    bool done;      /**< 跑完了 */
+    bool ok;        /**< 跑成功没有 */
+    char key[160];
+    char url[128];
+    char model[64];
+    char reply[256];
+    char err[192];
+} s_test;
+
 /* ---------------------------------------------------------------- 历史 */
 
 static void history_push(const char *role, const char *text)
@@ -167,6 +180,34 @@ static void chat_task(void *arg)
 
     while (true) {
         if (xQueueReceive(s_queue, &dummy, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        /* 这一轮可能是「连通性测试」而不是提问 */
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        bool is_test = s_test.pending;
+        xSemaphoreGive(s_lock);
+
+        if (is_test) {
+            char reply[128] = "";
+            char err[160] = "";
+            /* 参数放在静态区：这里只读，不用占栈 */
+            esp_err_t ret = llm_test(s_test.key[0] != '\0' ? s_test.key : NULL,
+                                     s_test.url[0] != '\0' ? s_test.url : NULL,
+                                     s_test.model[0] != '\0' ? s_test.model : NULL,
+                                     reply, sizeof(reply), err, sizeof(err));
+
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_test.pending = false;
+            s_test.done = true;
+            s_test.ok = (ret == ESP_OK);
+            snprintf(s_test.reply, sizeof(s_test.reply), "%s", reply);
+            snprintf(s_test.err, sizeof(s_test.err), "%s", err);
+            s_test.key[0] = '\0';
+            s_test.url[0] = '\0';
+            s_test.model[0] = '\0';
+            xSemaphoreGive(s_lock);
+            ESP_LOGI(TAG, "连通性测试：%s", s_test.ok ? "通过" : s_test.err);
             continue;
         }
 
@@ -287,6 +328,52 @@ void agent_poll(agent_reply_t *out)
     out->error = s_error;
     out->active = s_active;
     xSemaphoreGive(s_lock);
+}
+
+esp_err_t agent_test_start(const char *key, const char *url, const char *model)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_active || s_test.pending) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_test.pending = true;
+    s_test.done = false;
+    s_test.ok = false;
+    s_test.reply[0] = '\0';
+    s_test.err[0] = '\0';
+    snprintf(s_test.key, sizeof(s_test.key), "%s", key != NULL ? key : "");
+    snprintf(s_test.url, sizeof(s_test.url), "%s", url != NULL ? url : "");
+    snprintf(s_test.model, sizeof(s_test.model), "%s", model != NULL ? model : "");
+    xSemaphoreGive(s_lock);
+
+    uint8_t token = 1;
+    if (xQueueSend(s_queue, &token, 0) != pdTRUE) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_test.pending = false;
+        s_test.done = true;
+        xSemaphoreGive(s_lock);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+esp_err_t agent_test_result(char *reply, size_t reply_len, char *err, size_t err_len)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_test.done) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (reply != NULL && reply_len > 0) {
+        snprintf(reply, reply_len, "%s", s_test.reply);
+    }
+    if (err != NULL && err_len > 0) {
+        snprintf(err, err_len, "%s", s_test.err);
+    }
+    bool ok = s_test.ok;
+    xSemaphoreGive(s_lock);
+    return ok ? ESP_OK : ESP_FAIL;
 }
 
 void agent_history_clear(void)

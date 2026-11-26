@@ -45,6 +45,15 @@ void llm_sse_init(llm_sse_t *p, llm_delta_cb_t cb, void *ctx);
 void llm_sse_feed(llm_sse_t *p, const char *data, size_t len);
 
 /**
+ * @brief 收尾：把缓冲区里剩下的那半行也处理掉。
+ *
+ * 必须调用 —— 服务端的响应**不一定**以换行结尾
+ * （比如鉴权失败时它直接吐一段裸 JSON，没有结尾换行），
+ * 不收尾的话那一行会被丢掉，错误信息就丢了。
+ */
+void llm_sse_finish(llm_sse_t *p);
+
+/**
  * @brief 从错误响应体里挑出人话。
  *
  * 支持两种形态：

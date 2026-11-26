@@ -9,6 +9,7 @@ const VIEWS = {
   task: { title: '智能体终端控制台', tab: 'task' },
   settings: { title: '设置', back: 'live' },
   wifi: { title: '网络配置', back: 'settings' },
+  llm: { title: '模型配置', back: 'settings' },
 };
 
 /* 温度曲线的采样窗口：页面每 2 秒刷新一次，60 个点就是最近两分钟 */
@@ -47,6 +48,10 @@ function applyView(name) {
   $('backBtn').classList.toggle('is-off', !view.back);
   /* 二级页已经有返回箭头，右上角的设置入口就收起来，不再重复出现 */
   $('settingsBtn').classList.toggle('is-off', !!view.back);
+  /* 模型配置页：右上角换成「测试」按钮，它顶替设置按钮的位置 */
+  const onLlm = name === 'llm';
+  $('settingsBtn').classList.toggle('is-gone', onLlm);
+  $('llmTestBtn').classList.toggle('is-off', !onLlm);
   $('tabbar').hidden = !view.tab;
 
   document.querySelectorAll('.pill-tab').forEach((el) => {
@@ -358,6 +363,7 @@ document.querySelectorAll('.pill-tab').forEach((el) => {
 $('settingsBtn').addEventListener('click', () => go('settings'));
 $('backBtn').addEventListener('click', back);
 $('toWifiBtn').addEventListener('click', () => go('wifi'));
+$('toLlmBtn').addEventListener('click', () => go('llm'));
 
 document.querySelectorAll('.seg').forEach((seg) => {
   seg.querySelectorAll('.seg-btn').forEach((btn) => {

@@ -44,6 +44,9 @@
 
 /* 用户气泡：近黑底白字，主 CTA 的颜色；AI 气泡：浅灰底细边框 */
 .bubble {
+  /* 气泡贴着文字长度：短消息就是一个小气泡，长消息才撑到 86%。
+     不写 width: fit-content 的话，块级元素会一律占满 max-width。 */
+  width: fit-content;
   max-width: 86%;
   margin-bottom: 12px;
   padding: 12px 16px;
@@ -151,18 +154,5 @@
   font-size: 14px;
 }
 
-/* ------------------------------------------------------------ 设置页的 Key */
-
-.key-wrap {
-  margin-top: 4px;
-}
-
-.key-actions {
-  display: flex;
-  gap: 8px;
-}
-
-.key-actions .btn {
-  flex: 1;
-  height: 44px;
-}
+/* 模型配置页的样式（Key 输入框、保存/清除按钮）在 app.css 里 ——
+   它现在是设置页的一个二级页，不再属于聊天界面。 */

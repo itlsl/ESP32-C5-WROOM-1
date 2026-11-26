@@ -45,6 +45,12 @@ esp_err_t llm_get_endpoint(char *url, size_t url_len, char *model, size_t model_
 esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
                           llm_delta_cb_t on_delta, void *ctx,
                           char *err_msg, size_t err_len);
+
+/* 连通性测试：发一条极简请求（"只回复两个字：正常"，32 token 上限，10 秒超时）。
+   key/url/model 传 NULL = 用设备里存的；传了就临时用，不落盘。
+   成功时 reply 写模型的回复，失败时 err_msg 写人话原因。 */
+esp_err_t llm_test(const char *key, const char *url, const char *model,
+                   char *reply, size_t reply_len, char *err_msg, size_t err_len);
 ```
 
 ## 主机端单元测试
@@ -143,6 +149,10 @@ components/llm/test/run_host_test.sh
   现在裸 JSON 也照样解析，并把 `status_code` 一起抓出来翻成人话。
 - **HTTP 200 不代表成功。** 余额不足、参数非法都是 200 + 信封里带 `base_resp`，
   必须看 `base_resp.status_code`（0 = 正常）。`status_msg` 为 `"success"` 时不算错。
+- **响应不一定以换行结尾。** 鉴权失败时服务端直接吐一段裸 JSON（`status_code:1004`），
+  **没有结尾换行** —— 只按 `\n` 切行的解析器会把最后那一行丢掉，
+  表现是「模型服务没有返回任何内容」而不是真正的错误原因。
+  所以读完之后必须调 `llm_sse_finish()` 把缓冲里剩下的半行处理掉。
 - **`||` 短路会吃掉参数。** 「读表单里的 endpoint 和 model」写成
   `if (form_get(a) || form_get(b))` 时，只要 a 存在，b 就**根本没被解析**，
   传下去的是未初始化的栈内存 —— 本项目就因此把模型名存成了 NVS 里的

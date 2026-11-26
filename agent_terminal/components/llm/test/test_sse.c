@@ -142,6 +142,28 @@ static void test_error_code(void)
     CHECK(llm_sse_error_code("这不是 JSON") == 0, "非 JSON 应返回 0");
 }
 
+/** 鉴权失败时服务端的真实响应：HTTP 200 + 裸 JSON，**没有结尾换行**。 */
+static const char *BARE_JSON_NO_NEWLINE =
+    "{\"base_resp\":{\"status_code\":1004,"
+    "\"status_msg\":\"login fail: Please carry the API secret key\"}}";
+
+static void test_no_trailing_newline(void)
+{
+    printf("最后一行没有换行符也不能丢\n");
+    char buf[4096] = "";
+    llm_sse_t p;
+    llm_sse_init(&p, on_delta, buf);
+
+    llm_sse_feed(&p, BARE_JSON_NO_NEWLINE, strlen(BARE_JSON_NO_NEWLINE));
+    /* 还没收尾时这一行还在缓冲里 */
+    CHECK(p.err[0] == '\0', "收尾前不该有错误，实际: 「%s」", p.err);
+
+    llm_sse_finish(&p);
+    CHECK(p.status_code == 1004, "应该抓到状态码 1004，实际: %ld", p.status_code);
+    CHECK(strstr(p.err, "login fail") != NULL,
+          "错误信息不该丢，实际: 「%s」", p.err);
+}
+
 static void test_extract_error(void)
 {
     printf("错误体翻译：两种形态都能挑出人话\n");
@@ -171,6 +193,7 @@ int main(void)
     test_stream_ok();
     test_stream_balance_error();
     test_bare_json_error();
+    test_no_trailing_newline();
     test_success_base_resp_not_error();
     test_error_code();
     test_extract_error();

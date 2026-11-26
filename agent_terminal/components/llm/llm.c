@@ -90,6 +90,9 @@ static void describe_error(long code, const char *raw, char *out, size_t out_len
     }
     const char *hint = NULL;
     switch (code) {
+    case 1004:
+        hint = "API Key 无效（检查是不是复制全了、是不是这个账号的）";
+        break;
     case 1008:
         hint = "MiniMax 账户余额不足，请在 platform.minimax.cn 充值";
         break;
@@ -289,7 +292,8 @@ esp_err_t llm_init(void)
 /* ---------------------------------------------------------------- 请求体 */
 
 /** 组 JSON 请求体。调用者负责 free() 返回的串。 */
-static char *build_body(const llm_message_t *messages, size_t count, const char *model)
+static char *build_body(const llm_message_t *messages, size_t count, const char *model,
+                        int max_tokens)
 {
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
@@ -298,7 +302,7 @@ static char *build_body(const llm_message_t *messages, size_t count, const char 
     cJSON_AddStringToObject(root, "model", model);
     /* 不传 temperature：官方文档说 M3 / M3.1-Flash 固定用 1，传了也不生效。
      * max_completion_tokens 卡一下上限，免得模型写太长把设备的回复缓冲撑爆。 */
-    cJSON_AddNumberToObject(root, "max_completion_tokens", 2048);
+    cJSON_AddNumberToObject(root, "max_completion_tokens", max_tokens);
 
     cJSON *arr = cJSON_AddArrayToObject(root, "messages");
     for (size_t i = 0; i < count; i++) {
@@ -316,9 +320,17 @@ static char *build_body(const llm_message_t *messages, size_t count, const char 
 
 /* ---------------------------------------------------------------- 对话 */
 
-esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
-                          llm_delta_cb_t on_delta, void *ctx,
-                          char *err_msg, size_t err_len)
+/**
+ * @brief 发一次请求并流式收结果。
+ *
+ * key / url / model 由调用方指定 —— 「用设备里存的」和「用临时的值试一下」
+ * 走的是同一条路径。
+ */
+static esp_err_t chat_stream_with(const char *key, const char *url, const char *model,
+                                   const llm_message_t *messages, size_t count,
+                                   llm_delta_cb_t on_delta, void *ctx,
+                                   char *err_msg, size_t err_len,
+                                   int max_tokens, int timeout_ms)
 {
     if (err_msg != NULL && err_len > 0) {
         err_msg[0] = '\0';
@@ -327,19 +339,12 @@ esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
         set_err(err_msg, err_len, "没有可发送的消息");
         return ESP_ERR_INVALID_ARG;
     }
-
-    char key[160];
-    esp_err_t key_err = llm_get_key(key, sizeof(key));
-    if (key_err != ESP_OK) {
-        set_err(err_msg, err_len, "还没配置 API Key，去控制台「设置」里填一个");
+    if (key == NULL || key[0] == '\0') {
+        set_err(err_msg, err_len, "还没配置 API Key，去「设置 → 模型配置」里填一个");
         return ESP_ERR_INVALID_STATE;
     }
 
-    char url[ENDPOINT_MAX];
-    char model[MODEL_MAX];
-    llm_get_endpoint(url, sizeof(url), model, sizeof(model));
-
-    char *body = build_body(messages, count, model);
+    char *body = build_body(messages, count, model, max_tokens);
     if (body == NULL) {
         set_err(err_msg, err_len, "请求体组装失败");
         return ESP_ERR_NO_MEM;
@@ -349,7 +354,7 @@ esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_POST,
-        .timeout_ms = CONFIG_AGENT_LLM_TIMEOUT_MS,
+        .timeout_ms = timeout_ms,
         /* 校验服务端证书：只认钉住的那张中间 CA（见文件头注释），
            不做「跳过校验」那种自欺欺人的配置。 */
         .cert_pem = s_ca_pem,
@@ -423,6 +428,9 @@ esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
             break;
         }
     }
+    /* 收尾：服务端不一定给结尾换行（错误体就是一段裸 JSON） */
+    llm_sse_finish(&parser);
+
     if (r < 0) {
         set_err(err_msg, err_len, "读回复时断开了");
         ret = ESP_FAIL;
@@ -444,4 +452,102 @@ out:
     esp_http_client_cleanup(client);
     free(body);
     return ret;
+}
+
+esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
+                          llm_delta_cb_t on_delta, void *ctx,
+                          char *err_msg, size_t err_len)
+{
+    char key[160];
+    if (llm_get_key(key, sizeof(key)) != ESP_OK) {
+        set_err(err_msg, err_len, "还没配置 API Key，去「设置 → 模型配置」里填一个");
+        return ESP_ERR_INVALID_STATE;
+    }
+    char url[ENDPOINT_MAX];
+    char model[MODEL_MAX];
+    llm_get_endpoint(url, sizeof(url), model, sizeof(model));
+
+    return chat_stream_with(key, url, model, messages, count, on_delta, ctx,
+                            err_msg, err_len, 2048, CONFIG_AGENT_LLM_TIMEOUT_MS);
+}
+
+/* ---------------------------------------------------------------- 连通性测试 */
+
+/** 测试请求的上限：只要模型能回一句话就够了，别让它写长文。 */
+#define TEST_MAX_TOKENS 32
+
+/** 测试的超时：比正常问答短，别让 httpd 卡太久。 */
+#define TEST_TIMEOUT_MS 10000
+
+/** 测试用的提问。 */
+static const char *TEST_PROMPT = "只回复两个字：正常";
+
+/** 收集增量正文的回调。 */
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} collect_ctx_t;
+
+static void on_collect(const char *text, size_t len, void *ctx)
+{
+    collect_ctx_t *c = (collect_ctx_t *)ctx;
+    if (c == NULL || text == NULL) {
+        return;
+    }
+    size_t room = c->cap - 1 - c->len;
+    size_t n = (len < room) ? len : room;
+    memcpy(c->buf + c->len, text, n);
+    c->len += n;
+    c->buf[c->len] = '\0';
+}
+
+esp_err_t llm_test(const char *key, const char *url, const char *model,
+                   char *reply, size_t reply_len, char *err_msg, size_t err_len)
+{
+    if (err_msg != NULL && err_len > 0) {
+        err_msg[0] = '\0';
+    }
+    if (reply != NULL && reply_len > 0) {
+        reply[0] = '\0';
+    }
+
+    /* 没指定的就用设备里存的 —— 「不保存先试一下」和「测已存的」都走这里 */
+    char key_buf[160];
+    if (key == NULL || key[0] == '\0') {
+        if (llm_get_key(key_buf, sizeof(key_buf)) != ESP_OK) {
+            set_err(err_msg, err_len, "还没配置 API Key");
+            return ESP_ERR_INVALID_STATE;
+        }
+        key = key_buf;
+    }
+
+    char url_buf[ENDPOINT_MAX];
+    char model_buf[MODEL_MAX];
+    if (url == NULL || url[0] == '\0') {
+        llm_get_endpoint(url_buf, sizeof(url_buf), model_buf, sizeof(model_buf));
+        url = url_buf;
+    }
+    if (model == NULL || model[0] == '\0') {
+        llm_get_endpoint(url_buf, sizeof(url_buf), model_buf, sizeof(model_buf));
+        model = model_buf;
+    }
+
+    llm_message_t msg = { "user", TEST_PROMPT };
+    char buf[256] = "";
+    collect_ctx_t c = { buf, 0, sizeof(buf) };
+
+    esp_err_t err = chat_stream_with(key, url, model, &msg, 1, on_collect, &c,
+                                      err_msg, err_len, TEST_MAX_TOKENS, TEST_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (buf[0] == '\0') {
+        set_err(err_msg, err_len, "模型连上了，但没回话");
+        return ESP_FAIL;
+    }
+    if (reply != NULL && reply_len > 0) {
+        snprintf(reply, reply_len, "%s", buf);
+    }
+    return ESP_OK;
 }

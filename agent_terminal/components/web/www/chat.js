@@ -159,6 +159,11 @@
       if (row) {
         row.textContent = d.configured ? '已配置（末尾 ' + (d.suffix || '----') + '）' : '未配置';
       }
+      /* 设置页「模型配置」那一行右侧的摘要 */
+      const sum = $('settingsModel');
+      if (sum) {
+        sum.textContent = d.configured ? '已配置（' + (d.suffix || '----') + '）' : '未配置';
+      }
       /* 端点与模型回填，方便看当前用的是哪套 */
       const ep = $('llmEndpointInput');
       const md = $('llmModelInput');
@@ -174,6 +179,38 @@
         bar.classList.add('is-bad');
       }
     }
+  }
+
+  /** 轮询设备上的测试结果，直到出结果。 */
+  async function awaitTest() {
+    const msg = $('llmKeyMsg');
+    msg.textContent = '测试中…';
+    msg.className = 'tip';
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 300));
+      let d;
+      try {
+        const r = await fetch('/api/llm/test', { cache: 'no-store' });
+        d = await r.json();
+      } catch (e) {
+        msg.textContent = '测试失败，设备可能已掉线';
+        msg.className = 'tip bad';
+        return;
+      }
+      if (!d.done) {
+        continue;
+      }
+      if (d.ok) {
+        msg.textContent = '测试通过：' + (d.reply || '模型已响应');
+        msg.className = 'tip ok';
+      } else {
+        msg.textContent = '测试失败：' + (d.error || '未知原因');
+        msg.className = 'tip bad';
+      }
+      return;
+    }
+    msg.textContent = '测试超时，模型没在 18 秒内回应';
+    msg.className = 'tip bad';
   }
 
   async function saveKey() {
@@ -198,14 +235,53 @@
       if (!r.ok) {
         throw new Error('status ' + r.status);
       }
+      const d = await r.json().catch(() => ({}));
       input.value = '';
-      msg.textContent = '已保存，去「会话」页就能聊了';
+      msg.textContent = '已保存';
       msg.className = 'tip ok';
       refreshKeyState();
+      /* 设备会顺手测一次，等它的结论 */
+      if (d.test_started) {
+        awaitTest();
+      }
     } catch (e) {
       msg.textContent = '保存失败，设备可能已掉线';
       msg.className = 'tip bad';
     }
+  }
+
+  /** 用表单里当前的配置试一下，不保存。 */
+  async function testKey() {
+    const btn = $('llmTestBtn');
+    const msg = $('llmKeyMsg');
+    const key = ($('llmKeyInput') || {}).value.trim();
+    const endpoint = ($('llmEndpointInput') || {}).value || '';
+    const model = ($('llmModelInput') || {}).value || '';
+    btn.disabled = true;
+    btn.textContent = '测试中';
+    try {
+      const r = await fetch('/api/llm/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'key=' + encodeURIComponent(key) +
+              '&endpoint=' + encodeURIComponent(endpoint) +
+              '&model=' + encodeURIComponent(model),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!d.ok) {
+        msg.textContent = '测试失败：' + (d.error || '未知原因');
+        msg.className = 'tip bad';
+        btn.disabled = false;
+        btn.textContent = '测试';
+        return;
+      }
+      await awaitTest();
+    } catch (e) {
+      msg.textContent = '测试失败，设备可能已掉线';
+      msg.className = 'tip bad';
+    }
+    btn.disabled = false;
+    btn.textContent = '测试';
   }
 
   async function clearKey() {
@@ -265,10 +341,14 @@
     if (clear) {
       clear.addEventListener('click', clearKey);
     }
+    const test = $('llmTestBtn');
+    if (test) {
+      test.addEventListener('click', testKey);
+    }
 
-    /* 切到会话页时刷新一次 Key 状态 */
+    /* 切到会话页 / 模型配置页时刷新一次 Key 状态 */
     window.addEventListener('hashchange', () => {
-      if (location.hash === '#session') {
+      if (location.hash === '#session' || location.hash === '#llm') {
         refreshKeyState();
       }
     });

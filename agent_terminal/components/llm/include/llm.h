@@ -75,6 +75,18 @@ esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
                           llm_delta_cb_t on_delta, void *ctx,
                           char *err_msg, size_t err_len);
 
+/**
+ * @brief 连通性测试：发一条极简请求，看模型通不通。
+ *
+ * key / url / model 传 NULL（或空串）就用设备里存的；
+ * 传了值就用传的值，**不落盘** —— 可以在保存之前先试。
+ *
+ * 成功时 reply 写模型的回复，失败时 err_msg 写人话原因。
+ * 注意：这是**阻塞**调用（最长 10 秒），别放在 httpd handler 里当实时接口用。
+ */
+esp_err_t llm_test(const char *key, const char *url, const char *model,
+                   char *reply, size_t reply_len, char *err_msg, size_t err_len);
+
 #ifdef __cplusplus
 }
 #endif

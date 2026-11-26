@@ -10,6 +10,8 @@
   重启即失（持久化还没做）。
 - **提问与取回**：`agent_ask()` 非阻塞地把问题交给会话任务；`agent_poll()` 取当前
   回答的增量文本。
+- **连通性测试**：`agent_test_start()` 借同一个会话任务跑一次极简请求
+  （「设置 → 模型配置」里的「测试」按钮用），`agent_test_result()` 取结论。
 
 ## 对外接口
 
@@ -17,6 +19,8 @@
 esp_err_t agent_init(void);                  /* 建会话任务与缓冲 */
 esp_err_t agent_ask(const char *text);       /* 非阻塞；上一次没答完或没配 Key 会失败 */
 void agent_poll(agent_reply_t *out);         /* 取进度：text / done / error / active */
+esp_err_t agent_test_start(const char *key, const char *url, const char *model);
+esp_err_t agent_test_result(char *reply, size_t reply_len, char *err, size_t err_len);
 void agent_history_clear(void);
 bool agent_ready(void);                      /* Key 配好了没 */
 ```
@@ -33,6 +37,13 @@ bool agent_ready(void);                      /* Key 配好了没 */
   卡住几十秒，整个 Web 服务（包括实时页的温度曲线轮询）都会跟着停。
   所以模型请求跑在自己的任务里，handler 只做毫秒级的读缓冲，网页靠 250ms 轮询
   `/api/chat/poll` 拿增量。
+- **在 httpd handler 里发 HTTPS 会爆栈重启。** httpd 任务的栈只有 6144 字节
+  （`web.c` 的 `config.stack_size`），TLS 握手放不下 →
+  `Guru Meditation Error: Core 0 panic'ed (Stack protection fault)` → 设备重启，
+  浏览器那边看到的是「请求没返回任何内容」。
+  **凡是模型请求都得走会话任务**，哪怕只是一次「测试」。
+- **测试的参数与结果放静态区。** 会话任务的栈要留给 TLS 握手，
+  测试用的 key/端点/模型与结果都是文件级静态变量，锁里读写。
 - **会话任务栈要给够。** 里面跑着 TLS 握手，栈是 14336 字节。普通任务 4KB 会爆。
 - **`uint32_t` 在 RV32 上是 `unsigned long`**，用 `%u` 打印会报
   `-Werror=format=`。要么强转 `(unsigned)`，要么用 `PRIu32`。

@@ -163,6 +163,18 @@ long llm_sse_error_code(const char *body)
     return code;
 }
 
+void llm_sse_finish(llm_sse_t *p)
+{
+    if (p == NULL || p->line_len == 0) {
+        return;
+    }
+    /* 缓冲里还有半行：服务端没给结尾换行（错误体常见），
+       不处理的话这一行就丢了。 */
+    p->line[p->line_len] = '\0';
+    handle_line(p, p->line);
+    p->line_len = 0;
+}
+
 void llm_sse_extract_error(const char *body, char *out, size_t out_len)
 {
     cJSON *json = cJSON_Parse(body);

@@ -28,6 +28,7 @@
       <circle cx="9.75" cy="16.5" r="2.25"/>
     </svg>
   </button>
+  <button class="btn btn-quiet topbar-btn is-off" id="llmTestBtn" type="button">测试</button>
 </header>
 
 <main class="content">
@@ -126,25 +127,52 @@
         <span class="nav-value" id="settingsSsid">--</span>
         <svg class="ico arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
       </button>
+      <button class="nav-item" id="toLlmBtn">
+        <span class="nav-label">模型配置</span>
+        <span class="nav-value" id="settingsModel">--</span>
+        <svg class="ico arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
+      </button>
     </div>
+  </section>
 
+  <!-- 模型配置 -->
+  <section class="view" data-view="llm" hidden>
     <div class="card">
       <div class="card-title">模型接入</div>
       <div class="row">
-        <span class="row-k">MiniMax API Key</span>
+        <span class="row-k">当前状态</span>
         <span class="row-v" id="llmKeyState">--</span>
       </div>
-      <div class="pw-wrap key-wrap">
-        <input type="password" id="llmKeyInput" placeholder="粘贴 API Key" autocomplete="off">
-        <button class="pw-toggle" type="button" id="llmKeyToggle">显示</button>
+
+      <div class="field">
+        <label class="field-label" for="llmModelInput">
+          <span class="field-num">1</span>模型名<span class="field-tag">可留空</span>
+        </label>
+        <input type="text" id="llmModelInput" placeholder="留空用默认" autocomplete="off">
       </div>
-      <input type="text" id="llmEndpointInput" placeholder="接口地址（留空用默认）" autocomplete="off">
-      <input type="text" id="llmModelInput" placeholder="模型名（留空用默认）" autocomplete="off">
+
+      <div class="field">
+        <label class="field-label" for="llmEndpointInput">
+          <span class="field-num">2</span>接口地址<span class="field-tag">可留空</span>
+        </label>
+        <input type="text" id="llmEndpointInput" placeholder="留空用默认" autocomplete="off">
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="llmKeyInput">
+          <span class="field-num">3</span>API Key<span class="field-tag">必填</span>
+        </label>
+        <div class="pw-wrap">
+          <input type="password" id="llmKeyInput" placeholder="粘贴 API Key" autocomplete="off">
+          <button class="pw-toggle" type="button" id="llmKeyToggle">显示</button>
+        </div>
+      </div>
+
       <div class="key-actions">
-        <button class="btn btn-primary" id="llmKeySave" type="button">保存</button>
         <button class="btn btn-secondary" id="llmKeyClear" type="button">清除</button>
+        <button class="btn btn-primary" id="llmKeySave" type="button">保存</button>
       </div>
-      <p class="note">Key 只写进设备 NVS，不会进仓库。留空即不启用聊天。</p>
+      <p class="note">Key 只写进设备 NVS，不会进仓库。</p>
       <div class="tip" id="llmKeyMsg"></div>
     </div>
   </section>

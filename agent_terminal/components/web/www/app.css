@@ -114,6 +114,20 @@ body {
   text-overflow: ellipsis;
 }
 
+/* 顶栏右侧的动作按钮（模型配置页的「测试」）。
+   选择器写成 .btn.topbar-btn 是为了压过后面 .btn 的 display:block ——
+   同优先级时后写的规则赢，那样这个按钮会在每个页面都冒出来。 */
+.btn.topbar-btn {
+  display: none;
+  flex: none;
+  width: auto;
+  height: 32px;
+  padding: 6px 14px;
+  font-size: 13px;
+}
+
+.btn.topbar-btn:not(.is-off) { display: block; }
+
 .icon-btn {
   width: 36px;
   height: 36px;
@@ -133,6 +147,9 @@ body {
 
 /* 返回按钮在主视图隐藏但保留占位，标题才不会被挤偏 */
 .icon-btn.is-off { visibility: hidden; pointer-events: none; }
+
+/* 完全不占位（模型配置页的「测试」按钮顶替了设置按钮的位置） */
+.icon-btn.is-gone { display: none; }
 
 .ico {
   width: 18px;
@@ -351,8 +368,62 @@ body {
 }
 
 .nav-item:active { background: var(--surface); }
+/* 设置页有两项时（配置网络 / 模型配置）之间要有一道分隔线 */
+.nav-item + .nav-item { border-top: 1px solid var(--hairline); }
 .nav-label { flex: 1; }
 .nav-value { font-size: 13px; color: var(--stone); }
+
+/* ------------------------------------------------------------ 模型配置页 */
+
+/* 带编号的字段：placeholder 一填上就看不见了，标签必须常驻 */
+.field {
+  margin-bottom: 20px;
+}
+
+.field-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+/* 序号圈：告诉用户按顺序填 */
+.field-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border-radius: var(--r-full);
+  background: var(--surface-soft);
+  color: var(--slate);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* 必填 / 可留空 */
+.field-tag {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+/* 字段里的输入框自己不再带下边距，间距由 .field 统一管 */
+.field input { margin-bottom: 0; }
+
+.key-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.key-actions .btn {
+  flex: 1;
+  height: 44px;
+}
 
 .note {
   font-size: 13px;

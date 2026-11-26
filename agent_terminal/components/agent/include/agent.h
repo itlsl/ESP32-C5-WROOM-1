@@ -38,6 +38,25 @@ esp_err_t agent_ask(const char *text);
 /** 取当前回答进度。 */
 void agent_poll(agent_reply_t *out);
 
+/**
+ * @brief 发起一次模型连通性测试（异步）。
+ *
+ * key / url / model 传 NULL = 用设备里存的；传了就临时用，**不落盘**。
+ * 测试跑在会话任务里 —— httpd 任务的栈只有 6KB，在 handler 里直接发 HTTPS
+ * 会爆栈（Stack protection fault，设备直接重启）。
+ * 发起后用 agent_test_result() 取结果。
+ */
+esp_err_t agent_test_start(const char *key, const char *url, const char *model);
+
+/**
+ * @brief 取测试结果。
+ *
+ * @param reply 测试通过时写模型的回复
+ * @param err   测试失败时写原因
+ * @return ESP_OK 已有结果；ESP_ERR_NOT_FOUND 还在跑
+ */
+esp_err_t agent_test_result(char *reply, size_t reply_len, char *err, size_t err_len);
+
 /** 清空会话历史（只存在内存里，重启就没了）。正在回答时不动。 */
 void agent_history_clear(void);
 

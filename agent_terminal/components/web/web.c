@@ -560,6 +560,69 @@ static esp_err_t llm_key_get(httpd_req_t *req)
     return httpd_resp_send(req, json, (size_t)n);
 }
 
+/**
+ * @brief 测试模型通不通（不保存任何东西）—— 发起测试。
+ *
+ * 表单里带了 key / endpoint / model 就临时用（可以在保存前先试），
+ * 不带就用设备里存的。
+ * 请求本身**不在 httpd handler 里发** —— handler 的栈只有 6KB，
+ * 在里面做 TLS 握手会爆栈（Stack protection fault → 设备重启）。
+ * 测试跑在 agent 的会话任务里，这里只是发起，页面再轮询结果。
+ */
+static esp_err_t llm_test_post(httpd_req_t *req)
+{
+    char body[768] = "";
+    /* 空请求体是合法的：不带参数就是「测设备里存的那套」 */
+    if (req->content_len > 0 && read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "请求体无效");
+        return ESP_FAIL;
+    }
+
+    char key[256] = "";
+    char endpoint[128] = "";
+    char model[64] = "";
+    form_get(body, "key", key, sizeof(key));
+    form_get(body, "endpoint", endpoint, sizeof(endpoint));
+    form_get(body, "model", model, sizeof(model));
+
+    esp_err_t err = agent_test_start(key[0] != '\0' ? key : NULL,
+                                     endpoint[0] != '\0' ? endpoint : NULL,
+                                     model[0] != '\0' ? model : NULL);
+    if (err != ESP_OK) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req,
+                                  "{\"ok\":false,\"error\":\"有问答或测试正在进行，稍后再试\"}");
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true,\"started\":true}");
+}
+
+/** 取测试结果：done=false 表示还在跑。 */
+static esp_err_t llm_test_get(httpd_req_t *req)
+{
+    char reply[256] = "";
+    char err[192] = "";
+    esp_err_t ret = agent_test_result(reply, sizeof(reply), err, sizeof(err));
+
+    char reply_json[320];
+    char err_json[320];
+    json_escape_into(reply, reply_json, sizeof(reply_json));
+    json_escape_into(err, err_json, sizeof(err_json));
+
+    char out[768];
+    int n;
+    if (ret == ESP_ERR_NOT_FOUND) {
+        n = snprintf(out, sizeof(out), "{\"done\":false}");
+    } else if (ret == ESP_OK) {
+        n = snprintf(out, sizeof(out), "{\"done\":true,\"ok\":true,\"reply\":\"%s\"}", reply_json);
+    } else {
+        n = snprintf(out, sizeof(out), "{\"done\":true,\"ok\":false,\"error\":\"%s\"}", err_json);
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out, (size_t)n);
+}
+
 /** 保存模型 Key（以及可选的端点 / 模型名）到 NVS。 */
 static esp_err_t llm_key_post(httpd_req_t *req)
 {
@@ -598,8 +661,13 @@ static esp_err_t llm_key_post(httpd_req_t *req)
         }
     }
 
+    /* 存完当场测一次：用户要的是「能不能用」的结论，不是「已保存」。
+       测试是异步的，这里只发起，页面轮询 /api/llm/test 取结果。 */
+    bool started = (agent_test_start(NULL, NULL, NULL) == ESP_OK);
+
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"ok\":true}");
+    return httpd_resp_sendstr(req, started ? "{\"ok\":true,\"test_started\":true}"
+                                            : "{\"ok\":true,\"test_started\":false}");
 }
 
 /** 清除模型 Key。 */
@@ -644,6 +712,8 @@ static const httpd_uri_t s_routes[] = {
     {.uri = "/api/llm/key", .method = HTTP_GET, .handler = llm_key_get},
     {.uri = "/api/llm/key", .method = HTTP_POST, .handler = llm_key_post},
     {.uri = "/api/llm/key/clear", .method = HTTP_POST, .handler = llm_key_clear_post},
+    {.uri = "/api/llm/test", .method = HTTP_POST, .handler = llm_test_post},
+    {.uri = "/api/llm/test", .method = HTTP_GET, .handler = llm_test_get},
     {.uri = "/wifi", .method = HTTP_POST, .handler = wifi_post},
     {.uri = "/wifi/disconnect", .method = HTTP_POST, .handler = wifi_disconnect_post},
     {.uri = "/api/relay", .method = HTTP_POST, .handler = relay_post},

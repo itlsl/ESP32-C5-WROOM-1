@@ -48,7 +48,7 @@ class El {
 const ids = {};
 ['chatLog', 'chatEmpty', 'chatSend', 'chatInput', 'chatForm', 'chatKeyState',
  'llmKeyState', 'llmEndpointInput', 'llmModelInput', 'llmKeyInput', 'llmKeyMsg',
- 'llmKeyToggle', 'llmKeySave', 'llmKeyClear'].forEach((id) => {
+ 'llmKeyToggle', 'llmKeySave', 'llmKeyClear', 'settingsModel', 'llmTestBtn'].forEach((id) => {
   ids[id] = new El('div');
 });
 ids.chatLog = new El('div');
@@ -77,6 +77,15 @@ function fetchStub(url, opts) {
   }
   if (url === '/api/chat') {
     return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) });
+  }
+  if (url === '/api/llm/test' && opts && opts.method === 'POST') {
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, started: true }) });
+  }
+  if (url === '/api/llm/test') {
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({ done: true, ok: true, reply: '正常' }),
+    });
   }
   if (url === '/api/chat/poll') {
     pollCount++;
@@ -114,6 +123,8 @@ vm.runInContext(src, sandbox, { filename: 'chat.js' });
         '端点已回填，实际「' + ids.llmEndpointInput.value + '」');
   CHECK(ids.llmModelInput.value === 'MiniMax-M3.1-Flash',
         '模型名已回填，实际「' + ids.llmModelInput.value + '」');
+  CHECK(ids.settingsModel.textContent === '已配置（8tRo）',
+        '设置页摘要不对，实际「' + ids.settingsModel.textContent + '」');
 
   console.log('提问：');
   ids.chatInput.value = '现在设备温度多少度';
@@ -134,6 +145,17 @@ vm.runInContext(src, sandbox, { filename: 'chat.js' });
   CHECK(!!postCall && postCall.opts.method === 'POST', '确实用 POST 提交了问题');
   CHECK(postCall.opts.body === 'text=' + encodeURIComponent('现在设备温度多少度'),
         '提交内容编码不对：' + postCall.opts.body);
+
+  console.log('模型配置页的测试按钮：');
+  ids.llmTestBtn.click();
+  /* 页面要轮询一次结果，等它跑完 */
+  await new Promise((r) => setTimeout(r, 700));
+  CHECK(ids.llmKeyMsg.textContent.indexOf('测试通过') === 0,
+        '点了测试按钮应显示测试结论，实际「' + ids.llmKeyMsg.textContent + '」');
+  CHECK(ids.llmKeyMsg.className === 'tip ok', '测试通过应标成 ok 样式');
+  const testCall = seen.find((s) => s.url === '/api/llm/test' && s.opts && s.opts.method === 'POST');
+  CHECK(!!testCall, '确实用 POST 发起测试');
+  CHECK(ids.llmTestBtn.textContent === '测试', '测试完按钮文字应复原，实际「' + ids.llmTestBtn.textContent + '」');
 
   console.log(failures === 0 ? '\n全部通过' : '\n失败 ' + failures + ' 项');
   process.exit(failures === 0 ? 0 : 1);

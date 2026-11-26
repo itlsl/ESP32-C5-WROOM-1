@@ -119,7 +119,11 @@ function render(d) {
   }
 
   $('sessionState').textContent = d.state || '--';
-  $('sessionHint').textContent = SESSION_HINTS[d.state] || '--';
+  /* 会话提示条还在，但会话页已经改成聊天视图了，没有这个节点就不动它 */
+  const sessionHint = $('sessionHint');
+  if (sessionHint) {
+    sessionHint.textContent = SESSION_HINTS[d.state] || '--';
+  }
 
   $('settingsSsid').textContent = d.sta ? d.ssid || '--' : '--';
 
@@ -143,7 +147,10 @@ function renderOffline() {
   $('netWifi').textContent = '--';
   $('tempValue').textContent = '--';
   $('sessionState').textContent = '--';
-  $('sessionHint').textContent = '设备无响应';
+  const sessionHint = $('sessionHint');
+  if (sessionHint) {
+    sessionHint.textContent = '设备无响应';
+  }
 }
 
 /**

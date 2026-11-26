@@ -22,9 +22,9 @@
 | 视图 | 入口 | 内容 |
 |---|---|---|
 | 实时 | 底部 Tab 1 | 状态与网络信息（合并在蓝色身份卡里，**网络信息只有一行 `SSID -37dBm`**）、环境温度（64px 大字 + 最近两分钟的温度曲线）、继电器开关、**屏幕亮度滑块**（页面最下面） |
-| 会话 | 底部 Tab 2 | 当前会话状态（来自 `app_state()`）、会话记录（待接入） |
+| 会话 | 底部 Tab 2 | **智能体聊天**：顶部洋红身份卡（会话状态 + 模型是否就绪）+ 聊天气泡流（用户气泡近黑底白字、AI 气泡浅灰底）+ 底部微信式输入条 |
 | 任务 | 底部 Tab 3 | 任务列表（待接入） |
-| 设置 | 顶栏右上角滑块图标 | 列表项，目前只有「配置网络」 |
+| 设置 | 顶栏右上角滑块图标 | 「配置网络」+ **模型接入**（MiniMax API Key、接口地址、模型名的保存/清除） |
 | 网络配置 | 设置 → 配置网络 | **扫描附近 WiFi**（点热点就地填密码，密码框有显示/隐藏按钮；已连接的那个标「已连接」，点它就是断开） |
 
 ## 两种形态：配网页与控制台
@@ -95,7 +95,12 @@
 - **形状**：按钮/徽章/分段控件一律 `rounded-full`；白卡 16px（`rounded-xl`）、身份卡 32px（`rounded-hero`）——
   两种半径同屏出现是这套设计的视觉签名
 - **品牌色只用于身份卡**：实时=蓝 `#1456f0`、会话=洋红 `#ea5ec1`、任务=珊瑚 `#ff5530`；
-  普通按钮与正文一律不碰品牌色
+  普通按钮与正文一律不碰品牌色（聊天页的发送按钮就是近黑主 CTA）
+- **输入区照微信/QQ 的结构**（用户明确要求）：整条浅灰底（`--surface-soft`）通栏、
+  白底小圆角输入框（`--r-md`，单行 40px 起、随内容长到 132px）、
+  右侧方角发送按钮（近黑、64×40）。
+  输入条用负 margin 通栏并下探 24px 贴住底部导航，日志区因此多留 28px 底部内边距，
+  免得最后一条消息被输入条盖住
 - **字体**：DM Sans（Inter / PingFang SC / Microsoft YaHei 回退），中文仍走系统字体
 - **动效**：150ms ease，无重阴影，靠 1px hairline 边框分层
 - **移动端**：表单控件高 44px、圆形图标按钮 36px，安全区用 `env(safe-area-inset-*)`
@@ -108,7 +113,8 @@
 # 控制台
 node .claude/skills/hallmark/scripts/sloplint.mjs \
   agent_terminal/components/web/www/index.html \
-  agent_terminal/components/web/www/app.css --scope app
+  agent_terminal/components/web/www/app.css \
+  agent_terminal/components/web/www/chat.css --scope app
 
 # 配网页（要带上它实际加载的两张样式表）
 node .claude/skills/hallmark/scripts/sloplint.mjs \
@@ -143,6 +149,8 @@ esp_err_t web_start(void);   /* 必须在 net_init() 之后调用 */
 | GET | `/provision.css` | 配网页样式（页面专属部分） |
 | GET | `/provision.js` | 配网页脚本 |
 | GET | `/netscan.js` | 扫描控件脚本（控制台与配网页共用） |
+| GET | `/chat.css` | 聊天界面样式 |
+| GET | `/chat.js` | 聊天界面脚本 |
 | GET | `/api/scan` | JSON：`scanning` 是否在扫、`aps[]` 附近热点。带 `?start=1` 表示发起扫描 |
 | GET | `/api/creds` | JSON：设备上已保存的 WiFi 凭据 `{"ssid":"…","password":"…"}`，用来在页面里回填密码 |
 | GET | `/api/status` | JSON：联网状态、IP、SSID、RSSI、温度、两路继电器、热点 SSID/IP、**热点是否开着**（`ap_on`）、会话状态、**当前背光亮度**（`bl`） |
@@ -150,6 +158,11 @@ esp_err_t web_start(void);   /* 必须在 net_init() 之后调用 */
 | POST | `/wifi/disconnect` | 断开当前 WiFi 并清除凭据（响应发完 500ms 后才真断） |
 | POST | `/api/relay` | 表单 `id`（1/2）+ `on`（1/0） |
 | POST | `/api/backlight` | 表单 `duty`（0~100），设置屏幕背光亮度（存 NVS，重启保持） |
+| POST | `/api/chat` | 表单 `text`，提交一次提问。**立刻返回**，不等模型 |
+| GET | `/api/chat/poll` | JSON：`{"text":"…","done":bool,"error":bool,"active":bool}`，当前回答的增量文本 |
+| GET | `/api/llm/key` | JSON：`{"configured":bool,"suffix":"…","endpoint":"…","model":"…"}`，模型 Key 是否已配（**只报末尾几位，不回显明文**）+ 当前生效的端点与模型名 |
+| POST | `/api/llm/key` | 表单 `key`（必填）+ `endpoint` / `model`（可选，**各自独立**：留空 = 回到固件默认值，不带这个字段 = 不动它）。存进 NVS |
+| POST | `/api/llm/key/clear` | 清除 NVS 里的模型 Key |
 | GET/HEAD | `/*` | 302 到 `http://10.10.10.10/provision`（强制门户） |
 
 ## 依赖
@@ -159,6 +172,26 @@ esp_err_t web_start(void);   /* 必须在 net_init() 之后调用 */
 - `relay`：两路继电器读写
 - `sensor`：温度
 - `app`：会话状态（`app_state()` / `app_state_name()`）
+- `agent`：智能体会话（提问、回答进度）
+- `llm`：模型 API Key 的存取
+
+### 前端逻辑测试
+
+`chat.js` 的「提问 → 轮询 → 气泡逐段更新」用最小 DOM 桩在主机上跑：
+
+```bash
+components/web/test/run_dom_test.sh
+```
+
+不需要浏览器也不需要设备在线。改聊天交互后先跑这个。
+
+### 聊天为什么是「提交 + 轮询」而不是一条长连接
+
+`POST /api/chat` 只把问题交给 `agent` 的会话任务就返回，`GET /api/chat/poll` 拿增量文本。
+ESP-IDF 的 httpd 是单任务的：handler 一旦阻塞几十秒，整个 Web 服务（连实时页的温度曲线）
+都会跟着停。轮询换来的就是「模型思考期间其它接口照常响应」。
+
+代价是「流式」的颗粒度是 250ms —— 对聊天来说足够顺。
 
 ## 设计约定
 
@@ -180,7 +213,15 @@ esp_err_t web_start(void);   /* 必须在 net_init() 之后调用 */
 ## 已知限制
 
 - 没有登录鉴权，局域网内任何人都能开关继电器；后续需要时再加口令。
-- 会话记录、任务列表还没有后端，页面上是空状态占位。
+- **模型 API Key 走 HTTP 明文提交**（局域网内），设备侧存 NVS；页面只回显末尾几位。
+  同一个局域网的人抓到请求就能拿到 Key —— 与「谁都能开关继电器」是同一个风险面。
+- **接口地址与模型名也能在设置页改**（存 NVS，缺省用固件里的 Kconfig 值）——
+  换账号体系（国内站 / 国际站）或换模型不用重新烧固件。
+  但**换域名要重钉 TLS 信任锚**（不同域名的证书链不同），那个仍然要改代码。
+- 聊天历史只在设备内存里，刷新页面就没了（浏览器侧不缓存对话）。
+- **MiniMax 账户余额不足时，聊天框会显示「MiniMax 账户余额不足，请在
+  platform.minimax.cn 充值（1008）」** —— 这是账户问题，不是固件问题。
+- 任务列表还没有后端，页面上是空状态占位。
 - 配网页只支持「连接路由器」，没有参考项目那种「仅本地使用（不联网）」模式 ——
   本项目没有本地模式业务，后端也没这条支撑。
 - 扫描期间手机可能短暂掉线（单射频的固有限制，参考项目同样如此）。

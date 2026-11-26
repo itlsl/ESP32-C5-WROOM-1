@@ -21,6 +21,7 @@
   /* 文字 */
   --ink: #0a0a0a;
   --ink-strong: #000000;
+  --charcoal: #222222;
   --slate: #45515e;
   --steel: #5f5f5f;
   /* 深过规范原值：原 stone/muted 在白底上只有 3.26:1 / 2.32:1，正文读不清 */

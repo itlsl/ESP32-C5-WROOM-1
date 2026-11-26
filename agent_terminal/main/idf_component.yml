@@ -1,0 +1,4 @@
+## 外部组件依赖
+dependencies:
+  # JSON 解析（模型接口的请求体组装与 SSE 增量提取）
+  espressif/cjson: "^1.7.19"

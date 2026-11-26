@@ -1,0 +1,168 @@
+/* Hallmark · shape: app screen · theme: MiniMax (by request, DESIGN-minimax.md) · surface: absolute · posture: committed · hero: magenta identity card (chat view) · nav: composer row with the square send button at right · footer: none · job: talk to the terminal's agent and watch the device answer */
+
+/* 智能体聊天界面（会话 Tab）与模型 Key 设置。
+   颜色、圆角、字号都走 app.css 里的 MiniMax token，不另起一套。 */
+
+/* ------------------------------------------------------------ 会话页布局 */
+
+.view-chat {
+  display: flex;
+  flex-direction: column;
+  /* 顶栏 + 底部导航 + 页面内边距，让会话区刚好占满一屏 */
+  height: calc(100dvh - var(--topbar-h) - var(--tabbar-h) - 40px - env(safe-area-inset-bottom));
+}
+
+/* 会话状态与模型状态搬进了顶部的洋红身份卡（和实时页同构）。
+   身份卡是深色底，警告色用下划线表示，不用红字（红字在洋红底上看不清）。 */
+.hero-v.is-bad {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* 消息流：占满剩余高度，自己滚动 */
+.chat-log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  /* 底部留够：输入条会往下溢出 24px 压到底栏上，多留一点免得最后一条被盖住 */
+  padding: 4px 0 28px;
+}
+
+.chat-empty {
+  padding: 48px 24px;
+  text-align: center;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.chat-empty p {
+  margin: 0;
+}
+
+/* ------------------------------------------------------------ 气泡 */
+
+/* 用户气泡：近黑底白字，主 CTA 的颜色；AI 气泡：浅灰底细边框 */
+.bubble {
+  max-width: 86%;
+  margin-bottom: 12px;
+  padding: 12px 16px;
+  font-size: 16px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bubble.user {
+  margin-left: auto;
+  background: var(--primary);
+  color: var(--on-primary);
+  border-radius: var(--r-xl) var(--r-xl) var(--r-md) var(--r-xl);
+}
+
+.bubble.ai {
+  background: var(--surface);
+  color: var(--charcoal);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-xl) var(--r-xl) var(--r-xl) var(--r-md);
+}
+
+.bubble.is-error {
+  color: var(--danger);
+  background: var(--surface);
+}
+
+/* 三点打字指示器 */
+.dots {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  height: 22px;
+}
+
+.dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--stone);
+  animation: chat-blink 1.2s infinite ease-in-out;
+}
+
+.dots i:nth-child(2) { animation-delay: 0.2s; }
+.dots i:nth-child(3) { animation-delay: 0.4s; }
+
+@keyframes chat-blink {
+  0%, 60%, 100% { opacity: 0.3; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-2px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dots i { animation: none; opacity: 0.6; }
+}
+
+/* ------------------------------------------------------------ 输入区 */
+
+/* 微信/QQ 那样的输入条：整条浅灰底、白底小圆角输入框、右边一个方角发送按钮。
+   通栏（负 margin 抵掉内容区的左右内边距），下沿贴着底部导航。 */
+.chat-composer {
+  flex: none;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 0 -16px -24px;
+  padding: 8px 16px 12px;
+  background: var(--surface-soft);
+  border-top: 1px solid var(--hairline-soft);
+}
+
+.chat-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  max-height: 132px;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 16px;
+  line-height: 1.4;
+  resize: none;
+}
+
+.chat-input:focus {
+  outline: none;
+}
+
+.chat-input:focus-visible {
+  outline: 2px solid var(--brand-blue-deep);
+  outline-offset: 1px;
+}
+
+/* 发送按钮：小方角（不是药丸），和输入框同高 */
+.chat-send {
+  flex: none;
+  width: auto;
+  min-width: 64px;
+  height: 40px;
+  padding: 0 16px;
+  border-radius: var(--r-md);
+  font-size: 14px;
+}
+
+/* ------------------------------------------------------------ 设置页的 Key */
+
+.key-wrap {
+  margin-top: 4px;
+}
+
+.key-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.key-actions .btn {
+  flex: 1;
+  height: 44px;
+}

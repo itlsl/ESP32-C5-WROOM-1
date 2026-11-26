@@ -1,0 +1,30 @@
+menu "MiniMax 模型"
+
+    config AGENT_LLM_URL
+        string "模型接口地址"
+        default "https://api.minimax.cn/v1/text/chatcompletion_v2"
+        help
+            MiniMax 国内站的**标准文本接口**（官方文档 platform.minimax.cn/docs/api-reference/text-post）。
+            注意域名是 api.minimax.cn，不是 api.minimaxi.com —— 后者是另一套站点。
+            也支持 OpenAI 兼容格式：https://api.minimax.cn/v1/chat/completions
+            国际站账号换成 api.minimax.io。
+
+    config AGENT_LLM_MODEL
+        string "模型名"
+        default "MiniMax-M3.1-Flash"
+        help
+            当前可用的模型（2026-11 实测）：
+            - MiniMax-M3.1-Flash：快，适合嵌入式终端
+            - MiniMax-M3：质量更好，慢一些
+            - MiniMax-M1：偏推理
+            注意 MiniMax-M2.7 / M2.5 / Text-01 已经下线，
+            用它们会返回 404 "The model ... is no longer available. (2069)"。
+
+    config AGENT_LLM_TIMEOUT_MS
+        int "请求超时（毫秒）"
+        default 30000
+        help
+            一次请求从建连到读完回复的最长时间。
+            模型慢的时候要留够，否则半路断开。
+
+endmenu

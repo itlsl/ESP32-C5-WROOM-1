@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "agent.h"
 #include "app.h"
 #include "audio.h"
 #include "bsp.h"
@@ -18,6 +19,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "llm.h"
 #include "net.h"
 #include "relay.h"
 #include "sensor.h"
@@ -369,6 +371,13 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(500));
     ESP_ERROR_CHECK(net_init());
     ESP_ERROR_CHECK(net_start());
+
+    /* 智能体：模型客户端 + 会话编排。
+     * 放在 net_init 之后 —— API Key 存在 NVS 里，NVS 要先初始化好。
+     * 没有配 Key 也能启动，只是聊天那边会提示先配置。 */
+    ESP_ERROR_CHECK(llm_init());
+    ESP_ERROR_CHECK(agent_init());
+
     ESP_ERROR_CHECK(web_start());
 
     /* 背光：R15 已换成 5.1Ω，满占空比约 60mA（屏的 IF 规格内），

@@ -11,11 +11,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "agent.h"
 #include "app.h"
 #include "bsp.h"
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "llm.h"
 #include "net.h"
 #include "relay.h"
 #include "sdkconfig.h"
@@ -42,6 +44,10 @@ extern const char provision_js_start[] asm("_binary_provision_js_start");
 extern const char provision_js_end[] asm("_binary_provision_js_end");
 extern const char netscan_js_start[] asm("_binary_netscan_js_start");
 extern const char netscan_js_end[] asm("_binary_netscan_js_end");
+extern const char chat_js_start[] asm("_binary_chat_js_start");
+extern const char chat_js_end[] asm("_binary_chat_js_end");
+extern const char chat_css_start[] asm("_binary_chat_css_start");
+extern const char chat_css_end[] asm("_binary_chat_css_end");
 
 /* ---------------------------------------------------------------- 工具 */
 
@@ -257,6 +263,66 @@ static void json_append_str(char *buf, size_t cap, size_t *o, const char *s)
     }
 }
 
+/**
+ * 把字符串按 JSON 字符串规则转义后写进 out（不含两端的引号）。
+ *
+ * 除了引号和反斜杠，控制字符也要转 —— 模型回答里可能有换行，
+ * 直接塞进 JSON 会把响应撑坏。UTF-8 多字节序列原样保留。
+ *
+ * @return 写入的字节数（不含结尾的 NUL）
+ */
+static size_t json_escape_into(const char *s, char *out, size_t cap)
+{
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        const char *rep;
+        size_t rep_len;
+        char tmp[8];
+
+        switch (*p) {
+        case '"':
+            rep = "\\\"";
+            rep_len = 2;
+            break;
+        case '\\':
+            rep = "\\\\";
+            rep_len = 2;
+            break;
+        case '\n':
+            rep = "\\n";
+            rep_len = 2;
+            break;
+        case '\r':
+            rep = "\\r";
+            rep_len = 2;
+            break;
+        case '\t':
+            rep = "\\t";
+            rep_len = 2;
+            break;
+        default:
+            if (*p < 0x20) {
+                snprintf(tmp, sizeof(tmp), "\\u%04x", *p);
+                rep = tmp;
+                rep_len = 6;
+            } else {
+                tmp[0] = (char)*p;
+                rep = tmp;
+                rep_len = 1;
+            }
+            break;
+        }
+
+        if (o + rep_len + 1 >= cap) {
+            break;
+        }
+        memcpy(out + o, rep, rep_len);
+        o += rep_len;
+    }
+    out[o] = '\0';
+    return o;
+}
+
 /** 已保存的 WiFi 凭据：让页面能回填之前填过的密码（点「显示」就能看见）。 */
 static esp_err_t creds_get(httpd_req_t *req)
 {
@@ -387,6 +453,167 @@ static esp_err_t relay_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
+/* ---------------------------------------------------------------- 智能体 */
+
+/** 聊天脚本与样式。 */
+static esp_err_t chat_js_get(httpd_req_t *req)
+{
+    return send_asset(req, chat_js_start, chat_js_end - chat_js_start,
+                      "application/javascript; charset=utf-8");
+}
+
+static esp_err_t chat_css_get(httpd_req_t *req)
+{
+    return send_asset(req, chat_css_start, chat_css_end - chat_css_start,
+                      "text/css; charset=utf-8");
+}
+
+/**
+ * 提交一次提问。
+ *
+ * handler 只把问题交给会话任务就返回，不等模型 —— 等模型的是 agent 里的
+ * 会话任务，浏览器靠 /api/chat/poll 拿增量。
+ */
+static esp_err_t chat_post(httpd_req_t *req)
+{
+    char body[1024];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "请求体无效");
+        return ESP_FAIL;
+    }
+
+    char text[512];
+    if (!form_get(body, "text", text, sizeof(text)) || text[0] == '\0') {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "缺少 text");
+        return ESP_FAIL;
+    }
+
+    esp_err_t err = agent_ask(text);
+    if (err != ESP_OK) {
+        const char *why = (err == ESP_ERR_INVALID_STATE && llm_has_key())
+                              ? "上一条还在回答，稍等一下"
+                              : "还没配置 API Key，去「设置」里填一个";
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_status(req, "409 Conflict");
+        char json[128];
+        int n = snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"%s\"}", why);
+        return httpd_resp_send(req, json, (size_t)n);
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+/**
+ * 取当前回答进度。
+ *
+ * 模型的话里可能有引号和换行，转义后再拼进 JSON。
+ */
+static esp_err_t chat_poll_get(httpd_req_t *req)
+{
+    agent_reply_t rep;
+    agent_poll(&rep);
+
+    size_t need = strlen(rep.text) * 6 + 128;
+    char *buf = malloc(need);
+    if (buf == NULL) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "内存不足");
+        return ESP_FAIL;
+    }
+
+    size_t o = (size_t)snprintf(buf, need, "{\"text\":\"");
+    o += json_escape_into(rep.text, buf + o, need - o - 64);
+    snprintf(buf + o, need - o, "\",\"done\":%s,\"error\":%s,\"active\":%s}",
+             rep.done ? "true" : "false", rep.error ? "true" : "false",
+             rep.active ? "true" : "false");
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
+    free(buf);
+    return ESP_OK;
+}
+
+/** 模型 Key 的状态：只报「配没配」和末尾几位，不回显明文。 */
+static esp_err_t llm_key_get(httpd_req_t *req)
+{
+    bool has = llm_has_key();
+    char suffix[8] = "";
+    if (has) {
+        char key[160];
+        if (llm_get_key(key, sizeof(key)) == ESP_OK) {
+            size_t len = strlen(key);
+            size_t n = (len >= 4) ? 4 : len;
+            memcpy(suffix, key + (len - n), n);
+            suffix[n] = '\0';
+        }
+    }
+
+    char url[128] = "";
+    char model[64] = "";
+    llm_get_endpoint(url, sizeof(url), model, sizeof(model));
+
+    httpd_resp_set_type(req, "application/json");
+    char json[320];
+    int n = snprintf(json, sizeof(json),
+                     "{\"configured\":%s,\"suffix\":\"%s\",\"endpoint\":\"%s\",\"model\":\"%s\"}",
+                     has ? "true" : "false", suffix, url, model);
+    return httpd_resp_send(req, json, (size_t)n);
+}
+
+/** 保存模型 Key（以及可选的端点 / 模型名）到 NVS。 */
+static esp_err_t llm_key_post(httpd_req_t *req)
+{
+    char body[768];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "请求体无效");
+        return ESP_FAIL;
+    }
+
+    char key[256];
+    if (!form_get(body, "key", key, sizeof(key)) || key[0] == '\0') {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "缺少 key");
+        return ESP_FAIL;
+    }
+
+    esp_err_t err = llm_set_key(key);
+    if (err != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+        return ESP_FAIL;
+    }
+
+    /* 端点与模型是可选的，且**各自独立**：
+       以前用 || 连写，只要表单带了 endpoint，model 就根本没被解析，
+       传进去的是未初始化的栈内存 —— 结果模型名被存成了空串。 */
+    char endpoint[128] = "";
+    char model[64] = "";
+    bool has_endpoint = form_get(body, "endpoint", endpoint, sizeof(endpoint));
+    bool has_model = form_get(body, "model", model, sizeof(model));
+    if (has_endpoint || has_model) {
+        /* 字段没出现 = 不动它；出现了但是空串 = 回到默认值 */
+        err = llm_set_endpoint(has_endpoint ? endpoint : NULL,
+                               has_model ? model : NULL);
+        if (err != ESP_OK) {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+            return ESP_FAIL;
+        }
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+/** 清除模型 Key。 */
+static esp_err_t llm_key_clear_post(httpd_req_t *req)
+{
+    esp_err_t err = llm_clear_key();
+    if (err != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
 /** 未注册路径统一 302 回首页，配上网关探测就会自动弹出配网页。 */
 static esp_err_t captive_redirect(httpd_req_t *req)
 {
@@ -407,9 +634,16 @@ static const httpd_uri_t s_routes[] = {
     {.uri = "/provision.css", .method = HTTP_GET, .handler = provision_css_get},
     {.uri = "/provision.js", .method = HTTP_GET, .handler = provision_js_get},
     {.uri = "/netscan.js", .method = HTTP_GET, .handler = netscan_js_get},
+    {.uri = "/chat.js", .method = HTTP_GET, .handler = chat_js_get},
+    {.uri = "/chat.css", .method = HTTP_GET, .handler = chat_css_get},
     {.uri = "/api/scan", .method = HTTP_GET, .handler = scan_get},
     {.uri = "/api/creds", .method = HTTP_GET, .handler = creds_get},
     {.uri = "/api/status", .method = HTTP_GET, .handler = status_get},
+    {.uri = "/api/chat", .method = HTTP_POST, .handler = chat_post},
+    {.uri = "/api/chat/poll", .method = HTTP_GET, .handler = chat_poll_get},
+    {.uri = "/api/llm/key", .method = HTTP_GET, .handler = llm_key_get},
+    {.uri = "/api/llm/key", .method = HTTP_POST, .handler = llm_key_post},
+    {.uri = "/api/llm/key/clear", .method = HTTP_POST, .handler = llm_key_clear_post},
     {.uri = "/wifi", .method = HTTP_POST, .handler = wifi_post},
     {.uri = "/wifi/disconnect", .method = HTTP_POST, .handler = wifi_disconnect_post},
     {.uri = "/api/relay", .method = HTTP_POST, .handler = relay_post},
@@ -425,7 +659,9 @@ esp_err_t web_start(void)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 16;
+    /* 路由条数已经 19 条（静态资源 + API + 强制门户），给到 32 留余量。
+       少了会在注册最后一条时报 ESP_ERR_HTTPD_HANDLERS_FULL，web 根本起不来。 */
+    config.max_uri_handlers = 32;
     config.stack_size = 6144;
     config.max_open_sockets = 4;
     config.lru_purge_enable = true;

@@ -23,6 +23,26 @@ typedef struct {
     const char *content; /**< UTF-8 文本 */
 } llm_message_t;
 
+/** 一个工具的定义（发给模型的 schema）。 */
+typedef struct {
+    const char *name;        /**< 工具名 */
+    const char *description; /**< 给模型看的说明 */
+    const char *parameters;  /**< 参数的 JSON Schema 串 */
+} llm_tool_def_t;
+
+/**
+ * @brief 一次工具调用的执行结果（回填给模型）。
+ *
+ * 模型请求调用工具 → 上层执行 → 把结果用这个结构交回来，
+ * llm 层负责组装成模型能看懂的 assistant + tool 消息对。
+ */
+typedef struct {
+    const char *id;        /**< 对应哪一次调用（模型给的 id） */
+    const char *name;      /**< 工具名 */
+    const char *arguments; /**< 模型请求时的参数，要原样回显 */
+    const char *result;    /**< 执行结果：成功描述，或被拒绝的原因 */
+} llm_tool_result_t;
+
 /** 初始化（只做本地准备，不联网）。 */
 esp_err_t llm_init(void);
 
@@ -85,6 +105,26 @@ esp_err_t llm_get_endpoint(char *url, size_t url_len, char *model, size_t model_
 esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
                           llm_delta_cb_t on_delta, void *ctx,
                           char *err_msg, size_t err_len);
+
+/**
+ * @brief 带工具的流式对话：模型可以请求调用工具。
+ *
+ * 与 llm_chat_stream 的区别只有三处：
+ *   - 请求里带上 tools 的 schema，模型才知道有哪些工具可用；
+ *   - 模型请求调用工具时，on_tool 回调会被调用（流结束时逐个触发）；
+ *   - results 里的工具执行结果会被组装成 assistant + tool 消息追加在末尾，
+ *     模型就能知道工具到底做了什么。
+ *
+ * on_tool 拿到的 llm_tool_t.args 是**模型的原始输出，不可信** ——
+ * 调用方必须自己校验（名字查白名单、参数查表转换、范围钳制），
+ * 不能直接拿去驱动硬件。
+ */
+esp_err_t llm_chat_stream_tools(const llm_message_t *messages, size_t count,
+                                 const llm_tool_def_t *tools, size_t tool_count,
+                                 const llm_tool_result_t *results, size_t result_count,
+                                 llm_delta_cb_t on_delta, void *ctx,
+                                 llm_tool_cb_t on_tool, void *tool_ctx,
+                                 char *err_msg, size_t err_len);
 
 /**
  * @brief 连通性测试：发一条极简请求，看模型通不通。

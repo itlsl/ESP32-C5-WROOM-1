@@ -1187,7 +1187,7 @@ CONFIG_AGENT_LLM_URL="https://api.minimax.cn/v1/text/chatcompletion_v2"
 # default:
 CONFIG_AGENT_LLM_MODEL="MiniMax-M3.1-Flash"
 # default:
-CONFIG_AGENT_LLM_TIMEOUT_MS=30000
+CONFIG_AGENT_LLM_TIMEOUT_MS=45000
 # end of MiniMax 模型
 
 #
@@ -1208,6 +1208,13 @@ CONFIG_AGENT_AP_IP="10.10.10.10"
 # default:
 CONFIG_AGENT_WS_URL="ws://192.168.1.1:80/"
 # end of Agent Terminal
+
+#
+# 继电器
+#
+# default:
+CONFIG_RELAY_MAX_ON_SEC=0
+# end of 继电器
 
 #
 # Compiler options

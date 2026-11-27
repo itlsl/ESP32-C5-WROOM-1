@@ -187,6 +187,177 @@ static void test_extract_error(void)
           "非 JSON 应原样返回，实际: 「%s」", out);
 }
 
+/* ---------------------------------------------------------------- 工具调用 */
+
+static llm_tool_t g_tool;
+static int g_tool_calls;
+
+static void on_tool(const llm_tool_t *tool, void *ctx)
+{
+    (void)ctx;
+    g_tool = *tool;
+    g_tool_calls++;
+}
+
+/** 流式工具调用的真实形态：arguments 一片一片来，id 和 name 只在第一片。 */
+static const char *STREAM_TOOL =
+    "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,"
+    "\"id\":\"call_abc\",\"type\":\"function\","
+    "\"function\":{\"name\":\"set_relay\",\"arguments\":\"\"}}]}}]}\n\n"
+    "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,"
+    "\"function\":{\"arguments\":\"{\\\"channel\\\":\"}}]}}]}\n\n"
+    "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,"
+    "\"function\":{\"arguments\":\"1,\\\"on\\\":true}\"}}]}}]}\n\n"
+    "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\"}]}\n\n"
+    "data: [DONE]\n\n";
+
+static void test_stream_tool_call(void)
+{
+    printf("流式工具调用：arguments 分片能正确拼起来\n");
+    char buf[4096] = "";
+    llm_sse_t p;
+    llm_sse_init_tools(&p, on_delta, buf, on_tool, NULL);
+
+    g_tool_calls = 0;
+    memset(&g_tool, 0, sizeof(g_tool));
+
+    feed_in_chunks(&p, STREAM_TOOL, strlen(STREAM_TOOL), 9);
+
+    CHECK(g_tool_calls == 1, "应该回调 1 次工具，实际 %d 次", g_tool_calls);
+    CHECK(strcmp(g_tool.name, "set_relay") == 0,
+          "工具名不对，实际「%s」", g_tool.name);
+    CHECK(strcmp(g_tool.args, "{\"channel\":1,\"on\":true}") == 0,
+          "参数拼错了，实际「%s」", g_tool.args);
+    CHECK(strcmp(g_tool.id, "call_abc") == 0,
+          "调用 id 不对，实际「%s」", g_tool.id);
+    CHECK(!g_tool.overflow, "不该标记溢出");
+    CHECK(buf[0] == '\0', "只调工具那轮不该有正文");
+    CHECK(p.tool_count == 1, "统计的工具数不对，实际 %zu", p.tool_count);
+}
+
+/** name 被拆成两片（"set_" + "relay"）时应该拼成完整的。 */
+static const char *STREAM_TOOL_NAME_SPLIT =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,"
+    "\"id\":\"c1\",\"function\":{\"name\":\"set_\",\"arguments\":\"\"}}]}}]}\n\n"
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,"
+    "\"function\":{\"name\":\"relay\",\"arguments\":\"{}\"}}]}}]}\n\n"
+    "data: [DONE]\n\n";
+
+static void test_tool_name_split(void)
+{
+    printf("工具名被拆片时能拼完整\n");
+    char buf[4096] = "";
+    llm_sse_t p;
+    llm_sse_init_tools(&p, on_delta, buf, on_tool, NULL);
+
+    g_tool_calls = 0;
+    memset(&g_tool, 0, sizeof(g_tool));
+
+    llm_sse_feed(&p, STREAM_TOOL_NAME_SPLIT, strlen(STREAM_TOOL_NAME_SPLIT));
+
+    CHECK(g_tool_calls == 1, "应该回调 1 次工具，实际 %d 次", g_tool_calls);
+    CHECK(strcmp(g_tool.name, "set_relay") == 0,
+          "工具名拼错了，实际「%s」", g_tool.name);
+    CHECK(p.tool_count == 1, "同一个工具不该算成两个，实际 %zu", p.tool_count);
+}
+
+/** 非流式形态：整块 tool_calls 放在 message 里。 */
+static const char *STREAM_TOOL_IN_MESSAGE =
+    "data: {\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+    "\"tool_calls\":[{\"index\":0,\"id\":\"call_x\",\"type\":\"function\","
+    "\"function\":{\"name\":\"set_backlight\",\"arguments\":\"{\\\"duty\\\":60}\"}}]}}]}\n\n"
+    "data: [DONE]\n\n";
+
+static void test_tool_in_message(void)
+{
+    printf("非流式形态（message 里带 tool_calls）也能认\n");
+    char buf[4096] = "";
+    llm_sse_t p;
+    llm_sse_init_tools(&p, on_delta, buf, on_tool, NULL);
+
+    g_tool_calls = 0;
+    memset(&g_tool, 0, sizeof(g_tool));
+
+    llm_sse_feed(&p, STREAM_TOOL_IN_MESSAGE, strlen(STREAM_TOOL_IN_MESSAGE));
+
+    CHECK(g_tool_calls == 1, "应该回调 1 次工具，实际 %d 次", g_tool_calls);
+    CHECK(strcmp(g_tool.name, "set_backlight") == 0,
+          "工具名不对，实际「%s」", g_tool.name);
+    CHECK(strcmp(g_tool.args, "{\"duty\":60}") == 0,
+          "参数不对，实际「%s」", g_tool.args);
+}
+
+/** 参数太长必须被截断并标记 —— 模型输出不可信，不能让它撑爆缓冲。 */
+static void test_tool_args_overflow(void)
+{
+    printf("超长参数被截断并标记溢出\n");
+    char buf[4096] = "";
+    llm_sse_t p;
+    llm_sse_init_tools(&p, on_delta, buf, on_tool, NULL);
+
+    g_tool_calls = 0;
+    memset(&g_tool, 0, sizeof(g_tool));
+
+    char big[600];
+    memset(big, 'x', sizeof(big));
+    big[sizeof(big) - 1] = '\0';
+
+    char line[1200];
+    snprintf(line, sizeof(line),
+             "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,"
+             "\"id\":\"c1\",\"function\":{\"name\":\"t\",\"arguments\":\"%s\"}}]}}]}\n\n",
+             big);
+    llm_sse_feed(&p, line, strlen(line));
+    llm_sse_finish(&p);
+
+    CHECK(g_tool_calls == 1, "应该回调 1 次工具，实际 %d 次", g_tool_calls);
+    CHECK(g_tool.overflow, "超长参数必须标记溢出");
+    CHECK(strlen(g_tool.args) == LLM_SSE_TOOL_ARGS_MAX - 1,
+          "参数应该被截到上限，实际长度 %zu", strlen(g_tool.args));
+    CHECK(p.tool_overflow, "解析器上也要记着溢出了");
+}
+
+/**
+ * MiniMax 的真实形态：同一个工具调用发**三条**分片 ——
+ * 先一条 arguments 为空的、再一条只有 arguments 的、最后整条再来一遍。
+ *
+ * 这是从设备上抓到的原文（见 llm.c 的 on_tool_raw）。
+ * 之前的实现是无脑累加，结果三个分片拼成「{}{}」——
+ * 参数成了残缺的 JSON，工具调用直接被拒。
+ */
+static const char *STREAM_TOOL_MINIMAX =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,"
+    "\"id\":\"call_x\",\"type\":\"function\","
+    "\"function\":{\"name\":\"set_relay\",\"arguments\":\"\"}}]}}]}\n\n"
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,"
+    "\"function\":{\"arguments\":\"{\\\"channel\\\":1,\\\"on\\\":true}\"}}]}}]}\n\n"
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,"
+    "\"id\":\"call_x\",\"type\":\"function\","
+    "\"function\":{\"name\":\"set_relay\","
+    "\"arguments\":\"{\\\"channel\\\":1,\\\"on\\\":true}\"}}]}}]}\n\n"
+    "data: [DONE]\n\n";
+
+static void test_minimax_three_fragments(void)
+{
+    printf("MiniMax 的三段式分片：参数不能拼成 {}{}\n");
+    char buf[4096] = "";
+    llm_sse_t p;
+    llm_sse_init_tools(&p, on_delta, buf, on_tool, NULL);
+
+    g_tool_calls = 0;
+    memset(&g_tool, 0, sizeof(g_tool));
+
+    llm_sse_feed(&p, STREAM_TOOL_MINIMAX, strlen(STREAM_TOOL_MINIMAX));
+
+    CHECK(g_tool_calls == 1, "应该回调 1 次工具，实际 %d 次", g_tool_calls);
+    CHECK(strcmp(g_tool.args, "{\"channel\":1,\"on\":true}") == 0,
+          "参数拼错了，实际「%s」", g_tool.args);
+    CHECK(strcmp(g_tool.name, "set_relay") == 0,
+          "工具名不对，实际「%s」", g_tool.name);
+    CHECK(strcmp(g_tool.id, "call_x") == 0, "调用 id 不对，实际「%s」", g_tool.id);
+    CHECK(p.tool_count == 1, "三条分片只能算 1 个调用，实际 %zu", p.tool_count);
+}
+
 int main(void)
 {
     printf("== llm_sse 主机端单元测试 ==\n");
@@ -197,6 +368,11 @@ int main(void)
     test_success_base_resp_not_error();
     test_error_code();
     test_extract_error();
+    test_stream_tool_call();
+    test_tool_name_split();
+    test_tool_in_message();
+    test_tool_args_overflow();
+    test_minimax_three_fragments();
 
     if (g_failures == 0) {
         printf("全部通过\n");

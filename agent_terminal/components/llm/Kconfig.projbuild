@@ -22,9 +22,13 @@ menu "MiniMax 模型"
 
     config AGENT_LLM_TIMEOUT_MS
         int "请求超时（毫秒）"
-        default 30000
+        default 45000
         help
             一次请求从建连到读完回复的最长时间。
             模型慢的时候要留够，否则半路断开。
+
+            注意：MiniMax 服务端的网关 60 秒会掐断挂住的请求，所以这个值
+            不用超过 60000 —— 超了也等不到结果，只是干等得更久。
+            45 秒 + 失败重试一次，比 90 秒干等实际得多。
 
 endmenu

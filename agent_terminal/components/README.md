@@ -12,7 +12,7 @@
 | [net](net/README.md) | WiFi APSTA（配网热点 + 外部连接）+ 凭据管理 + captive DNS | 完成，WebSocket 待接 |
 | [web](web/README.md) | 本地 Web 控制台：状态 / 继电器 / 配网 / **智能体聊天**（HTTP :80，手机端 MiniMax 设计系统） | 完成 |
 | [llm](llm/README.md) | MiniMax 模型客户端：HTTPS + SSE 流式解析 + Key 存 NVS | 完成 |
-| [agent](agent/README.md) | 智能体会话编排：设备状态快照 + 历史 + 提问与取回 | 完成 |
+| [agent](agent/README.md) | 智能体会话编排：设备状态快照 + 历史 + 提问与取回 + **工具调用（白名单与参数判定 = 安全边界）** | 完成 |
 | [app](app/README.md) | 会话状态机 | 骨架 |
 | [ui](ui/README.md) | 圆形屏幕 5 分区仪表盘 + 小智页轮播 | 完成 |
 

@@ -7,12 +7,20 @@ MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议
 
 - 校验服务端证书后发 HTTPS 请求到 MiniMax 国内站的**标准文本接口**
   `POST https://api.minimax.cn/v1/text/chatcompletion_v2`。
-  信任锚是**钉死**的中间 CA（`certs/minimax_ca.pem`，含 DNSPod 与 TrustAsia 两张），
+  信任锚是**钉死**的中间 CA（`certs/minimax_ca.pem` = DNSPod 那张），
   不用 IDF 证书包 —— 原因见下面的踩坑记录。
+  **每个端点一张 CA**（DeepSeek 用 `certs/deepseek_ca.pem` = TrustAsia），
+  按端点选、只装一张 —— 多钉一张就多一份 PSA 公钥常驻堆里。
 - 组请求体（`cJSON`）：`model` + `messages` + `stream:true` + `max_completion_tokens`。
   **不传 temperature**：官方文档说 M3 / M3.1-Flash 固定用 1，传了也不生效。
+- **带工具的对话**（`llm_chat_stream_tools`）：请求里多一个 `tools` 数组，
+  模型可以请求调用工具（OpenAI 兼容的 `tool_calls` 格式）。
+  工具的**判定与执行不在这一层** —— 这里只负责把模型的请求原样交给上层，
+  再把执行结果组装成 assistant + tool 消息回填。
 - 解析 SSE（在 `llm_sse.c`）：每行 `data: {json}`，取 `choices[0].delta.content`
   逐段回调出去，见到 `data: [DONE]` 收尾。
+  **工具调用**（`choices[0].delta.tool_calls`）单独解析并累积，等流结束时
+  用 `llm_tool_cb_t` 回调交出去。
 - 错误翻译：MiniMax 的错误体（`{"error":{"message":"insufficient balance (1008)"}}`
   或 `{"base_resp":{"status_msg":"…"}}`）会被挑出人话，页面直接显示。
 - API Key 存 NVS（命名空间 `agent_llm`，键 `api_key`），**不进仓库、不进 sdkconfig**。
@@ -26,9 +34,10 @@ MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议
 
 | 文件 | 内容 |
 |---|---|
-| `llm.c` | HTTPS 传输、请求体组装、Key 与端点的存取 |
+| `llm.c` | HTTPS 传输、请求体组装、Key 与端点的存取、按端点挑信任锚 |
 | `llm_sse.c` / `llm_sse.h` | **纯逻辑**的 SSE 解析（只有 cJSON 一个依赖，可在主机上编译做单元测试） |
-| `certs/minimax_ca.pem` | 信任锚：叶证书的直接签发者，两张 —— `DNSPod DV TLS RSA CA 2025`（MiniMax）与 `TrustAsia DV TLS RSA CA 2025`（DeepSeek），都到 2035-01-07 |
+| `certs/minimax_ca.pem` | MiniMax 的信任锚：`DNSPod DV TLS RSA CA 2025`（叶证书的直接签发者，2035-01-07 到期） |
+| `certs/deepseek_ca.pem` | DeepSeek 的信任锚：`TrustAsia DV TLS RSA CA 2025`（同上） |
 | `test/` | 主机端单元测试（见下） |
 
 > `certs/` 目录被 `.gitignore` 排除（证书文件不入库），**换机器/重新 clone 后要从
@@ -56,6 +65,20 @@ esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
                           llm_delta_cb_t on_delta, void *ctx,
                           char *err_msg, size_t err_len);
 
+/* 带工具的流式对话：请求里带上 tools 的 schema，模型可以请求调用工具。
+ *   tools   —— 工具定义（名字 + 说明 + 参数 JSON Schema）
+ *   results —— 上一轮工具的执行结果，会被组装成 assistant + tool 消息追加在末尾
+ *   on_tool —— 模型请求调用工具时的回调（流结束时逐个触发）
+ *
+ * on_tool 拿到的 llm_tool_t.args 是**模型的原始输出，不可信** —— 调用方必须
+ * 自己校验（名字查白名单、参数查表转换、范围钳制），不能直接拿去驱动硬件。 */
+esp_err_t llm_chat_stream_tools(const llm_message_t *messages, size_t count,
+                                 const llm_tool_def_t *tools, size_t tool_count,
+                                 const llm_tool_result_t *results, size_t result_count,
+                                 llm_delta_cb_t on_delta, void *ctx,
+                                 llm_tool_cb_t on_tool, void *tool_ctx,
+                                 char *err_msg, size_t err_len);
+
 /* 连通性测试：发一条极简请求（"只回复两个字：正常"，32 token 上限，10 秒超时）。
    key/url/model 传 NULL = 用设备里存的；传了就临时用，不落盘。
    成功时 reply 写模型的回复，失败时 err_msg 写人话原因。 */
@@ -81,13 +104,16 @@ components/llm/test/run_host_test.sh
 
 覆盖：正向流增量拼接（故意切成 7 字节小块喂，逼出行被拆开的边界）、
 末尾整块不重复追加、余额不足的错误信封、两种错误体的翻译、
-**没有 `data:` 前缀的裸 JSON 错误体**、`base_resp` 里 `success` 不算错。
+**没有 `data:` 前缀的裸 JSON 错误体**、`base_resp` 里 `success` 不算错、
+**工具调用的三种形态**（OpenAI 真增量 / MiniMax 三段式 / 非流式整块）。
 
-> 这个测试已经抓到两个真 bug：
+> 这个测试已经抓到三个真 bug：
 > ① `choices` 在响应里是**数组**，用 `cJSON_GetObjectItem` 取数组里的 key 取不到 —— 正向回复会全空。
 > ② 错误体**不一定**带 `data:` 前缀（参数非法时服务端直接吐裸 JSON），
 >    只认 `data:` 开头的行会把错误丢掉，页面只显示一个空气泡。
-> 错误路径不经过解析器的正向分支，所以只在真机上测不出来。
+> ③ 工具参数被拼成 `{}{}`（MiniMax 三段式 + `cJSON_Parse` 忽略尾部垃圾）。
+> 错误路径不经过解析器的正向分支，格式怪癖又只有真机能碰到 ——
+> **这就是为什么工具调用的原始分片要抓下来做测试用例**（`llm.c` 的 `on_tool_raw`）。
 
 ## 配置项（Kconfig.projbuild）
 
@@ -95,7 +121,7 @@ components/llm/test/run_host_test.sh
 |---|---|---|
 | `CONFIG_AGENT_LLM_URL` | `https://api.minimax.cn/v1/text/chatcompletion_v2` | 标准文本接口。也支持 OpenAI 兼容格式 `/v1/chat/completions`；国际站换 `api.minimax.io` |
 | `CONFIG_AGENT_LLM_MODEL` | `MiniMax-M3.1-Flash` | 官方枚举只有 `MiniMax-M3.1-Flash` 与 `MiniMax-M3`。`M2.7` / `M2.5` / `Text-01` 已下线（404 / 2069） |
-| `CONFIG_AGENT_LLM_TIMEOUT_MS` | `30000` | 一次请求的最长时间 |
+| `CONFIG_AGENT_LLM_TIMEOUT_MS` | `45000` | 一次请求的最长时间。**不用超过 60000** —— MiniMax 的网关 60 秒会掐断挂住的请求，等更久也没结果 |
 
 > **域名是 `api.minimax.cn`**，不是 `api.minimaxi.com` —— 后者是另一套站点，
 > 官方文档（platform.minimax.cn）里用的都是前者。
@@ -197,6 +223,30 @@ components/llm/test/run_host_test.sh
   用 `xxd` 看 JSON 才看得见：`"model":"\x04"`）。
   两个字段必须各自独立解析；读到的配置值还要校验是不是可打印 ASCII，
   不像样就当没存、回落到默认值。
+- **★ MiniMax 的 `tool_calls` 是三段式发的，不是 OpenAI 那种真增量。**
+  实测同一个工具调用会来三条分片：
+  ```
+  [{"id":"call_x","type":"function","function":{"name":"set_relay","arguments":""},"index":0}]
+  [{"function":{"arguments":"{\"channel\":1,\"on\":true}"},"index":0}]
+  [{"id":"call_x","type":"function","function":{"name":"set_relay","arguments":"{\"channel\":1,\"on\":true}"},"index":0}]
+  ```
+  无脑累加 arguments 会拼成 `{"channel":1,"on":true}{"channel":1,"on":true}` ——
+  参数成了残缺 JSON，工具调用直接被拒。**判据是「拼起来是不是合法 JSON」**：
+  拼得起来就是真增量（OpenAI 那样），拼不起来就是新的一份完整内容、覆盖旧的。
+  ⚠️ 这里要用 `cJSON_ParseWithOpts(merged, NULL, 1)`（要求消费完整个串）——
+  普通 `cJSON_Parse` 会忽略尾部垃圾，`{}{}` 也能解析成功，判断就失效了。
+- **★ 发送缓冲要装得下整个请求体。** `buffer_size_tx` 原来给的是 2048，
+  加上 tools 定义后请求体有 1.8KB，加上回填的 tool 消息能到 1.9KB —— 顶满了。
+  缓冲不够时服务端会等一个**残缺的 body**，客户端表现为 30 秒后
+  「模型服务没回话」（网络和服务器都好好的，是本地的锅）。现在给 3072。
+- **★ 服务端偶尔把请求挂住，60 秒后被网关掐断。** 客户端只能等到超时，
+  所以超时给 45 秒（不用超过 60000，等更久也没结果）+ 失败重试一次。
+  重试是安全的：工具都是幂等的（开关、设亮度）。
+- **★ 一次会话是两次请求，也就两次握手。** mbedTLS 每次握手都把证书公钥
+  导入 **PSA 密钥库**，而它是动态扩容、不释放的 —— 信任锚多一张就多一份
+  PSA 公钥常驻堆里。堆一紧，`mbedtls_ssl_setup()` 要的 16.7KB **连续**内存
+  就分配不出来，握手失败（页面显示「连不上模型服务」）。
+  所以**每个端点只钉一张 CA**，按端点选、只装一张（`load_ca_for_endpoint`）。
 
 ## 已知限制
 

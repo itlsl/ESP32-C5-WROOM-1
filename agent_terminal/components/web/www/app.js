@@ -2,12 +2,16 @@
 
 const $ = (id) => document.getElementById(id);
 
-/* 视图定义：tab 是底部导航对应的视图，back 是二级页的返回目标。 */
+/* 进设置之前所在的顶层页（live / session / task），设置页的返回箭头用它。 */
+let settingsFrom = 'live';
+
+/* 视图定义：tab 是底部导航对应的视图，back 是二级页的返回目标。
+   back 可以写成函数 —— 设置页的返回目标是动态的（进设置前在哪儿，返回就回哪儿）。 */
 const VIEWS = {
   live: { title: '智能体终端控制台', tab: 'live' },
   session: { title: '智能体终端控制台', tab: 'session' },
   task: { title: '智能体终端控制台', tab: 'task' },
-  settings: { title: '设置', back: 'live' },
+  settings: { title: '设置', back: () => settingsFrom },
   wifi: { title: '网络配置', back: 'settings' },
   llm: { title: '模型配置', back: 'settings' },
 };
@@ -77,10 +81,17 @@ function go(name) {
   applyView(name);
 }
 
+/** 取视图的返回目标：back 可以是写死的视图名，也可以是函数（动态目标）。 */
+function backTarget(view) {
+  if (!view || !view.back) {
+    return null;
+  }
+  return typeof view.back === 'function' ? view.back() : view.back;
+}
+
 /** 返回上一层：二级页回到它的 back 目标，顶层回实时页。 */
 function back() {
-  const view = VIEWS[current];
-  go(view && view.back ? view.back : 'live');
+  go(backTarget(VIEWS[current]) || 'live');
 }
 
 window.addEventListener('hashchange', () => {
@@ -360,7 +371,13 @@ document.querySelectorAll('.pill-tab').forEach((el) => {
   el.addEventListener('click', () => go(el.dataset.tab));
 });
 
-$('settingsBtn').addEventListener('click', () => go('settings'));
+$('settingsBtn').addEventListener('click', () => {
+  /* 记住是从哪个顶层页进来的，返回箭头要退回那一页 */
+  if (VIEWS[current] && VIEWS[current].tab) {
+    settingsFrom = current;
+  }
+  go('settings');
+});
 $('backBtn').addEventListener('click', back);
 $('toWifiBtn').addEventListener('click', () => go('wifi'));
 $('toLlmBtn').addEventListener('click', () => go('llm'));

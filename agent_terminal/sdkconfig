@@ -1180,6 +1180,17 @@ CONFIG_PARTITION_TABLE_MD5=y
 # end of Partition Table
 
 #
+# MiniMax 模型
+#
+# default:
+CONFIG_AGENT_LLM_URL="https://api.minimax.cn/v1/text/chatcompletion_v2"
+# default:
+CONFIG_AGENT_LLM_MODEL="MiniMax-M3.1-Flash"
+# default:
+CONFIG_AGENT_LLM_TIMEOUT_MS=30000
+# end of MiniMax 模型
+
+#
 # Agent Terminal
 #
 # default:
@@ -3383,7 +3394,7 @@ CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC=y
 # default:
 CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN=y
 # default:
-CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384
+CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=8192
 # default:
 CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=4096
 # default:
@@ -3391,7 +3402,17 @@ CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=4096
 # default:
 # CONFIG_MBEDTLS_VERSION_FEATURES is not set
 # default:
-# CONFIG_MBEDTLS_DEBUG is not set
+CONFIG_MBEDTLS_DEBUG=y
+# default:
+# CONFIG_MBEDTLS_DEBUG_LEVEL_WARN is not set
+# default:
+# CONFIG_MBEDTLS_DEBUG_LEVEL_INFO is not set
+# default:
+# CONFIG_MBEDTLS_DEBUG_LEVEL_DEBUG is not set
+# default:
+CONFIG_MBEDTLS_DEBUG_LEVEL_VERBOSE=y
+# default:
+CONFIG_MBEDTLS_DEBUG_LEVEL=4
 # default:
 CONFIG_MBEDTLS_SELF_TEST=y
 # end of Core Configuration
@@ -4038,6 +4059,15 @@ CONFIG_WL_SECTOR_SIZE_4096=y
 # default:
 CONFIG_WL_SECTOR_SIZE=4096
 # end of Wear Levelling
+
+#
+# cJSON
+#
+# default:
+CONFIG_CJSON_NESTING_LIMIT=1000
+# default:
+CONFIG_CJSON_CIRCULAR_LIMIT=10000
+# end of cJSON
 
 #
 # CMake Utilities

@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "agent.h"
 #include "app.h"
 #include "audio.h"
 #include "bsp.h"
@@ -18,6 +19,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "llm.h"
 #include "net.h"
 #include "relay.h"
 #include "sensor.h"
@@ -45,8 +47,11 @@ extern const uint8_t voice_test_pcm_end[]   asm("_binary_voice_test_pcm_end");
 
 /* 电平超过此阈值才转储 PCM。低于它说明麦克风没收到声音，
    转储出来只是一片常数，浪费串口带宽也没意义。 */
-#define SELFTEST_DUMP_THRESHOLD 100
 #define SELFTEST_IDLE_CHUNKS 25
+
+/* PCM 只转储一次：每轮录音都会往串口灌 64KB 文本（1 秒 = 32KB 原始），
+   反复转储会把日志冲垮。 */
+static bool s_pcm_dumped;
 
 
 /**
@@ -133,18 +138,18 @@ static void __attribute__((unused)) playback_task(void *arg)
  */
 static volatile bool s_diag_done;
 
-static void audio_diag_task(void *arg)
+static void __attribute__((unused)) audio_diag_task(void *arg)
 {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(500));
+    ESP_LOGW(TAG, "===== 麦克风通路对照诊断开始，全程约 20 秒 =====");
     audio_diag_mic_probe();
     s_diag_done = true;
-    while (true) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
+    ESP_LOGW(TAG, "===== 诊断结束，进入注入监测（把线接到 C4 麦克风侧即可）=====");
+    audio_diag_inject_monitor();
 }
 
-static void audio_selftest_task(void *arg)
+static void __attribute__((unused)) audio_selftest_task(void *arg)
 {
     (void)arg;
     /* 等诊断任务跑完：两者都读同一个 I2S RX 通道，并发会互相抢数据。 */
@@ -210,13 +215,13 @@ static void audio_selftest_task(void *arg)
         }
 
 #if SELFTEST_DUMP_PCM
-        /* 只在真的有信号时才转储，否则 192KB 文本全是常数，白白堵住串口。 */
-        if (rec_len > 0 && peak > SELFTEST_DUMP_THRESHOLD) {
-            ESP_LOGW(TAG, "自检：电平超过 %d，转储 PCM", SELFTEST_DUMP_THRESHOLD);
+        /* 电平再低也要转储 —— 恰恰是「读到一片常数」时最需要看到原始数据。
+           只转储第一轮，避免把串口冲垮。 */
+        if (!s_pcm_dumped && rec_len > 0) {
+            s_pcm_dumped = true;
+            ESP_LOGW(TAG, "自检：转储 PCM（%u 字节），峰值 %ld，RMS %ld，供电脑端做频谱分析",
+                     (unsigned)rec_len, (long)peak, (long)rms);
             dump_hex(rec, rec_len);
-        } else {
-            ESP_LOGW(TAG, "自检：电平 %ld 未超过 %d，跳过转储",
-                     (long)peak, SELFTEST_DUMP_THRESHOLD);
         }
 #endif
 
@@ -239,7 +244,15 @@ static uint32_t measure_freq_hz(gpio_num_t pin, uint32_t ms, int *out_count)
        此后脚上就是静止电平，测出来恒为 0。 */
     gpio_input_enable(pin);
 
-    pcnt_unit_config_t ucfg = { .high_limit = 32000, .low_limit = -1 };
+    /* PCNT 的计数器是 16 位的：硬件的 high_limit 只能到 32767，
+       填更大的值配置直接失效、计不出来（会得到 0）。
+       真正要靠 flags.accum_count —— 计数到达上限时「累加」而不是清零，
+       否则几毫秒内沿数超过上限后读到的只是回绕余数，频率会算成几倍的错值。 */
+    pcnt_unit_config_t ucfg = {
+        .high_limit = 32767,
+        .low_limit = -32768,
+        .flags.accum_count = 1,
+    };
     pcnt_unit_handle_t unit = NULL;
     esp_err_t err = pcnt_new_unit(&ucfg, &unit);
     if (err != ESP_OK) {
@@ -295,9 +308,12 @@ static uint32_t measure_freq_hz(gpio_num_t pin, uint32_t ms, int *out_count)
 static void log_i2s_clock_truth(void)
 {
     int c = 0;
-    /* 每次测量时长按「计数不超过 32000」来选：MCLK 最快，测 5ms。 */
+    /* 每次测量时长按「计数不超过 PCNT 上限 65000」来选：MCLK 最快，测 2ms。
+       注意 MCLK 引脚有振铃会被数出多个沿，这行只能当旁证；
+       权威值是 IDF 初始化时 I2S_IF 打的 INFO 日志（sample_rate_hz × mclk_multiple）。 */
     uint32_t mclk = measure_freq_hz(BSP_PIN_I2S_MCLK, 2, &c);
-    ESP_LOGW(TAG, "实测 MCLK(GPIO%d) = %" PRIu32 " Hz（期望 4096000）", BSP_PIN_I2S_MCLK, mclk);
+    ESP_LOGW(TAG, "实测 MCLK(GPIO%d) = %" PRIu32 " Hz（期望 4096000 = 16000×256，"
+                  "以 I2S_IF 的 INFO 日志为准）", BSP_PIN_I2S_MCLK, mclk);
     uint32_t bclk = measure_freq_hz(BSP_PIN_I2S_BCLK, 20, &c);
     ESP_LOGW(TAG, "实测 BCLK(GPIO%d) = %" PRIu32 " Hz（期望 512000）", BSP_PIN_I2S_BCLK, bclk);
     uint32_t lrck = measure_freq_hz(BSP_PIN_I2S_LRCLK, 500, &c);
@@ -335,9 +351,16 @@ void app_main(void)
        - playback_task 会持续占用 TX，关闭。 */
     // audio_diag_echo_zero();
     // xTaskCreate(playback_task, "playback", 4096, NULL, 5, NULL);
-    /* 诊断单独放一个任务：app_main 的栈只有 3584 字节，跑不动诊断里的缓冲区。 */
-    xTaskCreate(audio_diag_task, "audio_diag", 4096, NULL, 5, NULL);
-    xTaskCreate(audio_selftest_task, "audio_selftest", 4096, NULL, 5, NULL);
+    /* 诊断单独放一个任务：app_main 的栈只有 3584 字节，跑不动诊断里的缓冲区。
+     *
+     * 2026-11-27：麦克风芯片已损毁（等新板子回来再开发麦克风），这两个诊断任务
+     * 常驻的代价是 **40KB 堆**（自检的 1 秒录音缓冲 32KB + 两个任务栈 8KB），
+     * 而且 inject_monitor 是死循环，一直在刷日志。
+     * 堆被吃掉后 PSA 的密钥库就放不下公钥 → TLS 握手时
+     * `mbedtls_x509_crt_parse_der()` 报 -141（PSA_ERROR_STORAGE_FAILURE），
+     * 页面表现为「连不上模型服务」。要调麦克风时把下面两行放回来。 */
+    // xTaskCreate(audio_diag_task, "audio_diag", 4096, NULL, 5, NULL);
+    // xTaskCreate(audio_selftest_task, "audio_selftest", 4096, NULL, 5, NULL);
 
     /* 外设 */
     ESP_ERROR_CHECK(sensor_init());
@@ -355,11 +378,18 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(500));
     ESP_ERROR_CHECK(net_init());
     ESP_ERROR_CHECK(net_start());
+
+    /* 智能体：模型客户端 + 会话编排。
+     * 放在 net_init 之后 —— API Key 存在 NVS 里，NVS 要先初始化好。
+     * 没有配 Key 也能启动，只是聊天那边会提示先配置。 */
+    ESP_ERROR_CHECK(llm_init());
+    ESP_ERROR_CHECK(agent_init());
+
     ESP_ERROR_CHECK(web_start());
 
-    /* 背光：临时全关。R15 短接成 0Ω 后背光是 200~300mA 无阻流负载，
-     * 与 WiFi 尖峰叠加会再次压塌 3.3V 轨。排查显示问题期间先不点。 */
-    // ESP_ERROR_CHECK(display_backlight_set(true));
+    /* 背光：R15 已换成 5.1Ω，满占空比约 60mA（屏的 IF 规格内），
+     * 之前「0Ω 短接 → 200~300mA 压塌 3.3V 轨」的顾虑已解除。 */
+    ESP_ERROR_CHECK(display_backlight_set(true));
 
     /* 应用状态机 */
     ESP_ERROR_CHECK(app_init());
@@ -367,7 +397,7 @@ void app_main(void)
     bsp_led_set(true);
 
     /* 临时：背光 PWM 自检 —— 逐档点亮 5% → 10% → 默认占空比，扫 3 轮，最后停在默认占空比。
-       只在安全占空比范围内扫：R15 短接成 0Ω 后，100% 占空比是持续 200~300mA，会烧背光。 */
+       排查用，正式固件不需要；R15 换 5.1Ω 后已经可以全量程扫了。 */
     // static const uint8_t duties[] = {5, 10, BSP_BACKLIGHT_DEFAULT_DUTY};
     // for (int round = 0; round < 3; round++) {
     //     for (int i = 0; i < 3; i++) {

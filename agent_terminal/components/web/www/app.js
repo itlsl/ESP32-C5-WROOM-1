@@ -2,13 +2,18 @@
 
 const $ = (id) => document.getElementById(id);
 
-/* 视图定义：tab 是底部导航对应的视图，back 是二级页的返回目标。 */
+/* 进设置之前所在的顶层页（live / session / task），设置页的返回箭头用它。 */
+let settingsFrom = 'live';
+
+/* 视图定义：tab 是底部导航对应的视图，back 是二级页的返回目标。
+   back 可以写成函数 —— 设置页的返回目标是动态的（进设置前在哪儿，返回就回哪儿）。 */
 const VIEWS = {
   live: { title: '智能体终端控制台', tab: 'live' },
   session: { title: '智能体终端控制台', tab: 'session' },
   task: { title: '智能体终端控制台', tab: 'task' },
-  settings: { title: '设置', back: 'live' },
+  settings: { title: '设置', back: () => settingsFrom },
   wifi: { title: '网络配置', back: 'settings' },
+  llm: { title: '模型配置', back: 'settings' },
 };
 
 /* 温度曲线的采样窗口：页面每 2 秒刷新一次，60 个点就是最近两分钟 */
@@ -47,6 +52,10 @@ function applyView(name) {
   $('backBtn').classList.toggle('is-off', !view.back);
   /* 二级页已经有返回箭头，右上角的设置入口就收起来，不再重复出现 */
   $('settingsBtn').classList.toggle('is-off', !!view.back);
+  /* 模型配置页：右上角换成「测试」按钮，它顶替设置按钮的位置 */
+  const onLlm = name === 'llm';
+  $('settingsBtn').classList.toggle('is-gone', onLlm);
+  $('llmTestBtn').classList.toggle('is-off', !onLlm);
   $('tabbar').hidden = !view.tab;
 
   document.querySelectorAll('.pill-tab').forEach((el) => {
@@ -72,10 +81,17 @@ function go(name) {
   applyView(name);
 }
 
+/** 取视图的返回目标：back 可以是写死的视图名，也可以是函数（动态目标）。 */
+function backTarget(view) {
+  if (!view || !view.back) {
+    return null;
+  }
+  return typeof view.back === 'function' ? view.back() : view.back;
+}
+
 /** 返回上一层：二级页回到它的 back 目标，顶层回实时页。 */
 function back() {
-  const view = VIEWS[current];
-  go(view && view.back ? view.back : 'live');
+  go(backTarget(VIEWS[current]) || 'live');
 }
 
 window.addEventListener('hashchange', () => {
@@ -97,10 +113,10 @@ function renderRelay(id, on) {
 function render(d) {
   status = d;
 
-  $('netSsid').textContent = d.sta ? d.ssid || '--' : '--';
-  $('netIp').textContent = d.sta ? d.ip || '--' : '--';
-  $('netRssi').textContent = d.rssi ? d.rssi + ' dBm' : '--';
-  $('netAp').textContent = d.ap_on ? d.ap_ssid : '已关闭';
+  /* 在线卡里的网络信息只留一行：WiFi 名 + 信号强度，如「SELSL -37dBm」 */
+  $('netWifi').textContent = d.sta
+    ? (d.ssid || '--') + (d.rssi ? ' ' + d.rssi + 'dBm' : '')
+    : '--';
   $('tempValue').textContent = d.temp === null ? '--' : d.temp.toFixed(1);
   /* 曲线图：每 2 秒收一个点，保留最近两分钟 */
   if (d.temp !== null) {
@@ -119,11 +135,15 @@ function render(d) {
   }
 
   $('sessionState').textContent = d.state || '--';
-  $('sessionHint').textContent = SESSION_HINTS[d.state] || '--';
+  /* 会话提示条还在，但会话页已经改成聊天视图了，没有这个节点就不动它 */
+  const sessionHint = $('sessionHint');
+  if (sessionHint) {
+    sessionHint.textContent = SESSION_HINTS[d.state] || '--';
+  }
 
   $('settingsSsid').textContent = d.sta ? d.ssid || '--' : '--';
 
-  /* 背光亮度：上限由固件给（受板上限流电阻限制） */
+  /* 背光亮度：上限由固件给（板上 R15 限流电阻决定的电流上限） */
   const slider = $('blSlider');
   const blMax = typeof d.bl_max === 'number' ? d.bl_max : 100;
   if (slider.max !== String(blMax)) {
@@ -140,12 +160,13 @@ function render(d) {
 /* 板子掉线时明确说出来，不要让满屏 "--" 装成正常。 */
 function renderOffline() {
   $('heroState').textContent = '无响应';
-  $('netSsid').textContent = '--';
-  $('netIp').textContent = '--';
-  $('netRssi').textContent = '--';
+  $('netWifi').textContent = '--';
   $('tempValue').textContent = '--';
   $('sessionState').textContent = '--';
-  $('sessionHint').textContent = '设备无响应';
+  const sessionHint = $('sessionHint');
+  if (sessionHint) {
+    sessionHint.textContent = '设备无响应';
+  }
 }
 
 /**
@@ -350,9 +371,16 @@ document.querySelectorAll('.pill-tab').forEach((el) => {
   el.addEventListener('click', () => go(el.dataset.tab));
 });
 
-$('settingsBtn').addEventListener('click', () => go('settings'));
+$('settingsBtn').addEventListener('click', () => {
+  /* 记住是从哪个顶层页进来的，返回箭头要退回那一页 */
+  if (VIEWS[current] && VIEWS[current].tab) {
+    settingsFrom = current;
+  }
+  go('settings');
+});
 $('backBtn').addEventListener('click', back);
 $('toWifiBtn').addEventListener('click', () => go('wifi'));
+$('toLlmBtn').addEventListener('click', () => go('llm'));
 
 document.querySelectorAll('.seg').forEach((seg) => {
   seg.querySelectorAll('.seg-btn').forEach((btn) => {

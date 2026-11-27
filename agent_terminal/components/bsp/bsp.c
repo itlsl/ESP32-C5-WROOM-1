@@ -21,7 +21,8 @@ static const char *TAG = "bsp";
 
 /* 背光 PWM：GPIO2 → R13(1K) → Q1 基极，R14(10K) 下拉到地，Q1 集电极接背光 LEDK。
    GPIO2 输出高电平时 Q1 导通、LEDK 接地、背光有电流；所以背光是高电平点亮。
-   用 LEDC 出 PWM 做亮度调节（C5 上 LEDC 走 GPIO matrix，任意 GPIO 都能挂）。 */
+   用 LEDC 出 PWM 做亮度调节（C5 上 LEDC 走 GPIO matrix，任意 GPIO 都能挂）。
+   限流电阻 R15 现在是 5.1Ω，满占空比约 60mA（屏的 IF 规格 60~75mA）。 */
 #define BL_LEDC_MODE  LEDC_LOW_SPEED_MODE
 #define BL_LEDC_CH    LEDC_CHANNEL_0
 #define BL_LEDC_TIMER LEDC_TIMER_0
@@ -116,7 +117,7 @@ esp_err_t bsp_init(void)
     };
     ESP_ERROR_CHECK(gpio_config(&key_cfg));
 
-    /* 恢复上次保存的背光亮度（没有记录就是默认值 15%） */
+    /* 恢复上次保存的背光亮度（没有记录就是默认值 60%） */
     bl_load();
     bsp_backlight_set_duty(s_bl_duty);
 
@@ -138,14 +139,13 @@ esp_err_t bsp_init(void)
 void bsp_led_set(bool on)
 {
     /* 高电平点亮：GPIO2 高 → Q1 导通 → LEDK 接地 → 背光有电流。
-       点亮时沿用**当前设定**的占空比，不要用默认值把用户在 Web 上调好的亮度盖掉
-       （R15 短接成 0Ω 后还得靠 PWM 限流，所以也不能直接给 100%）。 */
+       点亮时沿用**当前设定**的占空比，不要用默认值把用户在 Web 上调好的亮度盖掉。 */
     bsp_backlight_set_duty(on ? s_bl_duty : 0);
 }
 
 esp_err_t bsp_backlight_set_duty(uint8_t duty_percent)
 {
-    /* 最后一道防线：R15 是 0Ω 短接，占空比再高会压塌 3.3V 轨 */
+    /* 最后一道防线：占空比不得超过 BSP_BACKLIGHT_DUTY_MAX */
     if (duty_percent > BSP_BACKLIGHT_DUTY_MAX) {
         duty_percent = BSP_BACKLIGHT_DUTY_MAX;
     }

@@ -1,0 +1,553 @@
+/**
+ * @file llm.c
+ * @brief MiniMax 文本模型客户端实现。
+ *
+ * 走 MiniMax 国内站的**标准文本接口**（端点与模型名可用 NVS 覆盖，Kconfig 是默认值）：
+ *   POST https://api.minimax.cn/v1/text/chatcompletion_v2
+ *   Authorization: Bearer <API Key>
+ *
+ * 流式返回是 SSE：每行 "data: {json}"，其中 choices[0].delta.content 是增量文本，
+ * 以 "data: [DONE]" 收尾。解析在 llm_sse.c。
+ */
+#include "llm.h"
+
+#include "llm_sse.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "esp_check.h"
+#include "esp_http_client.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "nvs_flash.h"
+#include "sdkconfig.h"
+
+static const char *TAG = "llm";
+
+/* 信任锚：叶证书的直接签发者（DNSPod DV TLS RSA CA 2025），有效期到 2035-01-07。
+ *
+ * 为什么不直接用 IDF 的证书包（esp_crt_bundle_attach）：
+ *   api.minimax.cn 的服务端证书链是**交叉签名**的 —— 链上的
+ *   `DigiCert Global Root G2` 那张是被 `DigiCert Global Root CA` 交叉签的，
+ *   而证书包里的 G2 是自签副本：公钥相同、签名者不同。
+ *   ESP 的证书包走 PSA 验签，交叉签名那一级对不上，表现为
+ *   "Certificate matched but signature verification failed"，握手直接失败
+ *   （PC 上 openssl 验同一条链是通的，说明链本身没问题）。
+ *
+ *   钉住叶证书的直接签发者，就只需要验 leaf 的 sha256WithRSA 签名，
+ *   不碰交叉签名那一级。
+ *
+ *   代价：MiniMax 换了这张中间 CA 就得更新本文件（有效期到 2035 年，轮换概率低）。
+ */
+extern const char minimax_ca_pem_start[] asm("_binary_minimax_ca_pem_start");
+extern const char minimax_ca_pem_end[] asm("_binary_minimax_ca_pem_end");
+
+/* esp_http_client 用 strlen() 取长度，所以 PEM 必须自己补 NUL 结尾
+ * （EMBED_FILES 嵌进来的数据不带结尾的 NUL）。 */
+static char s_ca_pem[4096];
+
+#define NVS_NAMESPACE "agent_llm"
+#define NVS_KEY_API_KEY "api_key"
+#define NVS_KEY_ENDPOINT "endpoint"
+#define NVS_KEY_MODEL "model"
+
+/** 端点与模型名的最大长度。 */
+#define ENDPOINT_MAX 128
+#define MODEL_MAX 64
+
+/** Kconfig 兜底：万一编译期的配置是空的（老固件遗留过空模型名），至少有默认值。 */
+#define LLM_DEFAULT_URL "https://api.minimax.cn/v1/text/chatcompletion_v2"
+#define LLM_DEFAULT_MODEL "MiniMax-M3.1-Flash"
+
+/** 一次从 socket 搬多少字节。 */
+#define READ_CHUNK 1024
+
+/** 读错误响应体时的上限。 */
+#define ERR_BODY_MAX 256
+
+/* ---------------------------------------------------------------- 工具 */
+
+static void set_err(char *buf, size_t len, const char *msg)
+{
+    if (buf == NULL || len == 0) {
+        return;
+    }
+    snprintf(buf, len, "%s", msg);
+}
+
+/**
+ * @brief 把 MiniMax 的错误翻成人话。
+ *
+ * 只翻译**实测确认过**的状态码（1008 / 2013），其余的保持服务端原文 + 码值，
+ * 不去猜那些没验证过的码是什么意思。
+ */
+static void describe_error(long code, const char *raw, char *out, size_t out_len)
+{
+    if (out == NULL || out_len == 0) {
+        return;
+    }
+    const char *hint = NULL;
+    switch (code) {
+    case 1004:
+        hint = "API Key 无效（检查是不是复制全了、是不是这个账号的）";
+        break;
+    case 1008:
+        hint = "MiniMax 账户余额不足，请在 platform.minimax.cn 充值";
+        break;
+    case 2013:
+        hint = "模型名或参数不合法（检查「设置」里的模型名）";
+        break;
+    default:
+        break;
+    }
+    if (hint != NULL) {
+        snprintf(out, out_len, "%s（%ld）", hint, code);
+    } else if (raw != NULL && raw[0] != '\0') {
+        snprintf(out, out_len, "模型服务返回 %ld：%s", code, raw);
+    } else if (code != 0) {
+        snprintf(out, out_len, "模型服务返回错误码 %ld", code);
+    } else {
+        snprintf(out, out_len, "模型服务没有返回内容");
+    }
+}
+
+/* ---------------------------------------------------------------- Key 存取 */
+
+bool llm_has_key(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    size_t len = 0;
+    esp_err_t err = nvs_get_str(h, NVS_KEY_API_KEY, NULL, &len);
+    nvs_close(h);
+    return err == ESP_OK && len > 1;
+}
+
+esp_err_t llm_get_key(char *out, size_t len)
+{
+    if (out == NULL || len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    ESP_RETURN_ON_ERROR(nvs_open(NVS_NAMESPACE, NVS_READONLY, &h), TAG, "打开 NVS 失败");
+    size_t sz = len;
+    esp_err_t err = nvs_get_str(h, NVS_KEY_API_KEY, out, &sz);
+    nvs_close(h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    return err;
+}
+
+esp_err_t llm_set_key(const char *key)
+{
+    if (key == NULL || key[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    ESP_RETURN_ON_ERROR(nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h), TAG, "打开 NVS 失败");
+    esp_err_t err = nvs_set_str(h, NVS_KEY_API_KEY, key);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "API Key 已保存到 NVS");
+    }
+    return err;
+}
+
+esp_err_t llm_clear_key(void)
+{
+    nvs_handle_t h;
+    ESP_RETURN_ON_ERROR(nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h), TAG, "打开 NVS 失败");
+    esp_err_t err = nvs_erase_key(h, NVS_KEY_API_KEY);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+/* ---------------------------------------------------------------- 端点与模型 */
+
+/** 是不是一个像样的配置值：非空、全部可打印 ASCII。 */
+static bool is_plain_value(const char *s)
+{
+    if (s == NULL || s[0] == '\0') {
+        return false;
+    }
+    for (const char *p = s; *p != '\0'; p++) {
+        if (*p < 0x20 || *p > 0x7E) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** 从 NVS 读一个字符串；没存过返回 ESP_ERR_NOT_FOUND。 */
+static esp_err_t nvs_get_str_opt(const char *key, char *out, size_t len)
+{
+    nvs_handle_t h;
+    ESP_RETURN_ON_ERROR(nvs_open(NVS_NAMESPACE, NVS_READONLY, &h), TAG, "打开 NVS 失败");
+    size_t sz = len;
+    esp_err_t err = nvs_get_str(h, key, out, &sz);
+    nvs_close(h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    return err;
+}
+
+/** 往 NVS 写一个字符串。touch=false 表示「这次不动它」；传空串表示删掉（回到默认值）。 */
+static esp_err_t nvs_set_str_opt(const char *key, const char *value, bool touch)
+{
+    if (!touch) {
+        return ESP_OK;
+    }
+    nvs_handle_t h;
+    ESP_RETURN_ON_ERROR(nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h), TAG, "打开 NVS 失败");
+    esp_err_t err;
+    if (!is_plain_value(value)) {
+        /* 空串或者带控制字符（脏数据）都当「清掉这一项」，回落到默认值 */
+        err = nvs_erase_key(h, key);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            err = ESP_OK;
+        }
+    } else {
+        err = nvs_set_str(h, key, value);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t llm_set_endpoint(const char *url, const char *model)
+{
+    /* 传 NULL = 这一项不动；传空串 = 删掉，回到默认值。 */
+    esp_err_t err = nvs_set_str_opt(NVS_KEY_ENDPOINT, url, url != NULL);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return nvs_set_str_opt(NVS_KEY_MODEL, model, model != NULL);
+}
+
+esp_err_t llm_get_endpoint(char *url, size_t url_len, char *model, size_t model_len)
+{
+    if (url != NULL && url_len > 0) {
+        /* NVS 里存的值要是空的或者带控制字符（老版本 bug 留下的脏数据），
+           就当成「没存」，回落到默认值。 */
+        if (nvs_get_str_opt(NVS_KEY_ENDPOINT, url, url_len) == ESP_OK &&
+            is_plain_value(url)) {
+            url[url_len - 1] = '\0';
+        } else {
+            snprintf(url, url_len, "%s",
+                     CONFIG_AGENT_LLM_URL[0] != '\0' ? CONFIG_AGENT_LLM_URL : LLM_DEFAULT_URL);
+        }
+    }
+    if (model != NULL && model_len > 0) {
+        if (nvs_get_str_opt(NVS_KEY_MODEL, model, model_len) == ESP_OK &&
+            is_plain_value(model)) {
+            model[model_len - 1] = '\0';
+        } else {
+            snprintf(model, model_len, "%s",
+                     CONFIG_AGENT_LLM_MODEL[0] != '\0' ? CONFIG_AGENT_LLM_MODEL : LLM_DEFAULT_MODEL);
+        }
+    }
+    return ESP_OK;
+}
+
+esp_err_t llm_init(void)
+{
+    size_t len = (size_t)(minimax_ca_pem_end - minimax_ca_pem_start);
+    if (len == 0 || len >= sizeof(s_ca_pem)) {
+        ESP_LOGE(TAG, "信任锚证书长度异常：%u 字节", (unsigned)len);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    memcpy(s_ca_pem, minimax_ca_pem_start, len);
+    s_ca_pem[len] = '\0';
+
+    esp_err_t err = nvs_flash_init();
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGW(TAG, "NVS 初始化返回 %s（多半是别的组件已经初始化过）", esp_err_to_name(err));
+    }
+    /* 堆余量要盯住：TLS 握手要连续几 KB 的内存（见 README 的踩坑记录） */
+    ESP_LOGI(TAG, "剩余堆 %u 字节", (unsigned)esp_get_free_heap_size());
+    char url[ENDPOINT_MAX];
+    char model[MODEL_MAX];
+    llm_get_endpoint(url, sizeof(url), model, sizeof(model));
+    ESP_LOGI(TAG, "模型客户端就绪：%s / %s", url, model);
+    return ESP_OK;
+}
+
+/* ---------------------------------------------------------------- 请求体 */
+
+/** 组 JSON 请求体。调用者负责 free() 返回的串。 */
+static char *build_body(const llm_message_t *messages, size_t count, const char *model,
+                        int max_tokens)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return NULL;
+    }
+    cJSON_AddStringToObject(root, "model", model);
+    /* 不传 temperature：官方文档说 M3 / M3.1-Flash 固定用 1，传了也不生效。
+     * max_completion_tokens 卡一下上限，免得模型写太长把设备的回复缓冲撑爆。 */
+    cJSON_AddNumberToObject(root, "max_completion_tokens", max_tokens);
+
+    cJSON *arr = cJSON_AddArrayToObject(root, "messages");
+    for (size_t i = 0; i < count; i++) {
+        cJSON *m = cJSON_CreateObject();
+        cJSON_AddStringToObject(m, "role", messages[i].role);
+        cJSON_AddStringToObject(m, "content", messages[i].content);
+        cJSON_AddItemToArray(arr, m);
+    }
+    cJSON_AddBoolToObject(root, "stream", true);
+
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return body;
+}
+
+/* ---------------------------------------------------------------- 对话 */
+
+/**
+ * @brief 发一次请求并流式收结果。
+ *
+ * key / url / model 由调用方指定 —— 「用设备里存的」和「用临时的值试一下」
+ * 走的是同一条路径。
+ */
+static esp_err_t chat_stream_with(const char *key, const char *url, const char *model,
+                                   const llm_message_t *messages, size_t count,
+                                   llm_delta_cb_t on_delta, void *ctx,
+                                   char *err_msg, size_t err_len,
+                                   int max_tokens, int timeout_ms)
+{
+    if (err_msg != NULL && err_len > 0) {
+        err_msg[0] = '\0';
+    }
+    if (messages == NULL || count == 0) {
+        set_err(err_msg, err_len, "没有可发送的消息");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (key == NULL || key[0] == '\0') {
+        set_err(err_msg, err_len, "还没配置 API Key，去「设置 → 模型配置」里填一个");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    char *body = build_body(messages, count, model, max_tokens);
+    if (body == NULL) {
+        set_err(err_msg, err_len, "请求体组装失败");
+        return ESP_ERR_NO_MEM;
+    }
+    size_t body_len = strlen(body);
+
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = HTTP_METHOD_POST,
+        .timeout_ms = timeout_ms,
+        /* 校验服务端证书：只认钉住的那张中间 CA（见文件头注释），
+           不做「跳过校验」那种自欺欺人的配置。 */
+        .cert_pem = s_ca_pem,
+        .buffer_size = READ_CHUNK * 2,
+        .buffer_size_tx = 2048,
+        .keep_alive_enable = false,
+        .disable_auto_redirect = true,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == NULL) {
+        free(body);
+        set_err(err_msg, err_len, "HTTP 客户端起不来");
+        return ESP_FAIL;
+    }
+
+    char auth[192];
+    snprintf(auth, sizeof(auth), "Bearer %s", key);
+    esp_http_client_set_header(client, "Authorization", auth);
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_header(client, "Accept", "text/event-stream");
+
+    esp_err_t ret = ESP_OK;
+    llm_sse_t parser;
+    llm_sse_init(&parser, on_delta, ctx);
+
+    /* open 的 write_len 就是请求体长度：它会带出正确的 Content-Length 头。
+       请求体要自己 write 出去 —— fetch_headers 只读响应头，不会替我们发体。 */
+    if (esp_http_client_open(client, (int)body_len) != ESP_OK) {
+        ret = ESP_FAIL;
+        set_err(err_msg, err_len, "连不上模型服务（检查设备能不能上外网）");
+        goto out;
+    }
+    if (esp_http_client_write(client, body, (int)body_len) != (int)body_len) {
+        ret = ESP_FAIL;
+        set_err(err_msg, err_len, "请求体没发完");
+        goto out;
+    }
+    if (esp_http_client_fetch_headers(client) < 0) {
+        ret = ESP_FAIL;
+        set_err(err_msg, err_len, "模型服务没回话");
+        goto out;
+    }
+
+    int status = esp_http_client_get_status_code(client);
+    if (status != 200) {
+        char eb[ERR_BODY_MAX];
+        int n = 0;
+        int r;
+        while (n < (int)sizeof(eb) - 1 &&
+               (r = esp_http_client_read(client, eb + n, sizeof(eb) - 1 - n)) > 0) {
+            n += r;
+        }
+        eb[n] = '\0';
+        ESP_LOGE(TAG, "模型服务返回 %d：%s", status, eb);
+
+        char human[ERR_BODY_MAX];
+        llm_sse_extract_error(eb, human, sizeof(human));
+        char msg[ERR_BODY_MAX + 64];
+        describe_error(llm_sse_error_code(eb), human, msg, sizeof(msg));
+        set_err(err_msg, err_len, msg);
+        ret = ESP_FAIL;
+        goto out;
+    }
+
+    /* 流式读：收到一段就吐一段 */
+    char buf[READ_CHUNK];
+    int r;
+    while ((r = esp_http_client_read(client, buf, sizeof(buf))) > 0) {
+        llm_sse_feed(&parser, buf, (size_t)r);
+        if (parser.done) {
+            break;
+        }
+    }
+    /* 收尾：服务端不一定给结尾换行（错误体就是一段裸 JSON） */
+    llm_sse_finish(&parser);
+
+    if (r < 0) {
+        set_err(err_msg, err_len, "读回复时断开了");
+        ret = ESP_FAIL;
+    } else if (parser.err[0] != '\0') {
+        /* 200 的响应里也可能带错误（余额不足之类），照样要告诉用户 */
+        char msg[ERR_BODY_MAX + 64];
+        describe_error(parser.status_code, parser.err, msg, sizeof(msg));
+        set_err(err_msg, err_len, msg);
+        ret = ESP_FAIL;
+    } else if (!parser.got_delta) {
+        /* 一个字都没收到：这是「静默失败」，必须报错，
+           否则页面上只会显示一个空气泡，用户以为是模型没话说。 */
+        set_err(err_msg, err_len, "模型服务没有返回任何内容");
+        ret = ESP_FAIL;
+    }
+
+out:
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    free(body);
+    return ret;
+}
+
+esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
+                          llm_delta_cb_t on_delta, void *ctx,
+                          char *err_msg, size_t err_len)
+{
+    char key[160];
+    if (llm_get_key(key, sizeof(key)) != ESP_OK) {
+        set_err(err_msg, err_len, "还没配置 API Key，去「设置 → 模型配置」里填一个");
+        return ESP_ERR_INVALID_STATE;
+    }
+    char url[ENDPOINT_MAX];
+    char model[MODEL_MAX];
+    llm_get_endpoint(url, sizeof(url), model, sizeof(model));
+
+    return chat_stream_with(key, url, model, messages, count, on_delta, ctx,
+                            err_msg, err_len, 2048, CONFIG_AGENT_LLM_TIMEOUT_MS);
+}
+
+/* ---------------------------------------------------------------- 连通性测试 */
+
+/** 测试请求的上限：只要模型能回一句话就够了，别让它写长文。 */
+#define TEST_MAX_TOKENS 32
+
+/** 测试的超时：比正常问答短，别让 httpd 卡太久。 */
+#define TEST_TIMEOUT_MS 10000
+
+/** 测试用的提问。 */
+static const char *TEST_PROMPT = "只回复两个字：正常";
+
+/** 收集增量正文的回调。 */
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} collect_ctx_t;
+
+static void on_collect(const char *text, size_t len, void *ctx)
+{
+    collect_ctx_t *c = (collect_ctx_t *)ctx;
+    if (c == NULL || text == NULL) {
+        return;
+    }
+    size_t room = c->cap - 1 - c->len;
+    size_t n = (len < room) ? len : room;
+    memcpy(c->buf + c->len, text, n);
+    c->len += n;
+    c->buf[c->len] = '\0';
+}
+
+esp_err_t llm_test(const char *key, const char *url, const char *model,
+                   char *reply, size_t reply_len, char *err_msg, size_t err_len)
+{
+    if (err_msg != NULL && err_len > 0) {
+        err_msg[0] = '\0';
+    }
+    if (reply != NULL && reply_len > 0) {
+        reply[0] = '\0';
+    }
+
+    /* 没指定的就用设备里存的 —— 「不保存先试一下」和「测已存的」都走这里 */
+    char key_buf[160];
+    if (key == NULL || key[0] == '\0') {
+        if (llm_get_key(key_buf, sizeof(key_buf)) != ESP_OK) {
+            set_err(err_msg, err_len, "还没配置 API Key");
+            return ESP_ERR_INVALID_STATE;
+        }
+        key = key_buf;
+    }
+
+    char url_buf[ENDPOINT_MAX];
+    char model_buf[MODEL_MAX];
+    if (url == NULL || url[0] == '\0') {
+        llm_get_endpoint(url_buf, sizeof(url_buf), model_buf, sizeof(model_buf));
+        url = url_buf;
+    }
+    if (model == NULL || model[0] == '\0') {
+        llm_get_endpoint(url_buf, sizeof(url_buf), model_buf, sizeof(model_buf));
+        model = model_buf;
+    }
+
+    llm_message_t msg = { "user", TEST_PROMPT };
+    char buf[256] = "";
+    collect_ctx_t c = { buf, 0, sizeof(buf) };
+
+    esp_err_t err = chat_stream_with(key, url, model, &msg, 1, on_collect, &c,
+                                      err_msg, err_len, TEST_MAX_TOKENS, TEST_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (buf[0] == '\0') {
+        set_err(err_msg, err_len, "模型连上了，但没回话");
+        return ESP_FAIL;
+    }
+    if (reply != NULL && reply_len > 0) {
+        snprintf(reply, reply_len, "%s", buf);
+    }
+    return ESP_OK;
+}

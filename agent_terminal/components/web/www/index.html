@@ -11,7 +11,8 @@
   <!-- DM Sans 非阻塞加载：局域网上打不开字体站时不影响首屏，回退到 Inter / 系统字体 -->
   <link rel="stylesheet" media="print" onload="this.media='all'"
         href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="/app.css?v=12">
+  <link rel="stylesheet" href="/app.css?v=13">
+  <link rel="stylesheet" href="/chat.css?v=1">
 </head>
 <body>
 
@@ -27,6 +28,7 @@
       <circle cx="9.75" cy="16.5" r="2.25"/>
     </svg>
   </button>
+  <button class="btn btn-quiet topbar-btn is-off" id="llmTestBtn" type="button">测试</button>
 </header>
 
 <main class="content">
@@ -36,10 +38,7 @@
     <div class="hero hero-blue">
       <div class="hero-title" id="heroState">--</div>
       <div class="hero-net">
-        <div class="hero-row"><span class="hero-k">WiFi 名称</span><span class="hero-v" id="netSsid">--</span></div>
-        <div class="hero-row"><span class="hero-k">本机 IP</span><span class="hero-v mono" id="netIp">--</span></div>
-        <div class="hero-row"><span class="hero-k">信号强度</span><span class="hero-v" id="netRssi">--</span></div>
-        <div class="hero-row"><span class="hero-k">配网热点</span><span class="hero-v" id="netAp">--</span></div>
+        <div class="hero-row"><span class="hero-k">WiFi</span><span class="hero-v" id="netWifi">--</span></div>
       </div>
     </div>
 
@@ -87,17 +86,27 @@
     </div>
   </section>
 
-  <!-- 2 会话 -->
-  <section class="view" data-view="session" hidden>
+  <!-- 2 会话（智能体对话） -->
+  <section class="view view-chat" data-view="session" hidden>
     <div class="hero hero-magenta">
-      <div class="hero-title" id="sessionState">--</div>
+      <div class="hero-title">智能体会话</div>
+      <div class="hero-net">
+        <div class="hero-row"><span class="hero-k">状态</span><span class="hero-v" id="sessionState">--</span></div>
+        <div class="hero-row"><span class="hero-k">模型</span><span class="hero-v" id="chatKeyState">--</span></div>
+      </div>
     </div>
 
-    <div class="card">
-      <div class="card-title">会话记录</div>
-      <div class="row"><span class="row-k">当前状态</span><span class="row-v" id="sessionHint">--</span></div>
-      <div class="empty">暂无会话记录</div>
+    <div class="chat-log" id="chatLog">
+      <div class="chat-empty" id="chatEmpty">
+        <p>问我设备的事，比如「现在多少度」「继电器开了吗」。</p>
+      </div>
     </div>
+
+    <form class="chat-composer" id="chatForm">
+      <textarea class="chat-input" id="chatInput" rows="1" placeholder="说点什么…"
+                autocomplete="off" enterkeyhint="send"></textarea>
+      <button class="btn btn-primary chat-send" id="chatSend" type="submit">发送</button>
+    </form>
   </section>
 
   <!-- 3 任务 -->
@@ -118,8 +127,54 @@
         <span class="nav-value" id="settingsSsid">--</span>
         <svg class="ico arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
       </button>
+      <button class="nav-item" id="toLlmBtn">
+        <span class="nav-label">模型配置</span>
+        <span class="nav-value" id="settingsModel">--</span>
+        <svg class="ico arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
+      </button>
     </div>
-    <p class="note">更多设置项待补充。</p>
+  </section>
+
+  <!-- 模型配置 -->
+  <section class="view" data-view="llm" hidden>
+    <div class="card">
+      <div class="card-title">模型接入</div>
+      <div class="row">
+        <span class="row-k">当前状态</span>
+        <span class="row-v" id="llmKeyState">--</span>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="llmModelInput">
+          <span class="field-num">1</span>模型名<span class="field-tag">可留空</span>
+        </label>
+        <input type="text" id="llmModelInput" placeholder="留空用默认" autocomplete="off">
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="llmEndpointInput">
+          <span class="field-num">2</span>接口地址<span class="field-tag">可留空</span>
+        </label>
+        <input type="text" id="llmEndpointInput" placeholder="留空用默认" autocomplete="off">
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="llmKeyInput">
+          <span class="field-num">3</span>API Key<span class="field-tag">必填</span>
+        </label>
+        <div class="pw-wrap">
+          <input type="password" id="llmKeyInput" placeholder="粘贴 API Key" autocomplete="off">
+          <button class="pw-toggle" type="button" id="llmKeyToggle">显示</button>
+        </div>
+      </div>
+
+      <div class="key-actions">
+        <button class="btn btn-secondary" id="llmKeyClear" type="button">清除</button>
+        <button class="btn btn-primary" id="llmKeySave" type="button">保存</button>
+      </div>
+      <p class="note">Key 只写进设备 NVS，不会进仓库。</p>
+      <div class="tip" id="llmKeyMsg"></div>
+    </div>
   </section>
 
   <!-- 网络配置 -->
@@ -158,6 +213,7 @@
 </nav>
 
 <script src="/netscan.js?v=2"></script>
-<script src="/app.js?v=12"></script>
+<script src="/app.js?v=14"></script>
+<script src="/chat.js?v=1"></script>
 </body>
 </html>

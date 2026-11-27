@@ -1,0 +1,196 @@
+# llm
+
+MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议，不管问什么。**
+（端点可改，所以同一个固件也能对接 DeepSeek 等 OpenAI 兼容的服务。）
+
+## 职责
+
+- 校验服务端证书后发 HTTPS 请求到 MiniMax 国内站的**标准文本接口**
+  `POST https://api.minimax.cn/v1/text/chatcompletion_v2`。
+  信任锚是**钉死**的中间 CA（`certs/minimax_ca.pem`，含 DNSPod 与 TrustAsia 两张），
+  不用 IDF 证书包 —— 原因见下面的踩坑记录。
+- 组请求体（`cJSON`）：`model` + `messages` + `stream:true` + `max_completion_tokens`。
+  **不传 temperature**：官方文档说 M3 / M3.1-Flash 固定用 1，传了也不生效。
+- 解析 SSE（在 `llm_sse.c`）：每行 `data: {json}`，取 `choices[0].delta.content`
+  逐段回调出去，见到 `data: [DONE]` 收尾。
+- 错误翻译：MiniMax 的错误体（`{"error":{"message":"insufficient balance (1008)"}}`
+  或 `{"base_resp":{"status_msg":"…"}}`）会被挑出人话，页面直接显示。
+- API Key 存 NVS（命名空间 `agent_llm`，键 `api_key`），**不进仓库、不进 sdkconfig**。
+- **端点与模型名也能在网页上改**（存 NVS，缺省回落到 Kconfig）——
+  换账号体系（国内站 / 国际站）或换模型不用重新烧固件。
+
+## 文件
+
+| 文件 | 内容 |
+|---|---|
+| `llm.c` | HTTPS 传输、请求体组装、Key 与端点的存取 |
+| `llm_sse.c` / `llm_sse.h` | **纯逻辑**的 SSE 解析（只有 cJSON 一个依赖，可在主机上编译做单元测试） |
+| `certs/minimax_ca.pem` | 信任锚：叶证书的直接签发者，两张 —— `DNSPod DV TLS RSA CA 2025`（MiniMax）与 `TrustAsia DV TLS RSA CA 2025`（DeepSeek），都到 2035-01-07 |
+| `test/` | 主机端单元测试（见下） |
+
+> `certs/` 目录被 `.gitignore` 排除（证书文件不入库），**换机器/重新 clone 后要从
+> 证书颁发机构那里重新取这两张中间 CA**，否则编译不过（CMake 找不到 EMBED_FILES）。
+> 本机的那份是用 `openssl s_client -showcerts` 从服务端抓链后
+> `openssl x509` 拆出来的。
+
+## 对外接口
+
+```c
+esp_err_t llm_init(void);              /* 只做本地准备，不联网 */
+bool llm_has_key(void);
+esp_err_t llm_set_key(const char *key); /* 存进 NVS */
+esp_err_t llm_get_key(char *out, size_t len);
+esp_err_t llm_clear_key(void);
+
+/* 端点与模型：NVS 里存了就用存的，没存用 Kconfig 默认值。
+   存的值是空的或者带控制字符（旧版本留下的脏数据）也当没存。 */
+esp_err_t llm_set_endpoint(const char *url, const char *model);
+esp_err_t llm_get_endpoint(char *url, size_t url_len, char *model, size_t model_len);
+
+/* 阻塞式流式对话：收到一段回调一段，直到模型答完或出错。
+   err_msg 写出人话原因（中文），成功时清空。 */
+esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
+                          llm_delta_cb_t on_delta, void *ctx,
+                          char *err_msg, size_t err_len);
+
+/* 连通性测试：发一条极简请求（"只回复两个字：正常"，32 token 上限，10 秒超时）。
+   key/url/model 传 NULL = 用设备里存的；传了就临时用，不落盘。
+   成功时 reply 写模型的回复，失败时 err_msg 写人话原因。 */
+esp_err_t llm_test(const char *key, const char *url, const char *model,
+                   char *reply, size_t reply_len, char *err_msg, size_t err_len);
+```
+
+## 主机端单元测试
+
+SSE 解析是整条链路里最容易出错的一环（行切分、字段路径、末尾整块不能重复追加），
+而设备上没有 MiniMax 余额时没法真跑一遍正向流。所以解析逻辑单独放在
+`llm_sse.c`（纯 C + cJSON），在主机上用**同一份代码**验证：
+
+```bash
+components/llm/test/run_host_test.sh
+```
+
+覆盖：正向流增量拼接（故意切成 7 字节小块喂，逼出行被拆开的边界）、
+末尾整块不重复追加、余额不足的错误信封、两种错误体的翻译、
+**没有 `data:` 前缀的裸 JSON 错误体**、`base_resp` 里 `success` 不算错。
+
+> 这个测试已经抓到两个真 bug：
+> ① `choices` 在响应里是**数组**，用 `cJSON_GetObjectItem` 取数组里的 key 取不到 —— 正向回复会全空。
+> ② 错误体**不一定**带 `data:` 前缀（参数非法时服务端直接吐裸 JSON），
+>    只认 `data:` 开头的行会把错误丢掉，页面只显示一个空气泡。
+> 错误路径不经过解析器的正向分支，所以只在真机上测不出来。
+
+## 配置项（Kconfig.projbuild）
+
+| 项 | 默认值 | 说明 |
+|---|---|---|
+| `CONFIG_AGENT_LLM_URL` | `https://api.minimax.cn/v1/text/chatcompletion_v2` | 标准文本接口。也支持 OpenAI 兼容格式 `/v1/chat/completions`；国际站换 `api.minimax.io` |
+| `CONFIG_AGENT_LLM_MODEL` | `MiniMax-M3.1-Flash` | 官方枚举只有 `MiniMax-M3.1-Flash` 与 `MiniMax-M3`。`M2.7` / `M2.5` / `Text-01` 已下线（404 / 2069） |
+| `CONFIG_AGENT_LLM_TIMEOUT_MS` | `30000` | 一次请求的最长时间 |
+
+> **域名是 `api.minimax.cn`**，不是 `api.minimaxi.com` —— 后者是另一套站点，
+> 官方文档（platform.minimax.cn）里用的都是前者。
+
+## 依赖
+
+`esp_http_client`、`mbedtls`、`cjson`、`nvs_flash`。**不依赖任何硬件组件。**
+
+## 踩过的坑
+
+- **请求体要自己 write 出去。** `esp_http_client_open(client, body_len)` 只发请求头
+  （顺带把 `Content-Length` 填对），`fetch_headers()` 只读响应头 —— 它**不会**替我们
+  发请求体。顺序必须是 open → write → fetch_headers → read。
+  用 `esp_http_client_set_post_field()` 反而会被 `open()` 里的 `post_len = write_len` 覆盖掉。
+- **`esp_http_client_write` 的返回值要判。** 少写几个字节模型那边就收不到完整 JSON，
+  表现为莫名其妙的 400。
+- **include 路径是 `cJSON.h`，不是 `cjson/cJSON.h`。** `espressif/cjson` 组件的
+  `INCLUDE_DIRS` 是 `cJSON` 这一层。
+- **IDF v6.1 没有内建 json 组件**，要用 `espressif/cjson`（托管组件，已写进
+  `main/idf_component.yml`）。
+- **证书包（esp_crt_bundle）在 MiniMax 这条链上验不过。**
+  api.minimax.cn 的服务端链是**交叉签名**的：链上的 `DigiCert Global Root G2` 那张是被
+  `DigiCert Global Root CA` 交叉签的，而 IDF 证书包里那份 G2 是自签副本 ——
+  公钥相同、签名者不同。IDF 的证书包走 PSA 验签，对不上，握手直接失败：
+  `Certificate matched but signature verification failed` /
+  `PSA signature verification failed`。
+  改法：把**叶证书的直接签发者**（`DNSPod DV TLS RSA CA 2025`，有效期到 2035-01-07）
+  钉成信任锚（`certs/minimax_ca.pem` + `config.cert_pem`），只验 leaf 的
+  sha256WithRSA 签名，绕开交叉签名那一级。
+  代价：MiniMax 换这张中间 CA 就得更新本文件（换域名 = 换一条链 = 重钉）。
+- **域名别写错：`api.minimax.cn`，不是 `api.minimaxi.com`。**
+  官方文档（platform.minimax.cn/docs/api-reference/text-post）用的都是前者。
+  两个域名都接受同一个 Key，但证书链完全不同 —— 换域名必须重钉信任锚。
+- **`choices` 是数组，不是对象。** 响应里是 `"choices":[{...}]`，
+  用 `cJSON_GetObjectItem(choices, "delta")` 取不到东西（数组没有 key）——
+  表现是**每一次回复都是空的**，而且错误路径完全不经过这里，只在真机上测不出来。
+  要用 `cJSON_GetArrayItem(choices, 0)`。主机端单元测试就是为了钉死这个。
+- **`cert_pem` 要自己补 NUL 结尾。** `esp_http_client` 用 `strlen()` 取长度，
+  而 `EMBED_FILES` 嵌进来的数据不带结尾 NUL —— 直接传指针会解析失败。
+- **★ 堆不够 → TLS 握手报「连不上模型服务」（2026-11-27 查了一整天）。**
+  mbedTLS 把证书里的公钥导入 **PSA 密钥库**，而这个密钥库是
+  `MBEDTLS_PSA_KEY_STORE_DYNAMIC` —— **随堆动态扩容，堆不够就报错**。
+  症状：页面显示「连不上模型服务（检查设备能不能上外网）」，但其实网络没问题；
+  串口日志里是
+  `mbedtls_x509_crt_parse_der() returned -141 (-0x008d)`
+  （-141 = `PSA_ERROR_STORAGE_FAILURE`），握手直接死在**解析服务端证书链**那一步。
+  **触发条件是堆被吃光**：这台板子上音频诊断任务常驻吃掉 40KB
+  （1 秒录音缓冲 32KB + 两个任务栈 8KB），堆只剩 ~34KB 时，
+  每次握手要导入的公钥（服务端链 3 张 + 信任锚 N 张 + ECDHE）就放不下了。
+  停掉那两个诊断任务后堆回到 ~80KB，问题消失（12 次连续问答全通过）。
+  排查手法：`ESP_LOGI` 打 `esp_get_free_heap_size()`，
+  再看串口里有没有 `-141`；**信任锚多一张就多一份 PSA 公钥，越紧张越容易翻车**。
+- **PEM 里可以放多张信任锚**（mbedTLS 的 `mbedtls_x509_crt_parse` 支持），
+  但注意长度要带结尾的 NUL —— mbedTLS 判断「这是 PEM」的条件是
+  **缓冲区最后一个字节是 `'\0'`**（`x509_crt.c` 里 `buf[buflen-1] == '\0'`），
+  `esp_transport` 传过来的是 `strlen+1`，自己调用时要自己补。
+  忘了补就会被当成 DER 解析，报 `MBEDTLS_ERR_X509_INVALID_FORMAT (-0x2180)`。
+- **换 OpenAI 兼容的服务时，端点要带完整路径**：DeepSeek 是
+  `https://api.deepseek.com/v1/chat/completions`，只填 `https://api.deepseek.com`
+  会 404（`Not Found`）。
+- **TLS 收缓冲不能太小。** 服务端的证书链是**一条** TLS 记录发过来的（>4KB）。
+  `CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN` 压到 4096 会报
+  `requesting more data than fits`；16384 又太吃堆。**8192 是实测能用的值**。
+- **堆要留给 TLS。** `mbedtls_ssl_setup()` 要 **16.7KB 连续内存**
+  （`sizeof(mbedtls_ssl_handshake_params)`）+ 两个收发缓冲。堆被切碎时
+  这个 calloc 会失败，表现为 `mbedtls_ssl_setup returned -0x008D`
+  （BAD_INPUT_DATA，其实是分配失败，别被错误码骗了）。
+  板上现只剩 ~70KB 堆，音频诊断任务占掉 30 多 KB —— 加新功能前先看堆余量。
+- **模型名会悄悄过期。** `MiniMax-M2.7-highspeed` / `M2.7` / `M2.5` / `Text-01`
+  都已经下线，用它们返回 404 `The model ... is no longer available. (2069)`。
+  换新模型时先在 PC 上 curl 一遍确认。
+- **「余额不足」是账户问题，不是配置问题 —— 但不一定非得充值。** `402 insufficient balance (1008)`：
+  三个端点（OpenAI 兼容 / 原生 v2 / Anthropic 兼容）、三个可用模型全报这个 ——
+  认证是通的、模型是对的，就是**按量计费账户**没钱。
+  2026-11-26 复测：两把 `sk-api-` Key、五个在售模型（`M3.1-Flash` / `M3` / `M1`）全是 1008，
+  `M2.1` / `M2.5` / `M2.7` / `Text-01` / `abab6.5s-chat` 早已下线（2069）。
+  **解法是换 Key 类型，不是充值**（见下面那条）。
+- **MiniMax 有两种 Key，账本不一样。**
+  - `sk-api-…`：**按量计费**的开放平台 Key —— 余额为 0 就返回 1008，要充值。
+  - `sk-cp-…`：**Coding Plan 编程套餐** Key —— 走订阅，**不看余额**，
+    而且在**标准端点 `POST /v1/text/chatcompletion_v2` 上就能用**（实测），
+    流式格式与按量 Key 完全一样（`data: {"choices":[{"delta":{"content":…}}]}`）。
+  同一个域名 `api.minimax.cn`，同一张证书链，**固件一行都不用改**，只换 Key 即可。
+  套餐 Key 也能打 Anthropic 兼容端点 `https://api.minimax.cn/anthropic/v1/messages`（Claude Code 用的就是它）。
+- **错误体不一定带 `data:` 前缀。** 参数非法时服务端直接吐裸 JSON
+  （`{"choices":null,...,"base_resp":{"status_code":2013,...}}`），
+  只解析 `data:` 开头的行会把错误整个丢掉 —— 表现为**页面上一句话都没有、也不报错**。
+  现在裸 JSON 也照样解析，并把 `status_code` 一起抓出来翻成人话。
+- **HTTP 200 不代表成功。** 余额不足、参数非法都是 200 + 信封里带 `base_resp`，
+  必须看 `base_resp.status_code`（0 = 正常）。`status_msg` 为 `"success"` 时不算错。
+- **响应不一定以换行结尾。** 鉴权失败时服务端直接吐一段裸 JSON（`status_code:1004`），
+  **没有结尾换行** —— 只按 `\n` 切行的解析器会把最后那一行丢掉，
+  表现是「模型服务没有返回任何内容」而不是真正的错误原因。
+  所以读完之后必须调 `llm_sse_finish()` 把缓冲里剩下的半行处理掉。
+- **`||` 短路会吃掉参数。** 「读表单里的 endpoint 和 model」写成
+  `if (form_get(a) || form_get(b))` 时，只要 a 存在，b 就**根本没被解析**，
+  传下去的是未初始化的栈内存 —— 本项目就因此把模型名存成了 NVS 里的
+  一个 0x04 控制字符，页面上表现为「模型名是空的」（终端里那个字符根本看不见，
+  用 `xxd` 看 JSON 才看得见：`"model":"\x04"`）。
+  两个字段必须各自独立解析；读到的配置值还要校验是不是可打印 ASCII，
+  不像样就当没存、回落到默认值。
+
+## 已知限制
+
+- 只支持国内站/国际站的 OpenAI 兼容端点。
+- 不支持多模态、不支持工具调用、不支持取消请求。
+- 不做响应缓存：同一个问题问两次会真的问两次模型。

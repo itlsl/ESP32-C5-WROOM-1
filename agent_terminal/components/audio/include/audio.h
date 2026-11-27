@@ -61,13 +61,37 @@ esp_err_t audio_diag_echo_zero(void);
 /** 硬静音 DAC（写 REG31 的 DAC 静音位，比音量 0 更彻底，用于区分噪声来源）。 */
 esp_err_t audio_set_output_mute(bool mute);
 
-/** 麦克风通路三段式诊断（见 audio.c 实现）：
- *  1. DAC 斜坡回环 —— 验证 ESP32→ES8311→ASDOUT→ESP32 数字通路是否逐比特正确；
- *  2. ADC 正常读数 —— 记录 MIC1P-MIC1N 差分输入下的输出统计；
- *  3. ADC 无输入选择 —— 若输出与第 2 步完全一致，说明 ADC 通路本身是死的，
- *     与麦克风/模拟前端无关。
- * 结论直接打在日志里。 */
+/**
+ * @brief 麦克风通路对照诊断：分五步把故障定位到唯一一层（结论直接打在日志里）。
+ *
+ * REG44(0x44) 是数字 MUX，bit[6:4] = ADCDAT_SEL 决定 ASDOUT 上跑的是什么：
+ *   0 = ADC+ADC   1 = ADC+0   2 = 0+ADC   3 = 0+0
+ *   4 = DACL+ADC  5 = ADC+DACR  6 = DACL+DACR
+ * 注意 0x68(ADCDAT_SEL=6) 是「DAC 输入 → ASDOUT」的数字直通，**绕过整个 ADC 调制器**，
+ * 用它做回环证明不了麦克风通路。真实 ADC 数据必须用 0x08 或 0x58 才引得到 ASDOUT。
+ *
+ * - F0 关键寄存器实测值（0x0D/0x0E/0x14~0x1C/0x44）—— 上电默认值不靠猜，运行时读一遍。
+ * - F1 扫 ADCDAT_SEL(0/1/2)：找出真实 ADC 数据落在 ASDOUT 的哪个槽。
+ * - F2（核心）REG44=0x58 双槽对照：左槽是麦克风的真实 ADC 数据，右槽是自己灌进 DAC 的
+ *   已知信号。**右槽正常而左槽为 0 → 故障锁定 ADC 侧**（麦克风器件/PGA/调制器/偏置），
+ *   激励、槽位、传输、DSP、MUX 路由全部被排除。
+ * - F3 扫 LINSEL(0~3)：四档输出完全一样 → PGA/MIC 级可疑；某档明显有信号 → 那档可用。
+ * - F4 扫 PGAGAIN(0~0x0A)：RMS 随档位单调上升 → PGA 正常，顺带反推驱动的 dB 映射。
+ * - F5 对比 ALC/自动静音/噪声门 开与关：关掉后电平抬升 → 是自动处理在压，纯软件问题。
+ *
+ * 每次采集都报「不同取值个数」：只有 1 个取值说明 ADC 输出是常量（通路没在采样），
+ * 而不是「声音太小」。直方图给出幅度分布。
+ */
 void audio_diag_mic_probe(void);
+
+/**
+ * @brief K1 注入监测（阻塞循环）：GPIO5 输出 1kHz 方波，反复测量 ADC 能不能采到。
+ *
+ * 把线（串 1kΩ）从 GPIO5 接到 C4 的麦克风侧（MICP 节点），麦克风不用拆。
+ * 判据是过零率：1kHz → ≈2000 Hz（ADC 通路是活的，问题在麦克风）；
+ * 恒定 → 0 Hz（ES8311 的 ADC 通路本身是死的）。
+ */
+void audio_diag_inject_monitor(void);
 
 #ifdef __cplusplus
 }

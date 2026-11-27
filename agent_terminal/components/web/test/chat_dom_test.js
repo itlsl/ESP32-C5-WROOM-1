@@ -1,0 +1,162 @@
+'use strict';
+/**
+ * 用最小 DOM 桩跑一遍 components/web/www/chat.js，
+ * 验证「提问 → 轮询 → 气泡逐段更新」这条前端链路。
+ */
+const fs = require('fs');
+const vm = require('vm');
+
+let failures = 0;
+function CHECK(cond, msg) {
+  if (!cond) { console.log('  ✗ ' + msg); failures++; }
+  else { console.log('  ✓ ' + msg); }
+}
+
+/* ---------------- 最小 DOM ---------------- */
+class El {
+  constructor(tag) {
+    this.tagName = tag;
+    this.className = '';
+    this._text = '';
+    this.innerHTML = '';
+    this.children = [];
+    this.style = {};
+    this.value = '';
+    this.type = 'text';
+    this.disabled = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.listeners = {};
+    this._classes = new Set();
+    const self = this;
+    this.classList = {
+      add: (...c) => c.forEach((x) => self._classes.add(x)),
+      remove: (...c) => c.forEach((x) => self._classes.delete(x)),
+      toggle: (c, on) => { on ? self._classes.add(c) : self._classes.delete(c); },
+      contains: (c) => self._classes.has(c),
+    };
+  }
+  get textContent() { return this._text; }
+  set textContent(v) { this._text = String(v); }
+  appendChild(c) { this.children.push(c); return c; }
+  remove() { this.removed = true; }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  click() { (this.listeners['click'] || []).forEach((f) => f()); }
+  submit() { (this.listeners['submit'] || []).forEach((f) => f({ preventDefault() {} })); }
+}
+
+const ids = {};
+['chatLog', 'chatEmpty', 'chatSend', 'chatInput', 'chatForm', 'chatKeyState',
+ 'llmKeyState', 'llmEndpointInput', 'llmModelInput', 'llmKeyInput', 'llmKeyMsg',
+ 'llmKeyToggle', 'llmKeySave', 'llmKeyClear', 'settingsModel', 'llmTestBtn'].forEach((id) => {
+  ids[id] = new El('div');
+});
+ids.chatLog = new El('div');
+ids.chatInput.type = 'text';
+
+const document = {
+  getElementById: (id) => ids[id] || null,
+  createElement: (tag) => new El(tag),
+  activeElement: null,
+};
+
+/* ---------------- fetch 桩 ---------------- */
+let pollCount = 0;
+const seen = [];
+function fetchStub(url, opts) {
+  seen.push({ url, opts });
+  if (url === '/api/llm/key' && (!opts || opts.method === undefined)) {
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({
+        configured: true, suffix: '8tRo',
+        endpoint: 'https://api.minimax.cn/v1/text/chatcompletion_v2',
+        model: 'MiniMax-M3.1-Flash',
+      }),
+    });
+  }
+  if (url === '/api/chat') {
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) });
+  }
+  if (url === '/api/llm/test' && opts && opts.method === 'POST') {
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, started: true }) });
+  }
+  if (url === '/api/llm/test') {
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({ done: true, ok: true, reply: '正常' }),
+    });
+  }
+  if (url === '/api/chat/poll') {
+    pollCount++;
+    const text = pollCount < 3 ? '现在设备温度是 2' : '现在设备温度是 21.6℃，继电器都关着。';
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({ text, done: pollCount >= 3, error: false, active: pollCount < 3 }),
+    });
+  }
+  return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+}
+
+/* ---------------- 跑 chat.js ---------------- */
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const sandbox = {
+  document,
+  window: { addEventListener() {} },
+  location: { hash: '#session' },
+  fetch: fetchStub,
+  setTimeout,
+  clearTimeout,
+  console,
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox, { filename: 'chat.js' });
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 10));
+
+  console.log('Key 状态条：');
+  CHECK(ids.chatKeyState.textContent === '已就绪',
+        '显示「已就绪」，实际「' + ids.chatKeyState.textContent + '」');
+  CHECK(ids.llmEndpointInput.value.indexOf('api.minimax.cn') > 0,
+        '端点已回填，实际「' + ids.llmEndpointInput.value + '」');
+  CHECK(ids.llmModelInput.value === 'MiniMax-M3.1-Flash',
+        '模型名已回填，实际「' + ids.llmModelInput.value + '」');
+  CHECK(ids.settingsModel.textContent === '已配置（8tRo）',
+        '设置页摘要不对，实际「' + ids.settingsModel.textContent + '」');
+
+  console.log('提问：');
+  ids.chatInput.value = '现在设备温度多少度';
+  await ids.chatForm.listeners['submit'][0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 900));
+
+  const bubbles = ids.chatLog.children;
+  CHECK(bubbles.length === 2, '应该有两个气泡（用户 + AI），实际 ' + bubbles.length);
+  CHECK(bubbles[0].textContent === '现在设备温度多少度', '用户气泡内容不对');
+  CHECK(bubbles[0].className.includes('user'), '用户气泡样式类不对：' + bubbles[0].className);
+  CHECK(bubbles[1].className.includes('ai'), 'AI 气泡样式类不对：' + bubbles[1].className);
+  CHECK(bubbles[1].textContent === '现在设备温度是 21.6℃，继电器都关着。',
+        'AI 气泡最终内容不对，实际「' + bubbles[1].textContent + '」');
+  CHECK(!bubbles[1].classList.contains('is-error'), '正常回复不该标红');
+  CHECK(ids.chatSend.disabled === false, '结束后发送按钮应恢复可用');
+  CHECK(pollCount >= 3, '轮询了 ' + pollCount + ' 次');
+  const postCall = seen.find((s) => s.url === '/api/chat');
+  CHECK(!!postCall && postCall.opts.method === 'POST', '确实用 POST 提交了问题');
+  CHECK(postCall.opts.body === 'text=' + encodeURIComponent('现在设备温度多少度'),
+        '提交内容编码不对：' + postCall.opts.body);
+
+  console.log('模型配置页的测试按钮：');
+  ids.llmTestBtn.click();
+  /* 页面要轮询一次结果，等它跑完 */
+  await new Promise((r) => setTimeout(r, 700));
+  CHECK(ids.llmKeyMsg.textContent.indexOf('测试通过') === 0,
+        '点了测试按钮应显示测试结论，实际「' + ids.llmKeyMsg.textContent + '」');
+  CHECK(ids.llmKeyMsg.className === 'tip ok', '测试通过应标成 ok 样式');
+  const testCall = seen.find((s) => s.url === '/api/llm/test' && s.opts && s.opts.method === 'POST');
+  CHECK(!!testCall, '确实用 POST 发起测试');
+  CHECK(ids.llmTestBtn.textContent === '测试', '测试完按钮文字应复原，实际「' + ids.llmTestBtn.textContent + '」');
+
+  console.log(failures === 0 ? '\n全部通过' : '\n失败 ' + failures + ' 项');
+  process.exit(failures === 0 ? 0 : 1);
+})();

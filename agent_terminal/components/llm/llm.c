@@ -46,7 +46,7 @@ extern const char minimax_ca_pem_end[] asm("_binary_minimax_ca_pem_end");
 
 /* esp_http_client 用 strlen() 取长度，所以 PEM 必须自己补 NUL 结尾
  * （EMBED_FILES 嵌进来的数据不带结尾的 NUL）。 */
-static char s_ca_pem[2600];
+static char s_ca_pem[4096];
 
 #define NVS_NAMESPACE "agent_llm"
 #define NVS_KEY_API_KEY "api_key"

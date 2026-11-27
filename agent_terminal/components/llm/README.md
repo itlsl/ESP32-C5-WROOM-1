@@ -1,12 +1,14 @@
 # llm
 
 MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议，不管问什么。**
+（端点可改，所以同一个固件也能对接 DeepSeek 等 OpenAI 兼容的服务。）
 
 ## 职责
 
 - 校验服务端证书后发 HTTPS 请求到 MiniMax 国内站的**标准文本接口**
   `POST https://api.minimax.cn/v1/text/chatcompletion_v2`。
-  信任锚是**钉死**的中间 CA（`certs/minimax_ca.pem`），不用 IDF 证书包 —— 原因见下面的踩坑记录。
+  信任锚是**钉死**的中间 CA（`certs/minimax_ca.pem`，含 DNSPod 与 TrustAsia 两张），
+  不用 IDF 证书包 —— 原因见下面的踩坑记录。
 - 组请求体（`cJSON`）：`model` + `messages` + `stream:true` + `max_completion_tokens`。
   **不传 temperature**：官方文档说 M3 / M3.1-Flash 固定用 1，传了也不生效。
 - 解析 SSE（在 `llm_sse.c`）：每行 `data: {json}`，取 `choices[0].delta.content`
@@ -23,8 +25,13 @@ MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议
 |---|---|
 | `llm.c` | HTTPS 传输、请求体组装、Key 与端点的存取 |
 | `llm_sse.c` / `llm_sse.h` | **纯逻辑**的 SSE 解析（只有 cJSON 一个依赖，可在主机上编译做单元测试） |
-| `certs/minimax_ca.pem` | 信任锚：叶证书的直接签发者（DNSPod DV TLS RSA CA 2025，2035 年到期） |
+| `certs/minimax_ca.pem` | 信任锚：叶证书的直接签发者，两张 —— `DNSPod DV TLS RSA CA 2025`（MiniMax）与 `TrustAsia DV TLS RSA CA 2025`（DeepSeek），都到 2035-01-07 |
 | `test/` | 主机端单元测试（见下） |
+
+> `certs/` 目录被 `.gitignore` 排除（证书文件不入库），**换机器/重新 clone 后要从
+> 证书颁发机构那里重新取这两张中间 CA**，否则编译不过（CMake 找不到 EMBED_FILES）。
+> 本机的那份是用 `openssl s_client -showcerts` 从服务端抓链后
+> `openssl x509` 拆出来的。
 
 ## 对外接口
 
@@ -119,6 +126,27 @@ components/llm/test/run_host_test.sh
   要用 `cJSON_GetArrayItem(choices, 0)`。主机端单元测试就是为了钉死这个。
 - **`cert_pem` 要自己补 NUL 结尾。** `esp_http_client` 用 `strlen()` 取长度，
   而 `EMBED_FILES` 嵌进来的数据不带结尾 NUL —— 直接传指针会解析失败。
+- **★ 堆不够 → TLS 握手报「连不上模型服务」（2026-11-27 查了一整天）。**
+  mbedTLS 把证书里的公钥导入 **PSA 密钥库**，而这个密钥库是
+  `MBEDTLS_PSA_KEY_STORE_DYNAMIC` —— **随堆动态扩容，堆不够就报错**。
+  症状：页面显示「连不上模型服务（检查设备能不能上外网）」，但其实网络没问题；
+  串口日志里是
+  `mbedtls_x509_crt_parse_der() returned -141 (-0x008d)`
+  （-141 = `PSA_ERROR_STORAGE_FAILURE`），握手直接死在**解析服务端证书链**那一步。
+  **触发条件是堆被吃光**：这台板子上音频诊断任务常驻吃掉 40KB
+  （1 秒录音缓冲 32KB + 两个任务栈 8KB），堆只剩 ~34KB 时，
+  每次握手要导入的公钥（服务端链 3 张 + 信任锚 N 张 + ECDHE）就放不下了。
+  停掉那两个诊断任务后堆回到 ~80KB，问题消失（12 次连续问答全通过）。
+  排查手法：`ESP_LOGI` 打 `esp_get_free_heap_size()`，
+  再看串口里有没有 `-141`；**信任锚多一张就多一份 PSA 公钥，越紧张越容易翻车**。
+- **PEM 里可以放多张信任锚**（mbedTLS 的 `mbedtls_x509_crt_parse` 支持），
+  但注意长度要带结尾的 NUL —— mbedTLS 判断「这是 PEM」的条件是
+  **缓冲区最后一个字节是 `'\0'`**（`x509_crt.c` 里 `buf[buflen-1] == '\0'`），
+  `esp_transport` 传过来的是 `strlen+1`，自己调用时要自己补。
+  忘了补就会被当成 DER 解析，报 `MBEDTLS_ERR_X509_INVALID_FORMAT (-0x2180)`。
+- **换 OpenAI 兼容的服务时，端点要带完整路径**：DeepSeek 是
+  `https://api.deepseek.com/v1/chat/completions`，只填 `https://api.deepseek.com`
+  会 404（`Not Found`）。
 - **TLS 收缓冲不能太小。** 服务端的证书链是**一条** TLS 记录发过来的（>4KB）。
   `CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN` 压到 4096 会报
   `requesting more data than fits`；16384 又太吃堆。**8192 是实测能用的值**。

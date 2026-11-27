@@ -138,7 +138,7 @@ static void __attribute__((unused)) playback_task(void *arg)
  */
 static volatile bool s_diag_done;
 
-static void audio_diag_task(void *arg)
+static void __attribute__((unused)) audio_diag_task(void *arg)
 {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(500));
@@ -149,7 +149,7 @@ static void audio_diag_task(void *arg)
     audio_diag_inject_monitor();
 }
 
-static void audio_selftest_task(void *arg)
+static void __attribute__((unused)) audio_selftest_task(void *arg)
 {
     (void)arg;
     /* 等诊断任务跑完：两者都读同一个 I2S RX 通道，并发会互相抢数据。 */
@@ -351,9 +351,16 @@ void app_main(void)
        - playback_task 会持续占用 TX，关闭。 */
     // audio_diag_echo_zero();
     // xTaskCreate(playback_task, "playback", 4096, NULL, 5, NULL);
-    /* 诊断单独放一个任务：app_main 的栈只有 3584 字节，跑不动诊断里的缓冲区。 */
-    xTaskCreate(audio_diag_task, "audio_diag", 4096, NULL, 5, NULL);
-    xTaskCreate(audio_selftest_task, "audio_selftest", 4096, NULL, 5, NULL);
+    /* 诊断单独放一个任务：app_main 的栈只有 3584 字节，跑不动诊断里的缓冲区。
+     *
+     * 2026-11-27：麦克风芯片已损毁（等新板子回来再开发麦克风），这两个诊断任务
+     * 常驻的代价是 **40KB 堆**（自检的 1 秒录音缓冲 32KB + 两个任务栈 8KB），
+     * 而且 inject_monitor 是死循环，一直在刷日志。
+     * 堆被吃掉后 PSA 的密钥库就放不下公钥 → TLS 握手时
+     * `mbedtls_x509_crt_parse_der()` 报 -141（PSA_ERROR_STORAGE_FAILURE），
+     * 页面表现为「连不上模型服务」。要调麦克风时把下面两行放回来。 */
+    // xTaskCreate(audio_diag_task, "audio_diag", 4096, NULL, 5, NULL);
+    // xTaskCreate(audio_selftest_task, "audio_selftest", 4096, NULL, 5, NULL);
 
     /* 外设 */
     ESP_ERROR_CHECK(sensor_init());

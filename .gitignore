@@ -28,3 +28,8 @@ CLAUDE.local.md
 *.key
 *.p12
 *.pfx
+
+# 例外：模型客户端的公开信任锚必须入库 ——
+# 它是服务端的中间 CA（任何人都能从证书链里拿到，不是密钥），
+# 但构建要用它当 EMBED_FILES，不入库的话换台机器就编译不过。
+!agent_terminal/components/llm/certs/minimax_ca.pem

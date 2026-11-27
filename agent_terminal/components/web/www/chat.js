@@ -19,6 +19,94 @@
   let polling = false;
   let sending = false;
 
+  /* ------------------------------------------------------------ Markdown */
+
+  /**
+   * 把模型回复里的 Markdown 渲染成 HTML。
+   *
+   * 模型爱用 Markdown（**粗体**、# 标题、- 列表），原样显示就是满屏的
+   * `**` 和 `#`：气泡又宽又长、看着像没渲染完，加粗的意图也丢了。
+   *
+   * 安全：模型输出是**不可信输入**，先转义再拼标签，
+   * 绝不让它把 <script> 之类的东西带进页面。
+   */
+  function escapeHtml(s) {
+    return s.replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+  }
+
+  /** 行内的 `代码`、**粗体**、*斜体*（入参必须已经转义过）。 */
+  function inlineMd(s) {
+    return s.replace(/`([^`]+)`/g, '<code>$1</code>')
+            .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+            .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  }
+
+  /**
+   * Markdown → HTML。支持：**粗体**、*斜体*、`代码`、# 标题、- / 1. 列表、段落。
+   *
+   * 段落之间只留一小段间距（不是空行），气泡才不会撑得又高又空。
+   */
+  function renderMarkdown(text) {
+    if (!text) {
+      return '';
+    }
+    const lines = escapeHtml(String(text)).split('\n');
+    const out = [];
+    let para = [];
+    let list = null;
+
+    const flushPara = () => {
+      if (para.length) {
+        out.push('<p>' + para.map(inlineMd).join('<br>') + '</p>');
+        para = [];
+      }
+    };
+    const flushList = () => {
+      if (list) {
+        out.push('</' + list + '>');
+        list = null;
+      }
+    };
+    const openList = (tag) => {
+      if (list !== tag) {
+        flushList();
+        out.push('<' + tag + '>');
+        list = tag;
+      }
+    };
+
+    for (const line of lines) {
+      let m;
+      if ((m = /^(#{1,6})\s+(.*)$/.exec(line))) {
+        flushPara();
+        flushList();
+        /* # → h3、## → h4 …… 气泡里不需要那么大的标题 */
+        const lv = Math.min(6, m[1].length + 2);
+        out.push('<h' + lv + '>' + inlineMd(m[2]) + '</h' + lv + '>');
+      } else if ((m = /^\s*[-*]\s+(.*)$/.exec(line))) {
+        flushPara();
+        openList('ul');
+        out.push('<li>' + inlineMd(m[1]) + '</li>');
+      } else if ((m = /^\s*\d+[.)]\s+(.*)$/.exec(line))) {
+        flushPara();
+        openList('ol');
+        out.push('<li>' + inlineMd(m[1]) + '</li>');
+      } else if (line.trim() === '') {
+        flushPara();
+        flushList();
+      } else {
+        flushList();
+        para.push(line);
+      }
+    }
+    flushPara();
+    flushList();
+    return out.join('');
+  }
+
   /* ------------------------------------------------------------ 气泡 */
 
   function log() {
@@ -107,7 +195,8 @@
       }
       const d = await r.json();
       if (d.text) {
-        bubble.textContent = d.text;
+        /* 模型回复按 Markdown 渲染 —— 原样显示会是一屏的 ** 和 # */
+        bubble.innerHTML = renderMarkdown(d.text);
         scrollToEnd();
       }
       if (d.error) {
@@ -133,6 +222,8 @@
     }
     polling = false;
     setSending(false);
+    /* 问完了：向设备要一次真实状态，灯跟着这次问答的结果走 */
+    refreshKeyState();
   }
 
   /* ------------------------------------------------------------ 输入框 */
@@ -146,15 +237,14 @@
   /* ------------------------------------------------------------ 模型 Key */
 
   async function refreshKeyState() {
-    const bar = $('chatKeyState');
     const row = $('llmKeyState');
     try {
       const r = await fetch('/api/llm/key', { cache: 'no-store' });
       const d = await r.json();
-      if (bar) {
-        /* 这一格在顶部的洋红身份卡里，行标题已经是「模型」 */
-        bar.textContent = d.configured ? '已就绪' : '未配置 API Key';
-        bar.classList.toggle('is-bad', !d.configured);
+      /* 顶部洋红卡：显示当前用的模型名（状态灯由 app.js 从 /api/status 管） */
+      const model = $('chatModel');
+      if (model) {
+        model.textContent = d.model || '未配置';
       }
       if (row) {
         row.textContent = d.configured ? '已配置（末尾 ' + (d.suffix || '----') + '）' : '未配置';
@@ -174,10 +264,7 @@
         md.value = d.model || '';
       }
     } catch (e) {
-      if (bar) {
-        bar.textContent = '设备无响应';
-        bar.classList.add('is-bad');
-      }
+      /* 设备没响应：状态灯由 app.js 的 renderOffline() 管 */
     }
   }
 
@@ -207,6 +294,8 @@
         msg.textContent = '测试失败：' + (d.error || '未知原因');
         msg.className = 'tip bad';
       }
+      /* 测试的结论也要反映到状态灯上 */
+      refreshKeyState();
       return;
     }
     msg.textContent = '测试超时，模型没在 18 秒内回应';

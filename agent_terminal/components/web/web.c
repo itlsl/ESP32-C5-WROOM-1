@@ -51,6 +51,9 @@ extern const char chat_css_end[] asm("_binary_chat_css_end");
 
 /* ---------------------------------------------------------------- 工具 */
 
+/* 提前声明：status_get 在它定义之前就要用 */
+static size_t json_escape_into(const char *s, char *out, size_t cap);
+
 static int hex_val(char c)
 {
     if (c >= '0' && c <= '9') {
@@ -195,15 +198,25 @@ static esp_err_t status_get(httpd_req_t *req)
         snprintf(temp, sizeof(temp), "null");
     }
 
-    char json[400];
+    /* 模型健康状态：会话页那个圆灯读它。
+       跟着 /api/status 走（页面本来就 2 秒轮询一次），不用另开请求。 */
+    bool llm_ok = false;
+    char llm_reason[96] = "";
+    llm_health_get(&llm_ok, llm_reason, sizeof(llm_reason));
+    char llm_reason_json[192];
+    json_escape_into(llm_reason, llm_reason_json, sizeof(llm_reason_json));
+
+    char json[640];
     snprintf(json, sizeof(json),
              "{\"sta\":%s,\"ip\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"temp\":%s,"
              "\"relay1\":%d,\"relay2\":%d,\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\","
-             "\"ap_on\":%s,\"state\":\"%s\",\"bl\":%u,\"bl_max\":%u}",
+             "\"ap_on\":%s,\"state\":\"%s\",\"bl\":%u,\"bl_max\":%u,"
+             "\"llm_ok\":%s,\"llm_reason\":\"%s\"}",
              sta ? "true" : "false", ip, ssid, rssi, temp, relay_get(RELAY_1) ? 1 : 0,
              relay_get(RELAY_2) ? 1 : 0, CONFIG_AGENT_AP_SSID, CONFIG_AGENT_AP_IP,
              net_ap_enabled() ? "true" : "false", app_state_name(app_state()),
-             bsp_backlight_get_duty(), BSP_BACKLIGHT_DUTY_MAX);
+             bsp_backlight_get_duty(), BSP_BACKLIGHT_DUTY_MAX,
+             llm_ok ? "true" : "false", llm_reason_json);
 
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);

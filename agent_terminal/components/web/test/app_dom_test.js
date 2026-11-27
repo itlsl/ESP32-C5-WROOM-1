@@ -82,8 +82,10 @@ const segEls = {};
   segEls[n] = seg;
 });
 
+/* 会话页的「状态」行已经删了，sessionState / sessionHint 这两个节点
+   在真实 DOM 里也不存在 —— 桩里也不给，才能验出 app.js 那些空指针的坑 */
 ['pageTitle', 'backBtn', 'settingsBtn', 'llmTestBtn', 'tabbar', 'netWifi', 'tempValue',
- 'heroState', 'sessionState', 'sessionHint', 'settingsSsid', 'blSlider', 'blValue',
+ 'heroState', 'settingsSsid', 'blSlider', 'blValue', 'modelLed',
  'tempChart', 'tempMin', 'tempMax', 'wifiMsg', 'scanBtn', 'scanState', 'apList',
  'toWifiBtn', 'toLlmBtn'].forEach((id) => {
   ids[id] = new El('div');
@@ -115,6 +117,8 @@ const history = {
 };
 
 /* ---------------- fetch 桩 ---------------- */
+/* 设备报的健康状态：测试里可以把它翻成「模型有问题」 */
+let llmOk = true;
 function fetchStub(url) {
   if (url === '/api/status') {
     return Promise.resolve({
@@ -122,6 +126,7 @@ function fetchStub(url) {
       json: () => Promise.resolve({
         sta: true, ssid: 'SELSL', rssi: -37, ip: '192.168.1.9',
         temp: 22.8, state: '待机', relay1: false, relay2: false, bl: 50, bl_max: 30,
+        llm_ok: llmOk, llm_reason: llmOk ? '' : '余额不足 (1008)',
       }),
     });
   }
@@ -130,13 +135,16 @@ function fetchStub(url) {
 
 /* ---------------- 跑 app.js ---------------- */
 const src = fs.readFileSync(process.argv[2], 'utf8');
+/* 页面 2 秒刷一次状态的回调，测试里手动触发 */
+let refreshTick = null;
 const sandbox = {
   document,
   window: { addEventListener() {} },
   location,
   history,
   fetch: fetchStub,
-  setInterval: () => 0,
+  /* 把定时刷新回调收下来，测试里可以手动触发一次 */
+  setInterval: (fn) => { refreshTick = fn; return 0; },
   clearInterval: () => {},
   setTimeout,
   clearTimeout,
@@ -203,5 +211,27 @@ ids.settingsBtn.click();
 ids.backBtn.click();
 CHECK(currentView() === 'task', '切过 Tab 再进设置，返回应回任务页，实际是 ' + currentView());
 
-console.log(failures === 0 ? '\n全部通过' : '\n失败 ' + failures + ' 项');
-process.exit(failures === 0 ? 0 : 1);
+/* 场景 7：模型状态灯 —— 颜色跟着设备报的健康状态走 */
+(async () => {
+  await new Promise((r) => setTimeout(r, 10));
+  console.log('模型状态灯：');
+  /* render() 里不能有裸的 DOM 引用 —— 会话页的「状态」行删了之后，
+     sessionState / sessionHint 在 DOM 里就没有了，引用它们会让整个
+     render() 抛异常，温度曲线和继电器就全都不刷新了 */
+  CHECK(ids.tempValue.textContent === '22.8',
+        '状态渲染不能因为某个节点不存在就整体挂掉（温度实际「' + ids.tempValue.textContent + '」');
+  CHECK(ids.modelLed.classList.contains('is-ok'), '设备说模型可用时灯应是绿的');
+  CHECK(!ids.modelLed.classList.contains('is-bad'), '模型可用时不该是红的');
+
+  /* 设备报「模型有问题」时，灯要转红并带上原因 */
+  llmOk = false;
+  await refreshTick();
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(ids.modelLed.classList.contains('is-bad'), '设备报有问题时灯应转红');
+  CHECK(!ids.modelLed.classList.contains('is-ok'), '转红之后不该还留着绿的样式');
+  CHECK(ids.modelLed.title === '余额不足 (1008)',
+        '红灯要带上原因，实际「' + ids.modelLed.title + '」');
+
+  console.log(failures === 0 ? '\n全部通过' : '\n失败 ' + failures + ' 项');
+  process.exit(failures === 0 ? 0 : 1);
+})();

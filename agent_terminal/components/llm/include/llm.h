@@ -43,6 +43,17 @@ esp_err_t llm_get_key(char *out, size_t len);
 esp_err_t llm_clear_key(void);
 
 /**
+ * @brief 取模型健康状态（网页上的状态灯读它）。
+ *
+ * 语义是「现在能不能问模型」：
+ *   ok = true  —— 配置齐全，且最近一次调用/测试没出错；
+ *   ok = false —— 确定用不了（没配 Key，或最近一次调用失败），reason 是原因。
+ *
+ * 状态只存在内存里，重启后按「配没配 Key」重新判定。
+ */
+void llm_health_get(bool *ok, char *reason, size_t len);
+
+/**
  * @brief 设置模型端点与模型名（存 NVS，覆盖 Kconfig 的默认值）。
  *
  * 换账号体系（国内站 / 国际站）或换模型时不用重新烧固件。

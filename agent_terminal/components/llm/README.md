@@ -18,6 +18,9 @@ MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议
 - API Key 存 NVS（命名空间 `agent_llm`，键 `api_key`），**不进仓库、不进 sdkconfig**。
 - **端点与模型名也能在网页上改**（存 NVS，缺省回落到 Kconfig）——
   换账号体系（国内站 / 国际站）或换模型不用重新烧固件。
+- **记着模型现在能不能用**（`llm_health_get`）：最近一次调用/测试的结果，
+  网页上那个圆灯读的就是它。成功就绿，失败就红并记下原因。
+  「不保存先试一下」用的是还没存进去的新配置，**不会**把已保存配置的状态带红。
 
 ## 文件
 
@@ -58,6 +61,12 @@ esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
    成功时 reply 写模型的回复，失败时 err_msg 写人话原因。 */
 esp_err_t llm_test(const char *key, const char *url, const char *model,
                    char *reply, size_t reply_len, char *err_msg, size_t err_len);
+
+/* 模型健康状态：网页上那个圆灯读的就是它。
+   ok=true = 配置齐全且最近一次调用/测试没出错；
+   ok=false = 确定用不了（没配 Key，或最近一次失败），reason 是人话原因。
+   只存在内存里，重启后按「配没配 Key」重新判定。 */
+void llm_health_get(bool *ok, char *reason, size_t len);
 ```
 
 ## 主机端单元测试

@@ -100,6 +100,23 @@ window.addEventListener('hashchange', () => {
 
 /* ------------------------------------------------------------ 数据刷新 */
 
+/**
+ * 模型状态灯：绿=模型可用，红=有问题。
+ *
+ * 颜色**以设备为准** —— /api/status 每 2 秒带一次设备记着的健康状态
+ * （见 components/llm 的 llm_health_get），前端不自己猜。
+ * reason 是出问题时的原因，挂在 title 上，鼠标悬停能看到。
+ */
+function setLed(ok, reason) {
+  const led = $('modelLed');
+  if (!led) {
+    return;
+  }
+  led.classList.toggle('is-ok', !!ok);
+  led.classList.toggle('is-bad', !ok);
+  led.title = reason || '';
+}
+
 function renderRelay(id, on) {
   const seg = document.querySelector(`.seg[data-relay="${id}"]`);
   if (!seg) {
@@ -134,12 +151,14 @@ function render(d) {
     renderRelay(2, d.relay2);
   }
 
-  $('sessionState').textContent = d.state || '--';
-  /* 会话提示条还在，但会话页已经改成聊天视图了，没有这个节点就不动它 */
+  /* 会话页不再显示「状态」行，sessionHint 节点也已经不在了 */
   const sessionHint = $('sessionHint');
   if (sessionHint) {
     sessionHint.textContent = SESSION_HINTS[d.state] || '--';
   }
+
+  /* 模型状态灯：设备说能用就是绿的 */
+  setLed(d.llm_ok, d.llm_ok ? '' : (d.llm_reason || '模型不可用'));
 
   $('settingsSsid').textContent = d.sta ? d.ssid || '--' : '--';
 
@@ -162,11 +181,11 @@ function renderOffline() {
   $('heroState').textContent = '无响应';
   $('netWifi').textContent = '--';
   $('tempValue').textContent = '--';
-  $('sessionState').textContent = '--';
   const sessionHint = $('sessionHint');
   if (sessionHint) {
     sessionHint.textContent = '设备无响应';
   }
+  setLed(false, '设备无响应');
 }
 
 /**

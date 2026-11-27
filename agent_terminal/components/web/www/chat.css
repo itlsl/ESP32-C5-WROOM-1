@@ -68,6 +68,57 @@
   color: var(--charcoal);
   border: 1px solid var(--hairline);
   border-radius: var(--r-xl) var(--r-xl) var(--r-xl) var(--r-md);
+  /* AI 气泡里是渲染过的 HTML，换行由 <br>/<p> 管 ——
+     这里不能留 pre-wrap，否则源码里的换行会变成一个个空行，气泡又高又空。 */
+  white-space: normal;
+}
+
+/* 气泡里的 Markdown 排版：段落之间只留一小段间距，不是空行 */
+.bubble.ai p {
+  margin: 0 0 8px;
+}
+
+.bubble.ai p:last-child {
+  margin-bottom: 0;
+}
+
+.bubble.ai h3,
+.bubble.ai h4,
+.bubble.ai h5,
+.bubble.ai h6 {
+  margin: 10px 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.bubble.ai h3 { font-size: 16px; }
+.bubble.ai h3:first-child,
+.bubble.ai h4:first-child { margin-top: 0; }
+
+.bubble.ai ul,
+.bubble.ai ol {
+  margin: 4px 0;
+  padding-left: 20px;
+}
+
+.bubble.ai li {
+  margin: 2px 0;
+}
+
+.bubble.ai li::marker {
+  color: var(--muted);
+}
+
+.bubble.ai code {
+  background: rgba(0, 0, 0, 0.06);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 0.92em;
+}
+
+.bubble.ai strong {
+  font-weight: 600;
 }
 
 .bubble.is-error {

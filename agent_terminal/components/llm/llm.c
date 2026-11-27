@@ -113,6 +113,53 @@ static void describe_error(long code, const char *raw, char *out, size_t out_len
     }
 }
 
+/* ---------------------------------------------------------------- 模型健康状态 */
+
+/* 网页上那个圆灯读的就是这个：模型**现在**能不能用。
+   ok=true 表示配置齐全且最近一次调用没出错；ok=false 时 reason 是原因。
+   只存在内存里，重启后按「配没配 Key」重新判定。 */
+static bool s_health_ok;
+static char s_health_reason[96];
+
+/** 没配 Key 时的原因文案。 */
+#define HEALTH_NO_KEY "还没配置 API Key"
+
+/** 记一次健康状态。reason 传 NULL 或空串表示没问题。 */
+static void health_set(bool ok, const char *reason)
+{
+    s_health_ok = ok;
+    snprintf(s_health_reason, sizeof(s_health_reason), "%s", (reason != NULL) ? reason : "");
+}
+
+/**
+ * 测试结束后更新状态灯。
+ *
+ * same_as_stored 为 false 时什么都不做 —— 测的是一套还没保存的配置，
+ * 跟设备现在用的不是一回事，不该影响灯。
+ * err_msg 非空表示这次测失败了。
+ */
+static void health_after_test(bool same_as_stored, const char *err_msg)
+{
+    if (!same_as_stored) {
+        return;
+    }
+    if (err_msg == NULL || err_msg[0] == '\0') {
+        health_set(true, NULL);
+    } else {
+        health_set(false, err_msg);
+    }
+}
+
+void llm_health_get(bool *ok, char *reason, size_t len)
+{
+    if (ok != NULL) {
+        *ok = s_health_ok;
+    }
+    if (reason != NULL && len > 0) {
+        snprintf(reason, len, "%s", s_health_reason);
+    }
+}
+
 /* ---------------------------------------------------------------- Key 存取 */
 
 bool llm_has_key(void)
@@ -157,6 +204,8 @@ esp_err_t llm_set_key(const char *key)
     nvs_close(h);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "API Key 已保存到 NVS");
+        /* 配置齐了，状态灯先转绿 —— 真能不能用由下一次调用来验证 */
+        health_set(true, NULL);
     }
     return err;
 }
@@ -173,6 +222,10 @@ esp_err_t llm_clear_key(void)
         err = nvs_commit(h);
     }
     nvs_close(h);
+    if (err == ESP_OK) {
+        /* Key 都没了，肯定用不了 */
+        health_set(false, HEALTH_NO_KEY);
+    }
     return err;
 }
 
@@ -286,6 +339,9 @@ esp_err_t llm_init(void)
     char model[MODEL_MAX];
     llm_get_endpoint(url, sizeof(url), model, sizeof(model));
     ESP_LOGI(TAG, "模型客户端就绪：%s / %s", url, model);
+    /* 状态灯的初始状态：配了 Key 先算可用，没配就是红的 */
+    bool has_key = llm_has_key();
+    health_set(has_key, has_key ? NULL : HEALTH_NO_KEY);
     return ESP_OK;
 }
 
@@ -461,14 +517,22 @@ esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
     char key[160];
     if (llm_get_key(key, sizeof(key)) != ESP_OK) {
         set_err(err_msg, err_len, "还没配置 API Key，去「设置 → 模型配置」里填一个");
+        health_set(false, HEALTH_NO_KEY);
         return ESP_ERR_INVALID_STATE;
     }
     char url[ENDPOINT_MAX];
     char model[MODEL_MAX];
     llm_get_endpoint(url, sizeof(url), model, sizeof(model));
 
-    return chat_stream_with(key, url, model, messages, count, on_delta, ctx,
-                            err_msg, err_len, 2048, CONFIG_AGENT_LLM_TIMEOUT_MS);
+    esp_err_t ret = chat_stream_with(key, url, model, messages, count, on_delta, ctx,
+                                     err_msg, err_len, 2048, CONFIG_AGENT_LLM_TIMEOUT_MS);
+    /* 状态灯跟着最近一次调用走：这次通了就绿，这次报错就红并记下原因 */
+    if (ret == ESP_OK) {
+        health_set(true, NULL);
+    } else {
+        health_set(false, (err_msg != NULL && err_msg[0] != '\0') ? err_msg : "模型调用失败");
+    }
+    return ret;
 }
 
 /* ---------------------------------------------------------------- 连通性测试 */
@@ -517,6 +581,7 @@ esp_err_t llm_test(const char *key, const char *url, const char *model,
     if (key == NULL || key[0] == '\0') {
         if (llm_get_key(key_buf, sizeof(key_buf)) != ESP_OK) {
             set_err(err_msg, err_len, "还没配置 API Key");
+            health_set(false, HEALTH_NO_KEY);
             return ESP_ERR_INVALID_STATE;
         }
         key = key_buf;
@@ -524,12 +589,25 @@ esp_err_t llm_test(const char *key, const char *url, const char *model,
 
     char url_buf[ENDPOINT_MAX];
     char model_buf[MODEL_MAX];
+    llm_get_endpoint(url_buf, sizeof(url_buf), model_buf, sizeof(model_buf));
+
+    /* 记下「测的是不是设备里存的那套」——
+       只有是的时候才该动状态灯：拿一把还没保存的新 Key 来试，
+       不该把已保存配置的灯带红。 */
+    bool same_as_stored = (key == key_buf);
+    if (!same_as_stored) {
+        char stored[160];
+        same_as_stored = (llm_get_key(stored, sizeof(stored)) == ESP_OK) &&
+                         (strcmp(stored, key) == 0);
+    }
+    same_as_stored = same_as_stored &&
+                     (url == NULL || url[0] == '\0' || strcmp(url, url_buf) == 0) &&
+                     (model == NULL || model[0] == '\0' || strcmp(model, model_buf) == 0);
+
     if (url == NULL || url[0] == '\0') {
-        llm_get_endpoint(url_buf, sizeof(url_buf), model_buf, sizeof(model_buf));
         url = url_buf;
     }
     if (model == NULL || model[0] == '\0') {
-        llm_get_endpoint(url_buf, sizeof(url_buf), model_buf, sizeof(model_buf));
         model = model_buf;
     }
 
@@ -540,14 +618,17 @@ esp_err_t llm_test(const char *key, const char *url, const char *model,
     esp_err_t err = chat_stream_with(key, url, model, &msg, 1, on_collect, &c,
                                       err_msg, err_len, TEST_MAX_TOKENS, TEST_TIMEOUT_MS);
     if (err != ESP_OK) {
+        health_after_test(same_as_stored, err_msg);
         return err;
     }
     if (buf[0] == '\0') {
         set_err(err_msg, err_len, "模型连上了，但没回话");
+        health_after_test(same_as_stored, err_msg);
         return ESP_FAIL;
     }
     if (reply != NULL && reply_len > 0) {
         snprintf(reply, reply_len, "%s", buf);
     }
+    health_after_test(same_as_stored, NULL);
     return ESP_OK;
 }

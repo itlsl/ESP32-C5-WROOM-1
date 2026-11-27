@@ -115,11 +115,13 @@
   <!-- 3 任务 -->
   <section class="view" data-view="task" hidden>
     <div class="hero hero-coral">
-      <div class="hero-title">暂无任务</div>
+      <div class="hero-title" id="taskHeroTitle">暂无任务</div>
+      <div class="hero-net" id="taskHeroNote">在会话里跟智能体说，它会替你记下</div>
     </div>
 
-    <button class="btn btn-primary" id="newTaskBtn" disabled>新建任务</button>
-    <p class="note">任务功能待接入。</p>
+    <div class="task-list" id="taskList"></div>
+
+    <p class="note">任务在会话里创建：跟智能体说「半小时后把灯关掉」就行。</p>
   </section>
 
   <!-- 设置 -->

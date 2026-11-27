@@ -23,6 +23,7 @@
 #include "net.h"
 #include "relay.h"
 #include "sensor.h"
+#include "taskmgr.h"
 #include "ui.h"
 #include "web.h"
 
@@ -378,6 +379,13 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(500));
     ESP_ERROR_CHECK(net_init());
     ESP_ERROR_CHECK(net_start());
+
+    /* 任务模块：定时/条件/流程三类任务 + 调度器。
+     * 放在 net_init 之后 —— 任务表存在 NVS 里，NVS 要先初始化好。
+     * 时间源由 net 的 SNTP 提供（没校过时 net_time_now() 返回 -1，
+     * 那时定时任务建不了，条件任务不受影响）。 */
+    ESP_ERROR_CHECK(task_init());
+    task_set_now_cb(net_time_now);
 
     /* 智能体：模型客户端 + 会话编排。
      * 放在 net_init 之后 —— API Key 存在 NVS 里，NVS 要先初始化好。

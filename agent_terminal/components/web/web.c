@@ -10,10 +10,12 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "agent.h"
 #include "app.h"
 #include "bsp.h"
+#include "cJSON.h"
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -22,6 +24,7 @@
 #include "relay.h"
 #include "sdkconfig.h"
 #include "sensor.h"
+#include "taskmgr.h"
 
 static const char *TAG = "web";
 
@@ -466,6 +469,150 @@ static esp_err_t relay_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
+/* ---------------------------------------------------------------- 任务 */
+
+/** 把 epoch 秒格式化成「11-27 22:00」（本地时区）。 */
+static void format_due(int64_t epoch, char *out, size_t len)
+{
+    out[0] = '\0';
+    if (epoch <= 0) {
+        return;
+    }
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    if (localtime_r(&t, &tmv) == NULL) {
+        return;
+    }
+    strftime(out, len, "%m-%d %H:%M", &tmv);
+}
+
+/**
+ * 任务列表。
+ *
+ * 一次只搬一条任务：httpd 的任务栈只有 6144 字节，
+ * 32 条一起搬（7.4KB）会直接爆栈。
+ */
+static esp_err_t tasks_get(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "组装失败");
+        return ESP_FAIL;
+    }
+    cJSON *arr = cJSON_AddArrayToObject(root, "tasks");
+    int n = task_count();
+    cJSON_AddNumberToObject(root, "count", n);
+    cJSON_AddBoolToObject(root, "time_valid", net_time_valid());
+
+    task_t t;
+    for (int i = 0; i < n; i++) {
+        if (task_get_at(i, &t) != ESP_OK) {
+            continue;
+        }
+        cJSON *item = cJSON_CreateObject();
+        cJSON_AddNumberToObject(item, "id", t.id);
+        cJSON_AddStringToObject(item, "type", task_type_name(t.type));
+        cJSON_AddStringToObject(item, "title", t.title);
+        cJSON_AddStringToObject(item, "state", task_state_name(t.state));
+        cJSON_AddStringToObject(item, "source", t.source);
+        cJSON_AddStringToObject(item, "act", task_act_name(t.action.act));
+        cJSON_AddStringToObject(item, "act_kind", task_act_kind(t.action.act));
+        cJSON_AddNumberToObject(item, "ch", t.action.relay_ch);
+        cJSON_AddBoolToObject(item, "on", t.action.relay_on);
+        cJSON_AddNumberToObject(item, "duty", t.action.duty);
+        cJSON_AddNumberToObject(item, "temp", t.cond_temp);
+        cJSON_AddBoolToObject(item, "above", t.cond_above != 0);
+        cJSON_AddNumberToObject(item, "hold_min", t.cond_hold_sec / 60);
+        cJSON_AddNumberToObject(item, "period_min", t.period_sec / 60);
+        cJSON_AddNumberToObject(item, "steps", t.step_count);
+        char due[24] = "";
+        if (t.type == TASK_TYPE_TIMER) {
+            format_due(t.due_at, due, sizeof(due));
+        }
+        cJSON_AddStringToObject(item, "due", due);
+        cJSON_AddItemToArray(arr, item);
+    }
+
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (json == NULL) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "组装失败");
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t ret = httpd_resp_sendstr(req, json);
+    free(json);
+    return ret;
+}
+
+/** 从请求体里取任务编号。 */
+static bool task_id_from_body(httpd_req_t *req, uint32_t *out_id)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "请求体无效");
+        return false;
+    }
+    char id_s[16];
+    if (!form_get(body, "id", id_s, sizeof(id_s))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "缺少 id");
+        return false;
+    }
+    uint32_t id = (uint32_t)strtoul(id_s, NULL, 10);
+    if (id == 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "id 不合法");
+        return false;
+    }
+    *out_id = id;
+    return true;
+}
+
+/** 删掉一条任务。 */
+static esp_err_t task_delete_post(httpd_req_t *req)
+{
+    uint32_t id = 0;
+    if (!task_id_from_body(req, &id)) {
+        return ESP_FAIL;
+    }
+    if (task_delete(id) != ESP_OK) {
+        httpd_resp_set_status(req, "404 Not Found");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"没有这条任务\"}");
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+/** 暂停 / 恢复一条任务。 */
+static esp_err_t task_pause_post(httpd_req_t *req)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "请求体无效");
+        return ESP_FAIL;
+    }
+    char id_s[16];
+    char paused_s[8];
+    if (!form_get(body, "id", id_s, sizeof(id_s))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "缺少 id");
+        return ESP_FAIL;
+    }
+    form_get(body, "paused", paused_s, sizeof(paused_s));
+    uint32_t id = (uint32_t)strtoul(id_s, NULL, 10);
+    if (id == 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "id 不合法");
+        return ESP_FAIL;
+    }
+    bool paused = (paused_s[0] == '1');
+    if (task_set_paused(id, paused) != ESP_OK) {
+        httpd_resp_set_status(req, "404 Not Found");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"这条任务没法暂停\"}");
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
 /* ---------------------------------------------------------------- 智能体 */
 
 /** 聊天脚本与样式。 */
@@ -731,6 +878,9 @@ static const httpd_uri_t s_routes[] = {
     {.uri = "/wifi/disconnect", .method = HTTP_POST, .handler = wifi_disconnect_post},
     {.uri = "/api/relay", .method = HTTP_POST, .handler = relay_post},
     {.uri = "/api/backlight", .method = HTTP_POST, .handler = backlight_post},
+    {.uri = "/api/tasks", .method = HTTP_GET, .handler = tasks_get},
+    {.uri = "/api/task/delete", .method = HTTP_POST, .handler = task_delete_post},
+    {.uri = "/api/task/pause", .method = HTTP_POST, .handler = task_pause_post},
     {.uri = "/*", .method = HTTP_GET, .handler = captive_redirect},
     {.uri = "/*", .method = HTTP_HEAD, .handler = captive_redirect},
 };

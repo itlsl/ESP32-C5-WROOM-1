@@ -30,7 +30,17 @@ static const char *TAG = "ui";
 
 /* 分区缓冲：只申请一次，常驻，仪表盘页与小智页共用。
  * 一帧分 UI_DRAW_BAND_ROWS 行一带合成、一带一刷，不再需要 259KB 整帧缓冲。 */
-static uint16_t *s_band;
+/**
+ * 分区缓冲本体。
+ *
+ * ★ 放在静态区（BSS）而不是从堆上 malloc：
+ *   从堆上拿 28.8KB 会把堆切成两半，「最大连续块」随之变小 ——
+ *   而 TLS 握手需要**连续**的大块（mbedTLS 上下文 16.7KB + PSA 的密钥工作区），
+ *   拿不到就报 -0x7200（HW_ACCEL_FAILED），表现为「连不上模型服务」。
+ *   静态数组同样占内部 RAM，但不会在堆里切一刀。
+ */
+static uint16_t s_band_buf[UI_BAND_BYTES / sizeof(uint16_t)];
+static uint16_t *s_band = s_band_buf;
 
 /**
  * @brief 采集一屏要显示的状态。
@@ -149,18 +159,10 @@ esp_err_t ui_start(void)
      * 一帧 360×40×2 = 28800 字节，比原来的 259200 字节整帧缓冲省 230KB，
      * 留给 WiFi / 音频。申请一次后不再释放，避免 ESP-IDF 堆的碎片问题。
      */
-    s_band = heap_caps_malloc(UI_BAND_BYTES, MALLOC_CAP_INTERNAL);
-    if (s_band == NULL) {
-        ESP_LOGE(TAG, "分区缓冲申请失败（要 %u 字节），当前空闲 %u，最大连续块 %u",
-                 (unsigned)UI_BAND_BYTES, (unsigned)esp_get_free_heap_size(),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-        return ESP_ERR_NO_MEM;
-    }
 
     BaseType_t ret = xTaskCreate(ui_task, "ui", 4096, NULL, 5, NULL);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "UI 任务创建失败");
-        heap_caps_free(s_band);
         s_band = NULL;
         return ESP_ERR_NO_MEM;
     }

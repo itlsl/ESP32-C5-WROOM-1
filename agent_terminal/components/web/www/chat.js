@@ -107,6 +107,10 @@
     return out.join('');
   }
 
+  /* 上一次看到的回复全文：用来发现「会话之外」冒出来的新内容
+     （任务是在调度器里执行的，执行完会往回复缓冲里追加一行）。 */
+  let lastText = '';
+
   /* ------------------------------------------------------------ 气泡 */
 
   function log() {
@@ -194,6 +198,7 @@
         throw new Error('status ' + r.status);
       }
       const d = await r.json();
+      lastText = d.text || '';
       if (d.text) {
         /* 模型回复按 Markdown 渲染 —— 原样显示会是一屏的 ** 和 # */
         bubble.innerHTML = renderMarkdown(d.text);
@@ -224,6 +229,41 @@
     setSending(false);
     /* 问完了：向设备要一次真实状态，灯跟着这次问答的结果走 */
     refreshKeyState();
+  }
+
+  /**
+   * 空闲轮询：会话之外冒出来的新内容（任务执行完的通知）。
+   *
+   * 只在「不是在等模型回答」的时候跑 —— 那会儿 pollLoop 已经把回复画完了。
+   * 用全文比对而不是长度：会话重置后长度会变小，只比长度会重复显示。
+   */
+  async function idlePoll() {
+    if (polling) {
+      return;
+    }
+    try {
+      const r = await fetch('/api/chat/poll', { cache: 'no-store' });
+      if (!r.ok) {
+        return;
+      }
+      const d = await r.json();
+      const text = d.text || '';
+      if (text === lastText) {
+        return;
+      }
+      if (text.startsWith(lastText)) {
+        const add = text.slice(lastText.length);
+        lastText = text;
+        const el = addBubble('ai');
+        el.innerHTML = renderMarkdown(add);
+        scrollToEnd();
+      } else {
+        /* 不是接在后面的 —— 说明会话重置了，重记一次就行，不重复显示 */
+        lastText = text;
+      }
+    } catch (e) {
+      /* 板子掉线：静默，实时页那边会显示「无响应」 */
+    }
   }
 
   /* ------------------------------------------------------------ 输入框 */
@@ -440,7 +480,15 @@
       if (location.hash === '#session' || location.hash === '#llm') {
         refreshKeyState();
       }
+      if (location.hash === '#session') {
+        /* 进会话页先看一眼设备那边有没有待显示的内容（任务执行完的通知） */
+        lastText = '';
+        idlePoll();
+      }
     });
+
+    /* 空闲时每 3 秒看一眼：任务执行完的通知是这么冒出来的 */
+    setInterval(idlePoll, 3000);
 
     refreshKeyState();
   }

@@ -25,8 +25,25 @@
 | `set_relay` | `channel`（1 或 2）、`on`（true/false） | **拒绝**（钳到 1 等于「想说 3 号、开了 1 号」） |
 | `set_backlight` | `duty`（0~100） | **钳制**到边界（亮度超范围没有安全含义） |
 | `read_status` | 无 | — |
+| `create_task` | `kind`（timer/condition/flow）、`title`、`act`（relay/backlight/remind）、通道/亮度/延迟等 | 交给 [task](../task/README.md) 的 `task_check()` 判：继电器通道越界**拒绝**，亮度越界**钳制** |
+| `list_tasks` | 无 | — |
+| `delete_task` | `id` | — |
 
 判定不过 → 拒绝 + 把拒绝原因回填给模型，让它改口或告诉用户。
+
+### 任务类工具
+
+任务**只能由模型在会话里提议**（网页上没有「新建任务」按钮），由
+[task](../task/README.md) 落地执行。三个工具：
+
+| 工具 | 干什么 |
+|------|--------|
+| `create_task` | 建一条任务。`kind=timer` 给 `delay_min`（多少分钟后）或 `daily`（每天几点）；`kind=condition` 给 `temp`+`above`+`hold_min`；`kind=flow` 给 `steps` 数组（每步带 `act` 和 `wait`） |
+| `list_tasks` | 列出设备当前记着的所有任务（用户问「我有哪些定时任务」时用） |
+| `delete_task` | 删掉一条任务（用户要求删除时用） |
+
+**「定时执行」不是安全后门**：模型定的参数在**建任务时**就被判一遍，
+到点执行时设备端再判一遍（`run_action()` 里会复核继电器通道和亮度范围）。
 
 其余几道防线：
 
@@ -55,7 +72,8 @@ bool agent_ready(void);                      /* Key 配好了没 */
 `agent_reply_t.text` 上限 `AGENT_REPLY_MAX`（4096 字节），超了会被截断。
 
 页面上会看到工具执行记录（`⚡ 继电器 1 已吸合（通电）`）—— 那是设备端写的，
-不是模型编的。
+不是模型编的。任务到点执行时也会往会话里冒一条（`⚡ 任务「30分钟后关灯」：…`），
+那是设备端的调度任务写的，同样不是模型编的。
 
 ## 依赖
 

@@ -31,6 +31,7 @@
 #include "net.h"
 #include "relay.h"
 #include "sensor.h"
+#include "taskmgr.h"
 #include "tools.h"
 
 static const char *TAG = "agent";
@@ -118,7 +119,8 @@ static llm_tool_def_t s_tool_defs[TOOL_COUNT];
 #define TOOL_ACC_MAX 8
 #define TOOL_ACC_ID_MAX 48
 #define TOOL_ACC_NAME_MAX 16
-#define TOOL_ACC_ARGS_MAX 64
+#define TOOL_ACC_ARGS_MAX 192   /* 与 llm_sse 的 LLM_SSE_TOOL_ARGS_MAX 对齐：
+                                       建任务的参数本来就长（kind/title/act/ch/on/delay_min） */
 #define TOOL_ACC_RESULT_MAX 96
 
 static struct {
@@ -136,6 +138,14 @@ static llm_tool_result_t s_acc_view[TOOL_ACC_MAX];
 /** 工具调用的时间戳（环形），用来限流。 */
 static int64_t s_tool_hits[TOOL_RATE_PER_MIN];
 static int s_tool_hit_idx;
+
+/**
+ * 任务列表的描述文本。
+ *
+ * 静态缓冲而不是栈上的局部变量：会话任务的栈要留给 TLS 握手，
+ * 2KB 局部数组叠上去容易把它挤爆。
+ */
+static char s_task_desc[1024];
 
 /** 一轮里模型请求的工具及其执行结果。 */
 typedef struct {
@@ -281,7 +291,7 @@ static bool tool_rate_allow(void)
 }
 
 /** 执行一次判定通过的调用，结果写进 out（人话，给模型看的）。 */
-static void exec_tool(const tool_check_t *ck, char *out, size_t len)
+static void exec_tool(tool_check_t *ck, char *out, size_t len)
 {
     switch (ck->id) {
     case TOOL_SET_RELAY: {
@@ -320,6 +330,40 @@ static void exec_tool(const tool_check_t *ck, char *out, size_t len)
                  relay_get(RELAY_1) ? "开" : "关",
                  relay_get(RELAY_2) ? "开" : "关",
                  (unsigned)bsp_backlight_get_duty());
+        break;
+    }
+    case TOOL_CREATE_TASK: {
+        uint32_t id = 0;
+        esp_err_t err = task_add(&ck->task, &id);
+        if (err == ESP_OK) {
+            snprintf(out, len, "任务已建好：%s（编号 %u）", ck->task.title, (unsigned)id);
+        } else if (err == ESP_ERR_INVALID_STATE) {
+            snprintf(out, len, "失败：设备还没校准时间（没连过外网），定时任务建不了");
+        } else if (err == ESP_ERR_NO_MEM) {
+            snprintf(out, len, "失败：任务表满了（%d 条），先删掉几条再���", TASK_MAX);
+        } else {
+            snprintf(out, len, "失败：任务没建起来（%s）", esp_err_to_name(err));
+        }
+        break;
+    }
+    case TOOL_LIST_TASKS: {
+        int n = task_describe(s_task_desc, sizeof(s_task_desc));
+        if (n <= 0) {
+            snprintf(out, len, "现在一条任务都没有");
+        } else {
+            snprintf(out, len, "%d 条任务：%s", n, s_task_desc);
+        }
+        break;
+    }
+    case TOOL_DELETE_TASK: {
+        esp_err_t err = task_delete(ck->task_id);
+        if (err == ESP_OK) {
+            snprintf(out, len, "任务 %u 已删除", (unsigned)ck->task_id);
+        } else if (err == ESP_ERR_NOT_FOUND) {
+            snprintf(out, len, "失败：没有编号 %u 的任务", (unsigned)ck->task_id);
+        } else {
+            snprintf(out, len, "失败：删除任务出错（%s）", esp_err_to_name(err));
+        }
         break;
     }
     default:
@@ -413,6 +457,35 @@ static void replace_with_actions(size_t round_start, const tool_round_t *round)
             s_reply[s_reply_len] = '\0';
         }
     }
+    xSemaphoreGive(s_lock);
+}
+
+/**
+ * @brief 任务执行完的通知：写进回复缓冲和历史。
+ *
+ * 任务是在会话之外执行的（调度器干的），但用户和模型都该知道它生效了：
+ * 回复缓冲让网页看得到，历史让模型下一轮知道「你建的任务已经执行」。
+ */
+static void on_task_notify(const char *text, void *ctx)
+{
+    (void)ctx;
+    if (text == NULL || text[0] == '\0') {
+        return;
+    }
+    ESP_LOGI(TAG, "任务通知：%s", text);
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    size_t n = strlen(text);
+    if (s_reply_len + n + 2 < sizeof(s_reply)) {
+        if (s_reply_len > 0 && s_reply[s_reply_len - 1] != '\n') {
+            s_reply[s_reply_len++] = '\n';
+        }
+        memcpy(s_reply + s_reply_len, text, n);
+        s_reply_len += n;
+        s_reply[s_reply_len++] = '\n';
+        s_reply[s_reply_len] = '\0';
+    }
+    history_push("assistant", text);
     xSemaphoreGive(s_lock);
 }
 
@@ -624,6 +697,9 @@ esp_err_t agent_init(void)
     }
 
     tool_defs_build();
+
+    /* 任务执行完的通知回到会话里（任务是在会话之外执行的） */
+    task_set_notify_cb(on_task_notify, NULL);
 
     BaseType_t ret = xTaskCreate(chat_task, "chat_task", CHAT_TASK_STACK, NULL, 5, NULL);
     if (ret != pdPASS) {

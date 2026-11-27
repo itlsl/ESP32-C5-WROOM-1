@@ -5,8 +5,11 @@ MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议
 
 ## 职责
 
-- 校验服务端证书后发 HTTPS 请求到 MiniMax 国内站的**标准文本接口**
-  `POST https://api.minimax.cn/v1/text/chatcompletion_v2`。
+- 校验服务端证书后发 HTTPS 请求到 MiniMax 国内站的 **OpenAI 兼容接口**
+  `POST https://api.minimax.cn/v1/chat/completions`。
+  **不要用 `/v1/text/chatcompletion_v2`** —— 那是 MiniMax 的原生接口，
+  **不认 OpenAI 风格的 `tools` 字段**，带工具调用时直接被服务端拒
+  （错误码 2013「模型名或参数不合法」）。NVS 里存着老端点的话会自动升级。
   信任锚是**钉死**的中间 CA（`certs/minimax_ca.pem` = DNSPod 那张），
   不用 IDF 证书包 —— 原因见下面的踩坑记录。
   **每个端点一张 CA**（DeepSeek 用 `certs/deepseek_ca.pem` = TrustAsia），
@@ -119,7 +122,7 @@ components/llm/test/run_host_test.sh
 
 | 项 | 默认值 | 说明 |
 |---|---|---|
-| `CONFIG_AGENT_LLM_URL` | `https://api.minimax.cn/v1/text/chatcompletion_v2` | 标准文本接口。也支持 OpenAI 兼容格式 `/v1/chat/completions`；国际站换 `api.minimax.io` |
+| `CONFIG_AGENT_LLM_URL` | `https://api.minimax.cn/v1/chat/completions` | **OpenAI 兼容接口**。原生接口 `/v1/text/chatcompletion_v2` 不认 `tools` 字段，带工具调用会被拒（2013）；国际站换 `api.minimax.io` |
 | `CONFIG_AGENT_LLM_MODEL` | `MiniMax-M3.1-Flash` | 官方枚举只有 `MiniMax-M3.1-Flash` 与 `MiniMax-M3`。`M2.7` / `M2.5` / `Text-01` 已下线（404 / 2069） |
 | `CONFIG_AGENT_LLM_TIMEOUT_MS` | `45000` | 一次请求的最长时间。**不用超过 60000** —— MiniMax 的网关 60 秒会掐断挂住的请求，等更久也没结果 |
 
@@ -182,14 +185,23 @@ components/llm/test/run_host_test.sh
 - **换 OpenAI 兼容的服务时，端点要带完整路径**：DeepSeek 是
   `https://api.deepseek.com/v1/chat/completions`，只填 `https://api.deepseek.com`
   会 404（`Not Found`）。
-- **TLS 收缓冲不能太小。** 服务端的证书链是**一条** TLS 记录发过来的（>4KB）。
-  `CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN` 压到 4096 会报
-  `requesting more data than fits`；16384 又太吃堆。**8192 是实测能用的值**。
-- **堆要留给 TLS。** `mbedtls_ssl_setup()` 要 **16.7KB 连续内存**
-  （`sizeof(mbedtls_ssl_handshake_params)`）+ 两个收发缓冲。堆被切碎时
-  这个 calloc 会失败，表现为 `mbedtls_ssl_setup returned -0x008D`
+- **★ TLS 收缓冲不能太小。** 服务端的证书链是**一条** TLS 记录发过来的 ——
+  实测那条 Certificate 消息是 **4329 字节**（叶证书 + 中间 CA + 交叉签名的根）。
+  `CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN` 压到 4096 就装不下，握手直接报
+  **`MBEDTLS_ERR_SSL_INVALID_RECORD (-0x7200)`**（IDF 的 mbedtls Kconfig 里
+  明确写着「调小就会出现这个错误」）。现在用 **6144**（够放 4329 字节的链，
+  又有 1.8KB 余量），16384 太吃堆。
+  ⚠️ 余量有限：服务器换证书后链要是变长超过 6KB，又会报 -0x7200，
+  届时的修法是把这个值调回 8192/16384（代价是堆）。
+- **★ 堆要留给 TLS。** `mbedtls_ssl_setup()` 要**一整块连续内存**
+  （收缓冲 6144 + 发缓冲 2048 + 握手结构 ≈ 9KB）+ PSA 密钥库里的公钥。
+  堆被切碎时这个 calloc 会失败，表现为 `mbedtls_ssl_setup returned -0x008D`
   （BAD_INPUT_DATA，其实是分配失败，别被错误码骗了）。
-  板上现只剩 ~70KB 堆，音频诊断任务占掉 30 多 KB —— 加新功能前先看堆余量。
+  **加新功能前先看堆余量**：串口日志里 `net: WiFi 连上后：堆 x 字节，最大连续块 y 字节`
+  那行的 **y** 才是关键 —— TLS 要的是连续的一大块，总量够但切碎了照样失败。
+- **★ 请求体别占着堆进握手。** 握手发生在发 body 之前，body 留在堆上会把
+  「最大连续块」切碎。现在 body 拼好就挪进静态缓冲（`s_body_buf`），
+  堆上不留副本。
 - **模型名会悄悄过期。** `MiniMax-M2.7-highspeed` / `M2.7` / `M2.5` / `Text-01`
   都已经下线，用它们返回 404 `The model ... is no longer available. (2069)`。
   换新模型时先在 PC 上 curl 一遍确认。
@@ -223,17 +235,23 @@ components/llm/test/run_host_test.sh
   用 `xxd` 看 JSON 才看得见：`"model":"\x04"`）。
   两个字段必须各自独立解析；读到的配置值还要校验是不是可打印 ASCII，
   不像样就当没存、回落到默认值。
-- **★ MiniMax 的 `tool_calls` 是三段式发的，不是 OpenAI 那种真增量。**
-  实测同一个工具调用会来三条分片：
+- **★ 工具参数的分片有两种形态，两种都要认。**
+  MiniMax 原生端点是**三段式**（同一个工具调用来三条）：
   ```
   [{"id":"call_x","type":"function","function":{"name":"set_relay","arguments":""},"index":0}]
   [{"function":{"arguments":"{\"channel\":1,\"on\":true}"},"index":0}]
   [{"id":"call_x","type":"function","function":{"name":"set_relay","arguments":"{\"channel\":1,\"on\":true}"},"index":0}]
   ```
-  无脑累加 arguments 会拼成 `{"channel":1,"on":true}{"channel":1,"on":true}` ——
-  参数成了残缺 JSON，工具调用直接被拒。**判据是「拼起来是不是合法 JSON」**：
-  拼得起来就是真增量（OpenAI 那样），拼不起来就是新的一份完整内容、覆盖旧的。
-  ⚠️ 这里要用 `cJSON_ParseWithOpts(merged, NULL, 1)`（要求消费完整个串）——
+  而 **OpenAI 兼容端点发的是真增量**（`arguments` 一片一片往长，每片单独看
+  都不是完整 JSON）。判据：
+  1. 拼起来（`已攒 + 新片`）是合法 JSON → 增量，接着往后接；
+  2. 拼不起来 → 看**新片自己**是不是合法 JSON：
+     - 合法 **且以 `{` 开头** → 它是新的一份完整内容，覆盖掉前面的；
+     - 否则 → 它是没拼完的增量片段，接着往后接。
+  ⚠️ 第 2 条的「以 `{` 开头」不能省：增量分片正好是 `1`、`true`、`"x"` 这种的时候
+  **也是合法 JSON**，会被误当成完整的一份，把前面攒的全覆盖掉
+  （真踩过：标题「1分钟后关灯」里的 `1` 正好被切成独立一片，参数只剩 `1}`）。
+  ⚠️ 判定要用 `cJSON_ParseWithOpts(merged, NULL, 1)`（要求消费完整个串）——
   普通 `cJSON_Parse` 会忽略尾部垃圾，`{}{}` 也能解析成功，判断就失效了。
 - **★ 发送缓冲要装得下整个请求体。** `buffer_size_tx` 原来给的是 2048，
   加上 tools 定义后请求体有 1.8KB，加上回填的 tool 消息能到 1.9KB —— 顶满了。
@@ -248,8 +266,22 @@ components/llm/test/run_host_test.sh
   就分配不出来，握手失败（页面显示「连不上模型服务」）。
   所以**每个端点只钉一张 CA**，按端点选、只装一张（`load_ca_for_endpoint`）。
 
+- **★ 工具 schema 是手写的 JSON，多打一个括号整个请求就废。**
+  服务端只会回一句「`invalid params, "Syntax error at index 2119"`」，
+  从这句话根本看不出是哪张 schema 坏了（实测 create_task 的 `steps` 那段多打了
+  两个 `}`）。两道防线：
+  1. `build_tools_json()` 拼完自己用 cJSON 验一遍，不合法就把工具整体丢掉
+     （至少还能正常聊天）；
+  2. `components/agent/test/` 的主机端单元测试会逐个解析每张 schema。
+- **★ 原生端点带工具调用会被拒（2013）。**
+  `/v1/text/chatcompletion_v2` 是 MiniMax 的原生接口，只认它自己那套参数，
+  收到 OpenAI 风格的 `tools` 字段直接回 **2013「模型名或参数不合法」** ——
+  报错文案完全指错方向（会让人去查模型名）。**要用工具就必须走
+  `/v1/chat/completions`**。NVS 里存着老端点时 `llm_get_endpoint()` 会自动
+  升级并改写 NVS。
+
 ## 已知限制
 
-- 只支持国内站/国际站的 OpenAI 兼容端点。
-- 不支持多模态、不支持工具调用、不支持取消请求。
+- 只支持 OpenAI 兼容端点（国内站 / 国际站）。
+- **支持工具调用**（`llm_chat_stream_tools`）；不支持多模态、不支持取消请求。
 - 不做响应缓存：同一个问题问两次会真的问两次模型。

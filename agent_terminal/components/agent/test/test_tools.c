@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "tools.h"
+#include "cJSON.h"
 
 static int g_failures;
 
@@ -174,6 +175,20 @@ static void test_tool_defs(void)
         }
     }
     CHECK(tool_def((tool_id_t)TOOL_COUNT) == NULL, "越界编号应该返回 NULL");
+
+    /* schema 必须是合法 JSON —— 手写的 schema 多打一个括号，服务端只会回一句
+       「index N 处语法错」，根本看不出是哪张表坏了（真踩过）。 */
+    for (int i = 0; i < TOOL_COUNT; i++) {
+        const tool_def_t *def = tool_def((tool_id_t)i);
+        if (def == NULL) {
+            continue;
+        }
+        cJSON *schema = cJSON_Parse(def->parameters);
+        CHECK(schema != NULL, "工具 %s 的 schema 不是合法 JSON", def->name);
+        if (schema != NULL) {
+            cJSON_Delete(schema);
+        }
+    }
 }
 
 static void test_sanitize_text(void)
@@ -208,6 +223,106 @@ static void test_sanitize_text(void)
     CHECK(out[0] == '\0', "空输入应该得到空串");
 }
 
+static void test_task_tools(void)
+{
+    printf("任务工具\n");
+    tool_check_t ck;
+
+    /* 合法定时任务 */
+    tool_check("create_task",
+               "{\"kind\":\"timer\",\"title\":\"半小时后关灯\",\"act\":\"relay\","
+               "\"ch\":1,\"on\":false,\"delay_min\":30}",
+               &ck);
+    CHECK(ck.accepted, "合法的定时任务应该放行：%s", ck.reason);
+    CHECK(ck.task.type == TASK_TYPE_TIMER, "类型不对");
+    CHECK(ck.task.delay_minutes == 30, "延迟不对，实际 %d", (int)ck.task.delay_minutes);
+    CHECK(ck.task.act.relay_ch == 1, "通道不对");
+    CHECK(ck.task.daily_hour == -1, "daily 应该默认 -1，实际 %d", (int)ck.task.daily_hour);
+
+    /* 通道越界：拒绝，不钳制 */
+    tool_check("create_task",
+               "{\"kind\":\"timer\",\"title\":\"x\",\"act\":\"relay\",\"ch\":3,"
+               "\"on\":true,\"delay_min\":30}",
+               &ck);
+    CHECK(!ck.accepted, "通道 3 必须拒绝");
+
+    /* 不认识的 kind */
+    tool_check("create_task",
+               "{\"kind\":\"whatever\",\"title\":\"x\",\"act\":\"relay\",\"ch\":1,"
+               "\"on\":true,\"delay_min\":30}",
+               &ck);
+    CHECK(!ck.accepted, "不认识的 kind 应该拒绝");
+
+    /* 不认识的 act */
+    tool_check("create_task",
+               "{\"kind\":\"timer\",\"title\":\"x\",\"act\":\"launch_rocket\","
+               "\"delay_min\":30}",
+               &ck);
+    CHECK(!ck.accepted, "不认识的 act 应该拒绝");
+
+    /* 每天几点 */
+    tool_check("create_task",
+               "{\"kind\":\"timer\",\"title\":\"每天十点关灯\",\"act\":\"relay\","
+               "\"ch\":2,\"on\":true,\"daily\":\"22:00\"}",
+               &ck);
+    CHECK(ck.accepted, "每天几点应该放行：%s", ck.reason);
+    CHECK(ck.task.daily_hour == 22 && ck.task.daily_min == 0, "每天几点解析错：%d:%d",
+          (int)ck.task.daily_hour, (int)ck.task.daily_min);
+
+    /* daily 格式不对 */
+    tool_check("create_task",
+               "{\"kind\":\"timer\",\"title\":\"x\",\"act\":\"relay\",\"ch\":2,"
+               "\"on\":true,\"daily\":\"晚上十点\"}",
+               &ck);
+    CHECK(!ck.accepted, "daily 格式不对应该拒绝");
+
+    /* 延时和每天几点同时给 */
+    tool_check("create_task",
+               "{\"kind\":\"timer\",\"title\":\"x\",\"act\":\"relay\",\"ch\":2,"
+               "\"on\":true,\"delay_min\":30,\"daily\":\"22:00\"}",
+               &ck);
+    CHECK(!ck.accepted, "同时给延迟和每天几点应该拒绝");
+
+    /* 条件任务 */
+    tool_check("create_task",
+               "{\"kind\":\"condition\",\"title\":\"太热就开风扇\",\"act\":\"relay\","
+               "\"ch\":2,\"on\":true,\"temp\":30,\"above\":true,\"hold_min\":2}",
+               &ck);
+    CHECK(ck.accepted, "条件任务应该放行：%s", ck.reason);
+    CHECK(ck.task.cond_temp == 30.0f, "阈值不对");
+    CHECK(ck.task.cond_above == 1, "方向不对");
+
+    /* 流程任务 */
+    tool_check("create_task",
+               "{\"kind\":\"flow\",\"title\":\"开灯再关\",\"steps\":["
+               "{\"act\":\"relay\",\"ch\":1,\"on\":true,\"wait\":0},"
+               "{\"act\":\"relay\",\"ch\":1,\"on\":false,\"wait\":300}]}",
+               &ck);
+    CHECK(ck.accepted, "流程任务应该放行：%s", ck.reason);
+    CHECK(ck.task.step_count == 2, "步数不对，实际 %d", (int)ck.task.step_count);
+    CHECK(ck.task.steps[1].wait_sec == 300, "第二步的等待时间不对");
+
+    /* 步骤里的非法通道 */
+    tool_check("create_task",
+               "{\"kind\":\"flow\",\"title\":\"x\",\"steps\":["
+               "{\"act\":\"relay\",\"ch\":9,\"on\":true}]}",
+               &ck);
+    CHECK(!ck.accepted, "步骤里的非法通道应该拒绝");
+
+    /* list_tasks */
+    tool_check("list_tasks", "{}", &ck);
+    CHECK(ck.accepted, "list_tasks 应该放行");
+
+    /* delete_task */
+    tool_check("delete_task", "{\"id\":3}", &ck);
+    CHECK(ck.accepted, "delete_task 应该放行：%s", ck.reason);
+    CHECK(ck.task_id == 3, "任务编号不对，实际 %u", (unsigned)ck.task_id);
+    tool_check("delete_task", "{\"id\":0}", &ck);
+    CHECK(!ck.accepted, "id=0 应该拒绝");
+    tool_check("delete_task", "{}", &ck);
+    CHECK(!ck.accepted, "缺 id 应该拒绝");
+}
+
 int main(void)
 {
     printf("== 工具判定层 主机端单元测试 ==\n");
@@ -219,6 +334,7 @@ int main(void)
     test_bad_args();
     test_tool_defs();
     test_sanitize_text();
+    test_task_tools();
 
     if (g_failures == 0) {
         printf("全部通过\n");

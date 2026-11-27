@@ -44,7 +44,13 @@ class El {
   appendChild(c) { this.children.push(c); return c; }
   remove() { this.removed = true; }
   addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
-  click() { (this.listeners['click'] || []).forEach((f) => f()); }
+  click() { (this.listeners['click'] || []).forEach((f) => f({ target: this })); }
+  /* 事件委托要用 closest —— 桩只认 .task-btn 这一种简单选择器 */
+  closest(sel) {
+    const cls = (this.className || '').split(' ');
+    if (sel === '.task-btn' && cls.includes('task-btn')) { return this; }
+    return null;
+  }
   submit() { (this.listeners['submit'] || []).forEach((f) => f({ preventDefault() {} })); }
 }
 
@@ -87,7 +93,7 @@ const segEls = {};
 ['pageTitle', 'backBtn', 'settingsBtn', 'llmTestBtn', 'tabbar', 'netWifi', 'tempValue',
  'heroState', 'settingsSsid', 'blSlider', 'blValue', 'modelLed',
  'tempChart', 'tempMin', 'tempMax', 'wifiMsg', 'scanBtn', 'scanState', 'apList',
- 'toWifiBtn', 'toLlmBtn'].forEach((id) => {
+ 'toWifiBtn', 'toLlmBtn', 'taskList', 'taskHeroTitle'].forEach((id) => {
   ids[id] = new El('div');
 });
 ids.blSlider.max = '30';
@@ -119,7 +125,34 @@ const history = {
 /* ---------------- fetch 桩 ---------------- */
 /* 设备报的健康状态：测试里可以把它翻成「模型有问题」 */
 let llmOk = true;
-function fetchStub(url) {
+/* 任务标题：测试里换成带标签的字符串，验它有没有被转义 */
+let taskTitle = '每天22点关灯';
+/* 最近一次写请求，测试用来验「点删除真的发了请求」 */
+let lastPost = null;
+function fetchStub(url, opts) {
+  if (opts && opts.method === 'POST') {
+    lastPost = url + ' ' + (opts.body || '');
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) });
+  }
+  if (url === '/api/tasks') {
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({
+        count: 2,
+        time_valid: true,
+        tasks: [
+          { id: 1, type: '定时', title: taskTitle, state: '待执行',
+            source: '每天晚上十点把灯关掉', act: '开关继电器', act_kind: 'relay', ch: 2, on: true,
+            duty: 0, temp: 0, above: false, hold_min: 0, period_min: 1440,
+            steps: 0, due: '11-27 22:00' },
+          { id: 2, type: '条件', title: '太热就开风扇', state: '已暂停',
+            source: '温度超过30度就开风扇', act: '开关继电器', act_kind: 'relay', ch: 1, on: true,
+            duty: 0, temp: 30, above: true, hold_min: 2, period_min: 0,
+            steps: 0, due: '' },
+        ],
+      }),
+    });
+  }
   if (url === '/api/status') {
     return Promise.resolve({
       ok: true,
@@ -231,6 +264,36 @@ CHECK(currentView() === 'task', '切过 Tab 再进设置，返回应回任务页
   CHECK(!ids.modelLed.classList.contains('is-ok'), '转红之后不该还留着绿的样式');
   CHECK(ids.modelLed.title === '余额不足 (1008)',
         '红灯要带上原因，实际「' + ids.modelLed.title + '」');
+
+  console.log('任务页：');
+  tabEls.task.click();
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(ids.taskHeroTitle.textContent === '2 条任务',
+        '任务数应显示在身份卡标题上，实际「' + ids.taskHeroTitle.textContent + '」');
+  CHECK(ids.taskList.innerHTML.includes('每天22点关灯'), '任务标题应出现在列表里');
+  CHECK(ids.taskList.innerHTML.includes('继电器 2 通电'),
+        '任务动作要拼成人话，实际「' + ids.taskList.innerHTML + '」');
+  CHECK(ids.taskList.innerHTML.includes('温度高于 30℃ 持续 2 分钟'),
+        '条件任务的条件要拼成人话');
+  CHECK(ids.taskList.innerHTML.includes('每天一次'), '周期任务要说清多久一次');
+
+  /* 标题是模型写的 → 不可信输入，必须转义后再拼进 HTML */
+  taskTitle = '<img src=x onerror=alert(1)>';
+  await sandbox.refreshTasks();
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(!ids.taskList.innerHTML.includes('<img'),
+        '任务标题里的标签必须被转义，实际「' + ids.taskList.innerHTML + '」');
+  CHECK(ids.taskList.innerHTML.includes('&lt;img'), '标签应转义成实体');
+
+  /* 点删除 → 真的发 /api/task/delete */
+  const delBtn = new El('button');
+  delBtn.className = 'task-btn task-btn-danger';
+  delBtn.dataset.op = 'del';
+  delBtn.dataset.id = '1';
+  await ids.taskList.listeners['click'][0]({ target: delBtn });
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(lastPost && lastPost.indexOf('/api/task/delete') === 0,
+        '点删除要调 /api/task/delete，实际「' + lastPost + '」');
 
   console.log(failures === 0 ? '\n全部通过' : '\n失败 ' + failures + ' 项');
   process.exit(failures === 0 ? 0 : 1);

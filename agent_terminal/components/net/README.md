@@ -14,6 +14,10 @@
 - **用户主动断开**：断开后清掉 NVS 里的凭据并打「不要自动连」的标记，
   设备保持离线，直到重新配网。
 - captive DNS：所有域名查询都解析成热点 IP，配合 web 的 302 做强制门户。
+- **校时**：连上外网后请求一次 `CONFIG_AGENT_TIME_URL`，从响应头的 `Date` 字段
+  取服务器时间（HTTP 头里的日期就是 GMT），校好之后系统时间才准。
+  **时间准不准直接决定模型能不能连上** —— 服务器证书的生效期是拿本机时间比对的，
+  时间不对 → 证书判「尚未生效」→ 握手失败。
 - 给 `ui` 提供联网状态与 STA IP，给 `web` 提供状态、IP、配网提交接口。
 
 ## 可访问地址与扫描
@@ -27,6 +31,8 @@
 ## 对外接口
 
 ```c
+bool net_time_valid(void);      /* 校过时间了没 */
+int64_t net_time_now(void);     /* 墙钟（epoch 秒）；没校过时返回 -1 */
 esp_err_t net_init(void);       /* NVS + lwIP + WiFi APSTA + AP 固定 IP + captive DNS */
 esp_err_t net_start(void);      /* 用当前凭据连外部 WiFi */
 esp_err_t net_stop(void);
@@ -55,6 +61,7 @@ esp_err_t net_send(const uint8_t *data, size_t len);  /* 传输层待接 */
 | `AGENT_AP_SSID` | `agent_terminal` | 配网热点名称 |
 | `AGENT_AP_PASSWORD` | 空 | 留空 = 开放热点；填则至少 8 位 |
 | `AGENT_AP_IP` | `10.10.10.10` | 热点固定 IP |
+| `AGENT_TIME_URL` | `http://www.baidu.com/` | 校时用的 HTTP 地址（取响应里的 `Date` 头）。企业网络挡了百度就换成自己内网能访问的地址 |
 
 ## 关键实现约定
 
@@ -108,6 +115,17 @@ esp_err_t net_send(const uint8_t *data, size_t len);  /* 传输层待接 */
   所以自动连接用独立的 bool 选项 `AGENT_WIFI_AUTO_CONNECT` 控制。
 - **`esp_wifi_set_config` 的 SSID 字段是 32 字节定长**，用 `snprintf` 写会触发
   `-Werror=format-truncation`；改用 `memcpy` + 显式长度截断。
+- **★ 校时别用 SNTP，用 HTTP 的 `Date` 头。** `esp_netif_sntp` 会常驻一个 UDP
+  收包任务 + socket（**约 24KB 堆**），而堆一紧 mbedTLS 的握手就握不上
+  （要一整块十几 KB 连续内存）—— 表现是「连不上模型服务」，网络其实好好的。
+  改成「联网后请求一次 `CONFIG_AGENT_TIME_URL`，从响应头 `Date` 取时间」，
+  请求发完就释放，常驻开销接近 0。
+  ⚠️ 取 `Date` 头要用 `esp_http_client_get_response_header()` ——
+  `esp_http_client_get_header()` 读的是**请求**头，读不到。
+- **★ 校时之前模型一定连不上。** 服务端证书的生效期是拿本机时间比对的，
+  时间停在 1970 年 → 证书判「尚未生效」→ 握手失败，报的是
+  `MBEDTLS_ERR_X509_CERT_VERIFY_FAILED (-0x2700)`，跟证书本身没关系。
+  所以「连不上模型」要按顺序排查：**校时 → 堆 → 端点**。
 
 ## 待办
 

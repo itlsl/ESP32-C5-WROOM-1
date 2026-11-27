@@ -24,7 +24,7 @@ typedef struct {
 } ui_state_t;
 
 /** 分区合成一次刷多少行（40 行 = 28,800 字节）。 */
-#define UI_DRAW_BAND_ROWS 40
+#define UI_DRAW_BAND_ROWS 20
 
 /**
  * @brief 把仪表盘的第 y0 行起、rows 行合成进一块带缓冲。

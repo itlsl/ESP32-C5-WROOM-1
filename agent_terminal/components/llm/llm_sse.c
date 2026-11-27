@@ -117,9 +117,13 @@ static void accumulate_tool(llm_sse_t *p, cJSON *tc)
         } else {
             /* 分不清「完整的一份」还是「真增量」时，用「拼起来是不是合法 JSON」判断：
                拼得起来 → 是增量（OpenAI 那样），接在后面；
-               拼不起来 → 是新的一份完整内容，覆盖掉前面的占位。
-               MiniMax 走的是后者：它会把同一个工具调用发成三条分片
-               （arguments 空 → arguments 完整 → 整条再来一遍）。 */
+               拼不起来 → 还要再看这一片**自己**是不是合法 JSON：
+                 · 自己合法 → 它是新的一份完整内容，覆盖掉前面的（MiniMax 三段式：
+                   arguments 空 → 完整 → 整条再来一遍）；
+                 · 自己也不合法 → 它是还没拼完的增量片段，接着往后接
+                   （OpenAI 兼容接口的流式分片，每一片单独看都不是完整 JSON）。
+               少了后一条，OpenAI 兼容接口的增量会被一片片覆盖掉，
+               最后只剩最后一片（比如一个 "}"），参数直接报废。 */
             char merged[LLM_SSE_TOOL_ARGS_MAX * 2];
             snprintf(merged, sizeof(merged), "%s%s", t->args, a);
             /* 注意用 ParseWithOpts 且要求「必须消费完整个串」——
@@ -136,12 +140,29 @@ static void accumulate_tool(llm_sse_t *p, cJSON *tc)
                     p->tool_overflow = true;
                 }
             } else {
-                size_t len = strlen(a);
-                if (len >= sizeof(t->args)) {
-                    t->overflow = true;
-                    p->tool_overflow = true;
+                /* 「这一片自己就是完整的一份」—— 判据不能只看「能不能解析」：
+                   增量分片正好是 "1"、"true"、"\"x\"" 这种的时候**也是合法 JSON**，
+                   会被误当成完整的一份而把前面攒的全覆盖掉（真踩过：标题里的
+                   "1分钟" 正好被切成独立一片，参数只剩 "1}"）。
+                   工具参数完整的时候一定是个对象，所以再要求它以 '{' 开头。 */
+                cJSON *single = (a[0] == '{') ? cJSON_ParseWithOpts(a, NULL, 1) : NULL;
+                if (single != NULL) {
+                    cJSON_Delete(single);
+                    size_t len = strlen(a);
+                    if (len >= sizeof(t->args)) {
+                        t->overflow = true;
+                        p->tool_overflow = true;
+                    }
+                    copy_bounded(t->args, sizeof(t->args), a);
+                } else {
+                    /* 增量片段，接着接 */
+                    bool ovf = false;
+                    append_bounded(t->args, sizeof(t->args), a, &ovf);
+                    if (ovf) {
+                        t->overflow = true;
+                        p->tool_overflow = true;
+                    }
                 }
-                copy_bounded(t->args, sizeof(t->args), a);
             }
         }
     }

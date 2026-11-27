@@ -45,6 +45,9 @@
   --success-text: #0f7d52;
   --danger: #b33f3f;
 
+  /* 代码块的浅底 */
+  --code-bg: rgba(0, 0, 0, 0.06);
+
   /* 模型状态灯（要压在彩色卡片上，所以比 success-text / danger 更亮） */
   --led-ok: #3ecf8e;
   --led-bad: #ff6b6b;
@@ -796,6 +799,78 @@ input:focus-visible {
   color: var(--on-primary);
   font-weight: 600;
 }
+
+/* ------------------------------------------------------------ 任务 */
+
+.task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-xl);
+  padding: 16px;
+}
+
+.task-main { flex: 1; min-width: 0; }
+
+.task-title { font-size: 15px; font-weight: 600; color: var(--ink); }
+
+.task-meta { margin-top: 4px; font-size: 13px; color: var(--slate); }
+
+.task-sub { margin-top: 2px; font-size: 12px; color: var(--stone); }
+
+/* 来源那行可能很长，挤成一行加省略号 */
+.task-src {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--stone);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-ops {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: none;
+}
+
+/* 任务操作按钮：名字里带 btn —— 药丸圆角只给控件用。 */
+.task-btn {
+  display: inline-block;
+  width: auto;
+  height: auto;
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
+  color: var(--charcoal);
+  border-radius: var(--r-full);
+  font-size: 12px;
+  line-height: 1;
+  padding: 8px 12px;
+  min-height: 30px;
+  cursor: pointer;
+}
+
+/* 禁用态要走三个通道：底色、字色、指针 */
+.task-btn:disabled {
+  background: var(--surface-soft);
+  color: var(--stone);
+  border-color: var(--hairline-soft);
+  cursor: not-allowed;
+}
+
+.task-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+.task-btn-danger { color: var(--danger); }
 
 /* ------------------------------------------------------------ 动效降级 */
 @media (prefers-reduced-motion: reduce) {

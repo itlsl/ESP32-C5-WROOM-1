@@ -65,6 +65,9 @@ function applyView(name) {
   if (name !== 'wifi') {
     NetScan.closeForm();
   }
+  if (name === 'task') {
+    refreshTasks();
+  }
 }
 
 /**
@@ -438,3 +441,112 @@ if (!location.hash) {
 applyView(location.hash.replace('#', '') || 'live');
 refresh();
 setInterval(refresh, 2000);
+
+/* ------------------------------------------------------------ 任务 */
+
+/* 任务标题、来源都是模型写出来的，属于不可信输入 —— 拼进 HTML 前必须转义。 */
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+/** 任务要做的事，说成人话。 */
+function taskActText(t) {
+  if (t.act_kind === 'relay') {
+    return '继电器 ' + t.ch + (t.on ? ' 通电' : ' 断开');
+  }
+  if (t.act_kind === 'backlight') {
+    return '背光 ' + t.duty + '%';
+  }
+  return '只提醒';
+}
+
+/** 什么时候做，说成人话。 */
+function taskWhenText(t) {
+  if (t.type === '条件') {
+    return '温度' + (t.above ? '高于 ' : '低于 ') + t.temp + '℃ 持续 ' + t.hold_min + ' 分钟';
+  }
+  if (t.type === '流程') {
+    return '共 ' + t.steps + ' 步';
+  }
+  if (t.period_min >= 1440) {
+    return '每天一次';
+  }
+  if (t.period_min > 0) {
+    return '每 ' + t.period_min + ' 分钟一次';
+  }
+  return '只做一次';
+}
+
+function renderTasks(d) {
+  const hero = $('taskHeroTitle');
+  const list = $('taskList');
+  if (!hero || !list) {
+    return;
+  }
+  if (!d.tasks.length) {
+    hero.textContent = '暂无任务';
+    list.innerHTML = '';
+    return;
+  }
+  hero.textContent = d.tasks.length + ' 条任务';
+  list.innerHTML = d.tasks.map((t) => {
+    const paused = t.state === '已暂停';
+    const bits = [esc(t.type), esc(t.state), esc(taskActText(t))].join(' · ');
+    const when = esc(taskWhenText(t)) + (t.due ? ' · 下次 ' + esc(t.due) : '');
+    return '<div class="task-item">'
+      + '<div class="task-main">'
+      + '<div class="task-title">' + esc(t.title) + '</div>'
+      + '<div class="task-meta">' + bits + '</div>'
+      + '<div class="task-sub">' + when + '</div>'
+      + '<div class="task-src">来源：' + esc(t.source) + '</div>'
+      + '</div>'
+      + '<div class="task-ops">'
+      + '<button class="task-btn" data-op="pause" data-id="' + t.id + '" data-paused="'
+      + (paused ? '1' : '0') + '">' + (paused ? '恢复' : '暂停') + '</button>'
+      + '<button class="task-btn task-btn-danger" data-op="del" data-id="' + t.id + '">删除</button>'
+      + '</div>'
+      + '</div>';
+  }).join('');
+}
+
+async function refreshTasks() {
+  try {
+    const r = await fetch('/api/tasks', { cache: 'no-store' });
+    if (!r.ok) {
+      return;
+    }
+    renderTasks(await r.json());
+  } catch (e) {
+    /* 板子掉线时页面已经显示「无响应」，这里静默即可 */
+  }
+}
+
+$('taskList').addEventListener('click', async (e) => {
+  const btn = e.target.closest('.task-btn');
+  if (!btn) {
+    return;
+  }
+  const id = btn.dataset.id;
+  btn.disabled = true;
+  try {
+    if (btn.dataset.op === 'del') {
+      await fetch('/api/task/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'id=' + id,
+      });
+    } else {
+      await fetch('/api/task/pause', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'id=' + id + '&paused=' + (btn.dataset.paused === '1' ? '0' : '1'),
+      });
+    }
+  } catch (err) {
+    /* 下面的刷新会显示出实际状态 */
+  }
+  btn.disabled = false;
+  refreshTasks();
+});

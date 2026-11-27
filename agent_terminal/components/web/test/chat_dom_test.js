@@ -71,6 +71,9 @@ const document = {
 /* ---------------- fetch 桩 ---------------- */
 let pollCount = 0;
 const seen = [];
+/* /api/chat/poll 返回的文本。测试里改它来模拟「会话之外冒出来的新内容」 */
+let pollText = null;
+
 function fetchStub(url, opts) {
   seen.push({ url, opts });
   if (url === '/api/llm/key' && (!opts || opts.method === undefined)) {
@@ -98,8 +101,10 @@ function fetchStub(url, opts) {
   if (url === '/api/chat/poll') {
     pollCount++;
     /* 模型爱用 Markdown —— 回复里带 ** 和列表，页面要渲染成 HTML */
-    const text = pollCount < 3 ? '现在设备温度是 2'
-                             : '现在设备温度是 **21.6℃**，继电器都关着。';
+    const text = pollText !== null
+      ? pollText
+      : (pollCount < 3 ? '现在设备温度是 2'
+                       : '现在设备温度是 **21.6℃**，继电器都关着。');
     return Promise.resolve({
       ok: true,
       json: () => Promise.resolve({ text, done: pollCount >= 3, error: false, active: pollCount < 3 }),
@@ -111,10 +116,16 @@ function fetchStub(url, opts) {
 /* ---------------- 跑 chat.js ---------------- */
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const location = { hash: '#session' };
+/* 空闲轮询的回调，测试里手动触发 */
+let idleTick = null;
+
 const sandbox = {
   document,
   window: { addEventListener() {} },
   location,
+  /* 空闲轮询的定时器：测试里收下来，手动触发 */
+  setInterval: (fn) => { idleTick = fn; return 0; },
+  clearInterval: () => {},
   fetch: fetchStub,
   setTimeout,
   clearTimeout,
@@ -173,6 +184,16 @@ vm.runInContext(src, sandbox, { filename: 'chat.js' });
   const testCall = seen.find((s) => s.url === '/api/llm/test' && s.opts && s.opts.method === 'POST');
   CHECK(!!testCall, '确实用 POST 发起测试');
   CHECK(ids.llmTestBtn.textContent === '测试', '测试完按钮文字应复原，实际「' + ids.llmTestBtn.textContent + '」');
+
+  /* 任务执行完的通知：会话之外冒出来的新内容，要冒成一个新气泡 */
+  console.log('任务通知：');
+  pollText = '现在设备温度是 **21.6℃**，继电器都关着。\n⚡ 任务「每天22点关灯」：继电器 2 已吸合（通电）';
+  await idleTick();
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(ids.chatLog.children.length === 3,
+        '任务通知应该冒成第三个气泡，实际 ' + ids.chatLog.children.length);
+  CHECK(ids.chatLog.children[2].innerHTML.indexOf('任务') >= 0,
+        '新气泡里应该是任务通知，实际「' + ids.chatLog.children[2].innerHTML + '」');
 
   console.log(failures === 0 ? '\n全部通过' : '\n失败 ' + failures + ' 项');
   process.exit(failures === 0 ? 0 : 1);

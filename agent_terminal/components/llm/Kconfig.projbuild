@@ -2,7 +2,7 @@ menu "MiniMax 模型"
 
     config AGENT_LLM_URL
         string "模型接口地址"
-        default "https://api.minimax.cn/v1/text/chatcompletion_v2"
+        default "https://api.minimax.cn/v1/chat/completions"
         help
             MiniMax 国内站的**标准文本接口**（官方文档 platform.minimax.cn/docs/api-reference/text-post）。
             注意域名是 api.minimax.cn，不是 api.minimaxi.com —— 后者是另一套站点。

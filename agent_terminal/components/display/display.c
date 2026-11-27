@@ -49,7 +49,7 @@ static void set_window(int nbytes, uint16_t x0, uint16_t x1, uint16_t y0, uint16
  *
  * 下面的 s_buf 只服务 fill_rect 这类小面积绘制（分块即可，错位看不出来）。
  */
-#define LCD_BLOCK_ROWS 40
+#define LCD_BLOCK_ROWS 20
 #define LCD_BUF_PIXELS (DISPLAY_WIDTH * LCD_BLOCK_ROWS)
 #define LCD_IMG_PIXELS (DISPLAY_IMG_WIDTH * DISPLAY_IMG_HEIGHT)
 

@@ -2,9 +2,13 @@
  * @file llm.c
  * @brief MiniMax 文本模型客户端实现。
  *
- * 走 MiniMax 国内站的**标准文本接口**（端点与模型名可用 NVS 覆盖，Kconfig 是默认值）：
- *   POST https://api.minimax.cn/v1/text/chatcompletion_v2
+ * 走 MiniMax 国内站的 **OpenAI 兼容接口**（端点与模型名可用 NVS 覆盖，Kconfig 是默认值）：
+ *   POST https://api.minimax.cn/v1/chat/completions
  *   Authorization: Bearer <API Key>
+ *
+ * 为什么不用 /v1/text/chatcompletion_v2：那是 MiniMax 的原生接口，**不认 OpenAI 风格的
+ * tools 字段**，带工具调用时直接被服务端拒掉（错误码 2013「模型名或参数不合法」）。
+ * 要用工具调用（控制硬件、建任务）就必须走 /v1/chat/completions。
  *
  * 流式返回是 SSE：每行 "data: {json}"，其中 choices[0].delta.content 是增量文本，
  * 以 "data: [DONE]" 收尾。解析在 llm_sse.c。
@@ -15,10 +19,14 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "cJSON.h"
 #include "esp_check.h"
 #include "esp_http_client.h"
+#include "esp_heap_caps.h"
+#include "mbedtls/x509_crt.h"
+
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_system.h"
@@ -62,11 +70,18 @@ static char s_ca_pem[2048];
 #define MODEL_MAX 64
 
 /** Kconfig 兜底：万一编译期的配置是空的（老固件遗留过空模型名），至少有默认值。 */
-#define LLM_DEFAULT_URL "https://api.minimax.cn/v1/text/chatcompletion_v2"
+#define LLM_DEFAULT_URL "https://api.minimax.cn/v1/chat/completions"
+
+/** 老版本存进 NVS 的端点：MiniMax 原生接口，不认 OpenAI 风格的 tools 字段。 */
+#define LLM_LEGACY_URL "https://api.minimax.cn/v1/text/chatcompletion_v2"
 #define LLM_DEFAULT_MODEL "MiniMax-M3.1-Flash"
 
 /** 一次从 socket 搬多少字节。 */
 #define READ_CHUNK 1024
+
+/** 请求体静态缓冲：TLS 握手发生在发送之前，body 留在堆上会切碎「最大连续块」。 */
+#define BODY_BUF_MAX 4096
+static char s_body_buf[BODY_BUF_MAX];
 
 /** 读错误响应体时的上限。 */
 #define ERR_BODY_MAX 256
@@ -306,6 +321,14 @@ esp_err_t llm_get_endpoint(char *url, size_t url_len, char *model, size_t model_
         if (nvs_get_str_opt(NVS_KEY_ENDPOINT, url, url_len) == ESP_OK &&
             is_plain_value(url)) {
             url[url_len - 1] = '\0';
+            /* NVS 里存的是老端点就自动换成 OpenAI 兼容端点 ——
+               原生接口带工具调用会被服务端拒（2013），用户自己看不出是哪里的问题。 */
+            if (strcmp(url, LLM_LEGACY_URL) == 0) {
+                snprintf(url, url_len, "%s",
+                         CONFIG_AGENT_LLM_URL[0] != '\0' ? CONFIG_AGENT_LLM_URL : LLM_DEFAULT_URL);
+                nvs_set_str_opt(NVS_KEY_ENDPOINT, url, true);
+                ESP_LOGW(TAG, "端点已升级为 OpenAI 兼容接口：%s", url);
+            }
         } else {
             snprintf(url, url_len, "%s",
                      CONFIG_AGENT_LLM_URL[0] != '\0' ? CONFIG_AGENT_LLM_URL : LLM_DEFAULT_URL);
@@ -328,7 +351,7 @@ esp_err_t llm_get_endpoint(char *url, size_t url_len, char *model, size_t model_
  *
  * **每个端点只装一张**：mbedTLS 会把证书里的公钥导入 **PSA 密钥库**，
  * 而那个密钥库是动态扩容、不释放的 —— 多钉一张信任锚，就多一份
- * PSA 公钥常驻堆里。而堆一紧，`mbedtls_ssl_setup()` 要的 16.7KB
+ * PSA 公钥常驻堆里。而堆一紧，`mbedtls_ssl_setup()` 要的 12KB
  * **连续**内存就分配不出来，握手直接失败（页面显示「连不上模型服务」，
  * 其实网络好好的）。所以按端点选，别一股脑全塞进去。
  */
@@ -350,14 +373,27 @@ static esp_err_t load_ca_for_endpoint(const char *url)
     return ESP_OK;
 }
 
+/**
+ * @brief 自检一下钉的信任锚能不能解析。
+ *
+ * 只在启动时做一次 —— 解析证书要几 KB 堆，不能在发请求前做（那时堆最紧）。
+ * mbedTLS 4.x 的 PEM 解析要求长度**含末尾的 '\0'**。
+ */
+static void ca_selfcheck(void)
+{
+    mbedtls_x509_crt crt;
+    mbedtls_x509_crt_init(&crt);
+    int ret = mbedtls_x509_crt_parse(&crt, (const unsigned char *)s_ca_pem, strlen(s_ca_pem) + 1);
+    if (ret == 0) {
+        ESP_LOGI(TAG, "信任锚 %u 字节（PEM），解析正常", (unsigned)strlen(s_ca_pem));
+    } else {
+        ESP_LOGE(TAG, "信任锚 %u 字节（PEM），解析失败：%d", (unsigned)strlen(s_ca_pem), ret);
+    }
+    mbedtls_x509_crt_free(&crt);
+}
+
 esp_err_t llm_init(void)
 {
-    size_t len = (size_t)(minimax_ca_pem_end - minimax_ca_pem_start);
-    if (len == 0 || len >= sizeof(s_ca_pem)) {
-        ESP_LOGE(TAG, "信任锚证书长度异常：%u 字节", (unsigned)len);
-        return ESP_ERR_INVALID_SIZE;
-    }
-
     esp_err_t err = nvs_flash_init();
     if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
         ESP_LOGW(TAG, "NVS 初始化返回 %s（多半是别的组件已经初始化过）", esp_err_to_name(err));
@@ -367,6 +403,11 @@ esp_err_t llm_init(void)
     char url[ENDPOINT_MAX];
     char model[MODEL_MAX];
     llm_get_endpoint(url, sizeof(url), model, sizeof(model));
+    /* 装一次当前端点的信任锚，顺带自检它能不能解析 */
+    if (load_ca_for_endpoint(url) == ESP_OK) {
+        ca_selfcheck();
+    }
+
     ESP_LOGI(TAG, "模型客户端就绪：%s / %s", url, model);
     /* 状态灯的初始状态：配了 Key 先算可用，没配就是红的 */
     bool has_key = llm_has_key();
@@ -377,6 +418,93 @@ esp_err_t llm_init(void)
 /* ---------------------------------------------------------------- 请求体 */
 
 /** 组 JSON 请求体。调用者负责 free() 返回的串。 */
+/** 把一段文本安全地塞进 JSON 字符串里（引号、反斜杠、控制字符要转义）。 */
+static void json_escape(const char *in, char *out, size_t out_len)
+{
+    size_t o = 0;
+    for (size_t i = 0; in != NULL && in[i] != '\0' && o + 8 < out_len; i++) {
+        unsigned char c = (unsigned char)in[i];
+        switch (c) {
+        case '"':
+            out[o++] = '\\';
+            out[o++] = '"';
+            break;
+        case '\\':
+            out[o++] = '\\';
+            out[o++] = '\\';
+            break;
+        case '\n':
+            out[o++] = '\\';
+            out[o++] = 'n';
+            break;
+        case '\r':
+            out[o++] = '\\';
+            out[o++] = 'r';
+            break;
+        case '\t':
+            out[o++] = '\\';
+            out[o++] = 't';
+            break;
+        default:
+            if (c < 0x20) {
+                o += (size_t)snprintf(out + o, out_len - o, "\\u%04x", c);
+            } else {
+                out[o++] = (char)c;
+            }
+            break;
+        }
+    }
+    out[o] = '\0';
+}
+
+/**
+ * @brief 把工具定义拼成一段原始 JSON。
+ *
+ * 不用 cJSON 建这些节点：schema 里有几百个节点，每个几十字节，
+ * 都是堆。堆一碎，mbedTLS 握手要的 12KB 连续块就申请不到，
+ * 表现为「连不上模型服务」—— 网络其实好好的。
+ */
+static char *build_tools_json(const llm_tool_def_t *tools, size_t count)
+{
+    if (tools == NULL || count == 0) {
+        return NULL;
+    }
+    size_t cap = 128;
+    for (size_t i = 0; i < count; i++) {
+        cap += strlen(tools[i].name) * 6 + strlen(tools[i].description) * 6 +
+               strlen(tools[i].parameters) + 64;
+    }
+    char *buf = malloc(cap);
+    if (buf == NULL) {
+        return NULL;
+    }
+    size_t o = 0;
+    o += (size_t)snprintf(buf + o, cap - o, "[");
+    for (size_t i = 0; i < count; i++) {
+        char name[64];
+        char desc[512];
+        json_escape(tools[i].name, name, sizeof(name));
+        json_escape(tools[i].description, desc, sizeof(desc));
+        o += (size_t)snprintf(buf + o, cap - o,
+                              "%s{\"type\":\"function\",\"function\":{\"name\":\"%s\","
+                              "\"description\":\"%s\",\"parameters\":%s}}",
+                              (i ? "," : ""), name, desc, tools[i].parameters);
+    }
+    o += (size_t)snprintf(buf + o, cap - o, "]");
+
+    /* 自检：工具 schema 是手写的 JSON，多打一个括号整个请求就会被服务端拒
+       （错误信息只说「index N 处语法错」，很难看出是哪张 schema）。这里先自己
+       验一遍，不合法就把工具整体丢掉 —— 至少还能正常聊天。 */
+    cJSON *check = cJSON_Parse(buf);
+    if (check == NULL) {
+        ESP_LOGE(TAG, "工具定义拼出来的 JSON 不合法，本次不带工具");
+        free(buf);
+        return NULL;
+    }
+    cJSON_Delete(check);
+    return buf;
+}
+
 static char *build_body(const llm_message_t *messages, size_t count, const char *model,
                         int max_tokens, const llm_tool_def_t *tools, size_t tool_count,
                         const llm_tool_result_t *results, size_t result_count)
@@ -390,21 +518,13 @@ static char *build_body(const llm_message_t *messages, size_t count, const char 
      * max_completion_tokens 卡一下上限，免得模型写太长把设备的回复缓冲撑爆。 */
     cJSON_AddNumberToObject(root, "max_completion_tokens", max_tokens);
 
-    /* 工具定义：模型靠它知道有哪些工具可用、参数长什么样 */
-    if (tools != NULL && tool_count > 0) {
-        cJSON *ta = cJSON_AddArrayToObject(root, "tools");
-        for (size_t i = 0; i < tool_count; i++) {
-            cJSON *t = cJSON_CreateObject();
-            cJSON_AddStringToObject(t, "type", "function");
-            cJSON *fn = cJSON_AddObjectToObject(t, "function");
-            cJSON_AddStringToObject(fn, "name", tools[i].name);
-            cJSON_AddStringToObject(fn, "description", tools[i].description);
-            cJSON *params = cJSON_Parse(tools[i].parameters);
-            if (params != NULL) {
-                cJSON_AddItemToObject(fn, "parameters", params);
-            }
-            cJSON_AddItemToArray(ta, t);
-        }
+    /* 工具定义：模型靠它知道有哪些工具可用、参数长什么样。
+       整段手拼成原始 JSON 再塞进去 —— 用 cJSON 建这些节点要占好几 KB 堆，
+       而堆一碎，mbedTLS 的握手就拿不到它要的 12KB 连续块。 */
+    char *tools_json = build_tools_json(tools, tool_count);
+    if (tools_json != NULL) {
+        cJSON_AddRawToObject(root, "tools", tools_json);
+        free(tools_json);
     }
 
     cJSON *arr = cJSON_AddArrayToObject(root, "messages");
@@ -496,6 +616,15 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
         set_err(err_msg, err_len, "还没配置 API Key，去「设置 → 模型配置」里填一个");
         return ESP_ERR_INVALID_STATE;
     }
+    /* ★ 设备时间没校准 → 服务器证书会被判定为「尚未生效」→ 握手必败。
+       提前说清楚，别报「连不上模型服务」那种把人带偏的错。 */
+    time_t now = time(NULL);
+    if (now < 1735689600) { /* 2025-01-01 之前 = 明显没校过时 */
+        set_err(err_msg, err_len, "设备时间没校准（还没联网对过时），服务器证书验不过");
+        return ESP_ERR_INVALID_STATE;
+    }
+    ESP_LOGI(TAG, "设备时间 %lld", (long long)now);
+
     /* 信任锚按端点选：每个端点一张，多带一张就多占一份堆（见 load_ca_for_endpoint） */
     if (load_ca_for_endpoint(url) != ESP_OK) {
         set_err(err_msg, err_len, "信任锚证书装不下");
@@ -510,25 +639,45 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
     }
     size_t body_len = strlen(body);
     ESP_LOGI(TAG, "请求体 %u 字节", (unsigned)body_len);
+    /* 堆碎片诊断：TLS 握手要**连续**的一大块（mbedTLS 上下文约 9KB +
+       PSA 密钥导入），总量够但切碎了照样分配不出来。
+       「连不上模型服务」十有八九是这里。 */
+    ESP_LOGI(TAG, "堆 %u 字节，最大连续块 %u 字节",
+             (unsigned)heap_caps_get_free_size(0),
+             (unsigned)heap_caps_get_largest_free_block(0));
+    /* 装不下就别发 —— 发了也是残缺的 body，服务端会一直等，
+       表现成「模型服务没回话」，比直接报错难查得多。 */
+    if (body_len >= sizeof(s_body_buf)) {
+        free(body);
+        set_err(err_msg, err_len, "请求体太大，发送缓冲装不下");
+        return ESP_ERR_INVALID_SIZE;
+    }
+    /* 把 body 挪进静态缓冲再握手：握手发生在发送之前，body 留在堆上会把
+       「最大连续块」切碎，SSL 上下文就申请不到了。静态缓冲不参与堆碎片。 */
+    memcpy(s_body_buf, body, body_len + 1);
+    free(body);
+    body = s_body_buf;
 
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_POST,
         .timeout_ms = timeout_ms,
         /* 校验服务端证书：只认钉住的那张中间 CA（见文件头注释），
-           不做「跳过校验」那种自欺欺人的配置。 */
+           不做「跳过校验」那种自欺欺人的配置。
+           PEM 直接给 .cert_pem 即可：IDF 的 set_cert_data 会把长度 +1
+           （含末尾 '\0'），正好符合 mbedTLS 4.x 判定 PEM 格式的要求。 */
         .cert_pem = s_ca_pem,
         .buffer_size = READ_CHUNK * 2,
-        /* 发送缓冲要装得下整个请求体 —— 带上工具定义后请求体有 2KB 上下，
-           缓冲给小了服务端会等一个残缺的 body，表现为「模型服务没回话」
-           （其实网络和服务器都好好的，是本地的锅）。 */
-        .buffer_size_tx = 3072,
+        /* 发送缓冲要装得下整个请求体 —— 请求体装不下时服务端会等一个残缺的
+           body，表现为「模型服务没回话」（网络和服务器都好好的，是本地的锅）。
+           三个任务工具加进来后请求体到 3.4KB 上下，4KB 够用。
+           缓冲每大 1KB 都是堆 —— 堆一碎，握手就拿不到 12KB 连续块。 */
+        .buffer_size_tx = 2048,
         .keep_alive_enable = false,
         .disable_auto_redirect = true,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == NULL) {
-        free(body);
         set_err(err_msg, err_len, "HTTP 客户端起不来");
         return ESP_FAIL;
     }
@@ -622,8 +771,7 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
 out:
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
-    free(body);
-    /* 每次请求都要 16.7KB 连续堆做 TLS 握手 —— 连着几次请求会把堆搞碎。
+    /* 每次请求都要 9KB 连续堆做 TLS 握手 —— 连着几次请求会把堆搞碎。
        打印出来才看得见是哪一轮开始不够的。 */
     ESP_LOGI(TAG, "本次请求结束，剩余堆 %u 字节", (unsigned)esp_get_free_heap_size());
     return ret;

@@ -337,6 +337,64 @@ static const char *STREAM_TOOL_MINIMAX =
     "\"arguments\":\"{\\\"channel\\\":1,\\\"on\\\":true}\"}}]}}]}\n\n"
     "data: [DONE]\n\n";
 
+
+/**
+ * OpenAI 兼容端点的形态：arguments 是**真增量**，每一片单独看都不是完整 JSON。
+ * 旧实现只认 MiniMax 的三段式，结果每一片都把前面攒的覆盖掉，
+ * 最后只剩最后一片（一个 "}"），参数直接报废。
+ */
+static const char *STREAM_TOOL_OPENAI_INCR =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_z\",\"type\":\"function\",\"function\":{\"name\":\"create_task\",\"arguments\":\"{\\\"kind\\\":\\\"timer\\\",\"}}]}}]}\n\n"
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"title\\\":\\\"x\\\",\"}}]}}]}\n\n"
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"act\\\":\\\"relay\\\"}\"}}]}}]}\n\n"
+    "data: [DONE]\n\n";
+
+/**
+ * 分片正好是合法 JSON 标量（"1"）的陷阱 —— 标题「1分钟后关灯」里的 1
+ * 恰好被切成独立一片。「这一片自己能不能解析」不能用来判「是不是完整的一份」。
+ */
+static const char *STREAM_TOOL_SCALAR_FRAG =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_z\",\"type\":\"function\",\"function\":{\"name\":\"create_task\",\"arguments\":\"{\\\"kind\\\":\\\"timer\\\",\\\"title\\\":\\\"\"}}]}}]}\n\n"
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1\"}}]}}]}\n\n"
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"分钟\\\",\\\"act\\\":\\\"relay\\\"}\"}}]}}]}\n\n"
+    "data: [DONE]\n\n";
+
+static void test_openai_incremental_fragments(void)
+{
+    printf("OpenAI 兼容端点的真增量分片：参数要拼得完整\n");
+    char buf[4096] = "";
+    llm_sse_t p;
+    llm_sse_init_tools(&p, on_delta, buf, on_tool, NULL);
+
+    g_tool_calls = 0;
+    memset(&g_tool, 0, sizeof(g_tool));
+
+    llm_sse_feed(&p, STREAM_TOOL_OPENAI_INCR, strlen(STREAM_TOOL_OPENAI_INCR));
+
+    CHECK(g_tool_calls == 1, "应该回调 1 次工具，实际 %d 次", g_tool_calls);
+    CHECK(strcmp(g_tool.args, "{\"kind\":\"timer\",\"title\":\"x\",\"act\":\"relay\"}") == 0,
+          "参数拼错了，实际「%s」", g_tool.args);
+    CHECK(strcmp(g_tool.name, "create_task") == 0,
+          "工具名不对，实际「%s」", g_tool.name);
+}
+
+static void test_scalar_fragment_not_overwrite(void)
+{
+    printf("分片恰好是合法 JSON 标量时不能覆盖前面攒的\n");
+    char buf[4096] = "";
+    llm_sse_t p;
+    llm_sse_init_tools(&p, on_delta, buf, on_tool, NULL);
+
+    g_tool_calls = 0;
+    memset(&g_tool, 0, sizeof(g_tool));
+
+    llm_sse_feed(&p, STREAM_TOOL_SCALAR_FRAG, strlen(STREAM_TOOL_SCALAR_FRAG));
+
+    CHECK(g_tool_calls == 1, "应该回调 1 次工具，实际 %d 次", g_tool_calls);
+    CHECK(strcmp(g_tool.args, "{\"kind\":\"timer\",\"title\":\"1分钟\",\"act\":\"relay\"}") == 0,
+          "参数拼错了，实际「%s」", g_tool.args);
+}
+
 static void test_minimax_three_fragments(void)
 {
     printf("MiniMax 的三段式分片：参数不能拼成 {}{}\n");
@@ -373,6 +431,8 @@ int main(void)
     test_tool_in_message();
     test_tool_args_overflow();
     test_minimax_three_fragments();
+    test_openai_incremental_fragments();
+    test_scalar_fragment_not_overwrite();
 
     if (g_failures == 0) {
         printf("全部通过\n");

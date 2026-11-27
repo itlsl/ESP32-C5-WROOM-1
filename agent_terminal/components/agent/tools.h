@@ -18,12 +18,18 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+
+#include "taskmgr.h"
 
 /** 工具编号。 */
 typedef enum {
     TOOL_SET_RELAY = 0, /**< 开关某一路继电器 */
     TOOL_SET_BACKLIGHT, /**< 调屏幕背光亮度 */
     TOOL_READ_STATUS,   /**< 读设备当前状态 */
+    TOOL_CREATE_TASK,   /**< 新建一条任务 */
+    TOOL_LIST_TASKS,    /**< 列出当前的任务 */
+    TOOL_DELETE_TASK,   /**< 删掉一条任务 */
     TOOL_COUNT
 } tool_id_t;
 
@@ -42,6 +48,8 @@ typedef struct {
     int relay_channel; /**< 1 或 2（set_relay） */
     bool relay_on;     /**< 通断（set_relay） */
     int duty;          /**< 背光百分比 0~100（set_backlight） */
+    uint32_t task_id;  /**< 任务编号（delete_task） */
+    task_req_t task;   /**< 建任务请求（create_task），已按 task_check() 判过 */
 } tool_check_t;
 
 /**

@@ -211,6 +211,65 @@ static void test_flow(void)
     r.steps[1].act.relay_ch = 1;
     r.repeat_minutes = 60;
     CHECK(task_check(&r, reason, sizeof(reason)) != ESP_OK, "流程任务不支持重复");
+
+    /* 等待时间上限：一小时 */
+    r.repeat_minutes = 0;
+    r.steps[1].wait_sec = TASK_STEP_WAIT_MAX;
+    CHECK(task_check(&r, reason, sizeof(reason)) == ESP_OK, "等一小时应该放行：%s", reason);
+    r.steps[1].wait_sec = TASK_STEP_WAIT_MAX + 1;
+    CHECK(task_check(&r, reason, sizeof(reason)) != ESP_OK, "等超过一小时应该拒");
+    r.steps[1].wait_sec = 300;
+
+    /* 条件步：阈值要对 */
+    r.steps[1].has_cond = 1;
+    r.steps[1].cond_above = 1;
+    r.steps[1].cond_temp = 30.0f;
+    CHECK(task_check(&r, reason, sizeof(reason)) == ESP_OK, "带条件的步骤应该放行：%s", reason);
+    r.steps[1].cond_temp = 150.0f;
+    CHECK(task_check(&r, reason, sizeof(reason)) != ESP_OK, "阈值 150 度应该拒");
+    r.steps[1].cond_temp = 30.0f;
+    r.steps[1].has_cond = 0;
+
+    /* 每天几点开始的流程：合法，但不能同时给延迟 */
+    r.daily_hour = 22;
+    r.daily_min = 0;
+    CHECK(task_check(&r, reason, sizeof(reason)) == ESP_OK, "每天几点的流程应该放行：%s", reason);
+    r.delay_minutes = 5;
+    CHECK(task_check(&r, reason, sizeof(reason)) != ESP_OK, "同时给延迟和每天几点应该拒");
+}
+
+static void test_flow_summary(void)
+{
+    printf("流程摘要：把每一步说成人话\n");
+    char buf[128];
+
+    task_t t;
+    memset(&t, 0, sizeof(t));
+    t.type = TASK_TYPE_FLOW;
+    t.step_count = 3;
+
+    t.steps[0].act.act = TASK_ACT_RELAY;
+    t.steps[0].act.relay_ch = 1;
+    t.steps[0].act.relay_on = true;
+
+    t.steps[1].act.act = TASK_ACT_RELAY;
+    t.steps[1].act.relay_ch = 1;
+    t.steps[1].act.relay_on = false;
+    t.steps[1].wait_sec = 300;
+
+    t.steps[2].act.act = TASK_ACT_RELAY;
+    t.steps[2].act.relay_ch = 2;
+    t.steps[2].act.relay_on = true;
+    t.steps[2].has_cond = 1;
+    t.steps[2].cond_above = 1;
+    t.steps[2].cond_temp = 30.0f;
+
+    task_describe_one(&t, buf, sizeof(buf));
+    CHECK(strstr(buf, "共3步") != NULL, "应该说有几步：%s", buf);
+    CHECK(strstr(buf, "继电器1通电") != NULL, "第一步该说清做什么：%s", buf);
+    CHECK(strstr(buf, "300") != NULL, "等待时间该写出来：%s", buf);
+    CHECK(strstr(buf, "高于30") != NULL, "条件该写出来：%s", buf);
+    CHECK(strstr(buf, "未知动作") == NULL, "流程不该出现「未知动作」：%s", buf);
 }
 
 /* ---------------------------------------------------------------- 通用 */
@@ -664,6 +723,7 @@ int main(void)
     test_action_params();
     test_cond();
     test_flow();
+    test_flow_summary();
     test_common();
     test_table();
     test_table_full();

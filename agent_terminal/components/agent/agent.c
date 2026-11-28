@@ -37,10 +37,10 @@
 static const char *TAG = "agent";
 
 /** 历史最多留几条消息（约 3 轮对话）。 */
-#define HISTORY_MAX 10
+#define HISTORY_MAX 6
 
 /** 历史里单条消息的字节上限。 */
-#define HISTORY_TEXT_MAX 768
+#define HISTORY_TEXT_MAX 512
 
 /**
  * @brief 历史总字节上限。
@@ -137,8 +137,9 @@ static llm_tool_def_t s_tool_defs[TOOL_COUNT];
 #define TOOL_ACC_MAX 8
 #define TOOL_ACC_ID_MAX 48
 #define TOOL_ACC_NAME_MAX 16
-#define TOOL_ACC_ARGS_MAX 192   /* 与 llm_sse 的 LLM_SSE_TOOL_ARGS_MAX 对齐：
-                                       建任务的参数本来就长（kind/title/act/ch/on/delay_min） */
+#define TOOL_ACC_ARGS_MAX 512   /* 与 llm_sse 的 LLM_SSE_TOOL_ARGS_MAX 对齐：
+                                       建任务的参数本来就长（kind/title/act/ch/on/delay_min），
+                                       流程任务的 steps 数组更长（6 步能到 400 多字节） */
 #define TOOL_ACC_RESULT_MAX 96
 
 static struct {
@@ -263,6 +264,8 @@ static void build_system_prompt(char *out, size_t len)
              "建完用一句话告诉用户，别罗列每个分支。\n"
              "只做一次的任务（单次定时、流程）做完会自己从任务栏消失；"
              "重复定时和条件任务一直留着。\n"
+             "有先后顺序的一串动作用 create_flow（一步接一步，每步带 wait 秒数）。\n"
+             "</task_rules>\n\n"
              "</task_rules>\n\n"
              "<device_state>\n"
              "- 环境温度：%s\n"
@@ -391,7 +394,8 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
                  (unsigned)bsp_backlight_get_duty());
         break;
     }
-    case TOOL_CREATE_TASK: {
+    case TOOL_CREATE_TASK:
+    case TOOL_CREATE_FLOW: {
         /* 本轮第一次建任务时开一个组：这一轮建的所有任务都归它，
            任务栏按组显示成一条需求 */
         if (s_turn_group == 0) {

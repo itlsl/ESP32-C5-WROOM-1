@@ -28,7 +28,7 @@ typedef void (*llm_delta_cb_t)(const char *text, size_t len, void *ctx);
 
 /** 工具名 / 参数 / 调用 id 的字节上限。 */
 #define LLM_SSE_TOOL_NAME_MAX 32
-#define LLM_SSE_TOOL_ARGS_MAX 192
+#define LLM_SSE_TOOL_ARGS_MAX 512
 #define LLM_SSE_TOOL_ID_MAX 48
 
 /** 一轮里最多记几个工具调用（模型一次能返回多个）。 */

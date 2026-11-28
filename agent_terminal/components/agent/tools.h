@@ -27,7 +27,8 @@ typedef enum {
     TOOL_SET_RELAY = 0, /**< 开关某一路继电器 */
     TOOL_SET_BACKLIGHT, /**< 调屏幕背光亮度 */
     TOOL_READ_STATUS,   /**< 读设备当前状态 */
-    TOOL_CREATE_TASK,   /**< 新建一条任务 */
+    TOOL_CREATE_TASK,   /**< 新建定时/条件任务 */
+    TOOL_CREATE_FLOW,   /**< 新建流程任务（一串有先后的动作） */
     TOOL_LIST_TASKS,    /**< 列出当前的任务 */
     TOOL_DELETE_TASK,   /**< 删掉一条任务 */
     TOOL_COUNT

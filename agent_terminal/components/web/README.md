@@ -184,7 +184,7 @@ esp_err_t web_start(void);   /* 必须在 net_init() 之后调用 */
 | POST | `/wifi/disconnect` | 断开当前 WiFi 并清除凭据（响应发完 500ms 后才真断） |
 | POST | `/api/relay` | 表单 `id`（1/2）+ `on`（1/0） |
 | POST | `/api/backlight` | 表单 `duty`（0~100），设置屏幕背光亮度（存 NVS，重启保持） |
-| GET | `/api/tasks` | JSON：`{"tasks":[…],"count":n,"rule_count":n,"time_valid":bool}`，**按需求组**列出的任务（`count` 是需求条数，`rule_count` 是底层规则条数；`time_valid=false` 表示还没校时，到期时刻算不出来）。每个需求含 `id`/`seq`/`title`/`source`/`types[]`/`state`/`once`/`rules[]`（`seq` 是任务栏里的序号，第几号，给用户看的；`id` 是内部组号，删除/暂停用它。`once=true` 表示这条需求是一次性的，做完卡片就消失；`false` 表示循环任务，常驻任务栏），每条规则含 `id`/`type`/`state`/`desc`/`due` 等 |
+| GET | `/api/tasks` | JSON：`{"tasks":[…],"count":n,"rule_count":n,"time_valid":bool}`，**按需求组**列出的任务（`count` 是需求条数，`rule_count` 是底层规则条数；`time_valid=false` 表示还没校时，到期时刻算不出来）。每个需求含 `id`/`seq`/`title`/`source`/`types[]`/`state`/`once`/`rules[]`（`seq` 是任务栏里的序号，第几号，给用户看的；`id` 是内部组号，删除/暂停用它。`once=true` 表示这条需求是一次性的，做完卡片就消失；`false` 表示循环任务，常驻任务栏），每条规则含 `id`/`type`/`state`/`desc`/`due` 等（流程任务的 `act` 是「流程」、`act_kind` 是 `flow`，步骤摘要看 `desc`） |
 | POST | `/api/task/delete` | 表单 `id`（**组号**），删掉整条需求 |
 | POST | `/api/task/pause` | 表单 `id`（组号）+ `paused`（1/0），暂停/恢复整条需求 |
 | POST | `/api/chat` | 表单 `text`，提交一次提问。**立刻返回**，不等模型 |

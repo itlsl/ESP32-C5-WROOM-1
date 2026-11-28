@@ -552,8 +552,10 @@ static esp_err_t tasks_get(httpd_req_t *req)
             cJSON_AddNumberToObject(rule, "id", t.id);
             cJSON_AddStringToObject(rule, "type", task_type_name(t.type));
             cJSON_AddStringToObject(rule, "state", task_state_name(t.state));
-            cJSON_AddStringToObject(rule, "act", task_act_name(t.action.act));
-            cJSON_AddStringToObject(rule, "act_kind", task_act_kind(t.action.act));
+            /* 流程的动作在 steps 里，顶层 action 是空的 —— 别报成「开关继电器」 */
+            bool is_flow = (t.type == TASK_TYPE_FLOW);
+            cJSON_AddStringToObject(rule, "act", is_flow ? "流程" : task_act_name(t.action.act));
+            cJSON_AddStringToObject(rule, "act_kind", is_flow ? "flow" : task_act_kind(t.action.act));
             cJSON_AddNumberToObject(rule, "ch", t.action.relay_ch);
             cJSON_AddBoolToObject(rule, "on", t.action.relay_on);
             cJSON_AddNumberToObject(rule, "duty", t.action.duty);
@@ -563,13 +565,13 @@ static esp_err_t tasks_get(httpd_req_t *req)
             cJSON_AddNumberToObject(rule, "period_min", t.period_sec / 60);
             cJSON_AddNumberToObject(rule, "steps", t.step_count);
             char due[24] = "";
-            if (t.type == TASK_TYPE_TIMER) {
+            if (t.type == TASK_TYPE_TIMER || t.type == TASK_TYPE_FLOW) {
                 format_due(t.due_at, due, sizeof(due));
             }
             cJSON_AddStringToObject(rule, "due", due);
 
             /* 一句话规则：给人看的 */
-            char one[96];
+            char one[176]; /* 流程的步骤摘要比较长，别截断了 */
             task_describe_one(&t, one, sizeof(one));
             cJSON_AddStringToObject(rule, "desc", one);
 

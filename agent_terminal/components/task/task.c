@@ -146,6 +146,12 @@ static int64_t next_daily(int64_t now, int hour, int min)
     return target - TASK_TZ_OFFSET_SEC;
 }
 
+/* 调度器也要算「明天几点」—— 流程每天重跑时用 */
+int64_t task_next_daily(int64_t now, int hour, int min)
+{
+    return next_daily(now, hour, min);
+}
+
 /* ---------------------------------------------------------------- 判定 */
 
 /**
@@ -263,12 +269,28 @@ esp_err_t task_check(task_req_t *req, char *reason, size_t reason_len)
             say(reason, reason_len, "流程任务不支持重复");
             return ESP_ERR_INVALID_ARG;
         }
+        bool has_delay = req->delay_minutes > 0;
+        bool has_daily = req->daily_hour >= 0 && req->daily_min >= 0;
+        if (has_delay && has_daily) {
+            say(reason, reason_len, "「多久以后」和「每天几点」只能给一个");
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (req->delay_minutes > 43200) {
+            say(reason, reason_len, "延迟最多 30 天（43200 分钟）");
+            return ESP_ERR_INVALID_ARG;
+        }
         for (int i = 0; i < req->step_count; i++) {
             if (!check_action(&req->steps[i].act, reason, reason_len)) {
                 return ESP_ERR_INVALID_ARG;
             }
-            if (req->steps[i].wait_sec < 0 || req->steps[i].wait_sec > 86400) {
-                say(reason, reason_len, "第 %d 步的等待时间不合法", i + 1);
+            if (req->steps[i].wait_sec < 0 || req->steps[i].wait_sec > TASK_STEP_WAIT_MAX) {
+                say(reason, reason_len, "第 %d 步的等待时间不合法（0~%d 秒）", i + 1,
+                    TASK_STEP_WAIT_MAX);
+                return ESP_ERR_INVALID_ARG;
+            }
+            if (req->steps[i].has_cond &&
+                (req->steps[i].cond_temp < -40.0f || req->steps[i].cond_temp > 100.0f)) {
+                say(reason, reason_len, "第 %d 步的温度阈值不合法", i + 1);
                 return ESP_ERR_INVALID_ARG;
             }
         }
@@ -359,6 +381,44 @@ static void describe_action(const task_action_t *a, char *buf, size_t len)
     }
 }
 
+/**
+ * @brief 流程任务的一句话摘要。
+ *
+ * 「共3步：继电器1通电 → 继电器1断开（先等300秒） → 温度高于30℃时继电器2通电」
+ *
+ * 流程的动作都在 steps 里，顶层 action 是空的 —— 不走 describe_action 那条路。
+ */
+static void describe_flow(const task_t *t, char *buf, size_t len)
+{
+    size_t o = 0;
+    int n = snprintf(buf, len, "共%d步：", t->step_count);
+    if (n < 0) {
+        return;
+    }
+    o = (size_t)n;
+
+    for (int i = 0; i < t->step_count && o < len; i++) {
+        const task_step_t *s = &t->steps[i];
+        char act[40];
+        char cond[40] = "";
+        char wait[40] = "";
+
+        describe_action(&s->act, act, sizeof(act));
+        if (s->has_cond) {
+            snprintf(cond, sizeof(cond), "%s%.0f℃时", s->cond_above ? "高于" : "低于",
+                     (double)s->cond_temp);
+        }
+        if (s->wait_sec > 0) {
+            snprintf(wait, sizeof(wait), "（先等%d秒）", (int)s->wait_sec);
+        }
+        n = snprintf(buf + o, len - o, "%s%s%s%s", (i > 0) ? " → " : "", cond, act, wait);
+        if (n < 0 || o + (size_t)n >= len) {
+            break;
+        }
+        o += (size_t)n;
+    }
+}
+
 /** 「什么时候做」的文字描述。 */
 static void describe_when(const task_t *t, char *buf, size_t len)
 {
@@ -392,7 +452,11 @@ static void describe_when(const task_t *t, char *buf, size_t len)
 
 void task_describe_one(const task_t *t, char *out, size_t len)
 {
-    if (out == NULL || len == 0) {
+    if (out == NULL || len == 0 || t == NULL) {
+        return;
+    }
+    if (t->type == TASK_TYPE_FLOW) {
+        describe_flow(t, out, len);
         return;
     }
     char act[40];
@@ -475,7 +539,7 @@ int task_describe(char *out, size_t len)
             if (t->group_id != ids[g]) {
                 continue;
             }
-            char one[96];
+            char one[176]; /* 流程的步骤摘要比较长，别截断了 */
             task_describe_one(t, one, sizeof(one));
             k = snprintf(line, sizeof(line), "  - %s", one);
             if (k < 0 || o + (size_t)k + 2 > len) {
@@ -556,6 +620,9 @@ static void fill_task(task_t *t, const task_req_t *req, int64_t now)
     t->type = req->type;
     t->state = TASK_ST_PENDING;
     t->created_at = now;
+    /* 0xFF = 「不用每天几点」—— 0 是合法的「每天 0 点」，不能拿 0 当默认值 */
+    t->daily_hour = 0xFF;
+    t->daily_min = 0xFF;
     copy_text(t->title, sizeof(t->title), req->title);
     copy_text(t->source, sizeof(t->source), req->source);
 
@@ -582,7 +649,16 @@ static void fill_task(task_t *t, const task_req_t *req, int64_t now)
         for (int i = 0; i < req->step_count; i++) {
             t->steps[i] = req->steps[i];
         }
-        t->due_at = now + (int64_t)req->delay_minutes * 60;
+        if (req->daily_hour >= 0 && req->daily_min >= 0) {
+            /* 「每天几点」：整个流程每天重跑一遍 */
+            t->daily_hour = (uint8_t)req->daily_hour;
+            t->daily_min = (uint8_t)req->daily_min;
+            t->due_at = next_daily(now, req->daily_hour, req->daily_min);
+            t->period_sec = 86400;
+        } else {
+            t->due_at = now + (int64_t)req->delay_minutes * 60;
+            t->period_sec = 0;
+        }
         break;
     default:
         break;

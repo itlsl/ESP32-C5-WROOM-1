@@ -202,7 +202,37 @@ static void tick_cond(task_t *t, int64_t now)
     task_commit(t->id);
 }
 
-/** 流程任务：一串动作按顺序走，每步之前按步长的设定等一等。 */
+/**
+ * @brief 流程走完了：一次性就删，每天重复就排到明天同一时刻。
+ */
+static void flow_finished(task_t *t, int64_t now)
+{
+    t->run_count++;
+    t->last_run_at = now;
+
+    if (t->daily_hour != 0xFF) {
+        /* 「每天几点」：整个流程明天同一时刻再跑一遍 */
+        t->state = TASK_ST_PENDING;
+        t->cur_step = 0;
+        t->due_at = task_next_daily(now, t->daily_hour, t->daily_min);
+        task_commit(t->id);
+        return;
+    }
+    if (task_is_once(t)) {
+        /* 流程是一次性的：走完就删 */
+        finish_once(t);
+        return;
+    }
+    t->state = TASK_ST_DONE;
+    task_commit(t->id);
+}
+
+/**
+ * @brief 流程任务：一串动作按顺序走，每步之前按步长的设定等一等。
+ *
+ * 每一步都可以带条件（温度阈值）。**条件不满足就停在那一步等着** ——
+ * 流程的顺序不能乱跳，后面的步骤等前面的条件满足再说。
+ */
 static void tick_flow(task_t *t, int64_t now)
 {
     if (now < 0) {
@@ -225,25 +255,31 @@ static void tick_flow(task_t *t, int64_t now)
         return;
     }
     if (t->cur_step >= t->step_count) {
-        t->state = TASK_ST_DONE;
-        task_commit(t->id);
+        flow_finished(t, now);
         return;
     }
 
-    run_action(&t->steps[t->cur_step].act, t->title);
+    /* 这一步带条件吗？不满足就停在这儿等着，下一秒再看 */
+    const task_step_t *step = &t->steps[t->cur_step];
+    if (step->has_cond) {
+        float temp = 0.0f;
+        if (sensor_read_temperature(&temp) != ESP_OK) {
+            return; /* 传感器读不到，等下一轮 */
+        }
+        bool hit = (step->cond_above != 0) ? (temp > step->cond_temp)
+                                         : (temp < step->cond_temp);
+        if (!hit) {
+            return; /* 条件不满足：流程卡在这一步 */
+        }
+    }
+
+    run_action(&step->act, t->title);
     t->cur_step++;
     if (t->cur_step >= t->step_count) {
-        t->run_count++;
-        t->last_run_at = now;
-        if (task_is_once(t)) {
-            /* 流程是一次性的：走完就删 */
-            finish_once(t);
-            return;
-        }
-        t->state = TASK_ST_DONE;
-    } else {
-        t->due_at = now + t->steps[t->cur_step].wait_sec;
+        flow_finished(t, now);
+        return;
     }
+    t->due_at = now + t->steps[t->cur_step].wait_sec;
     task_commit(t->id);
 }
 

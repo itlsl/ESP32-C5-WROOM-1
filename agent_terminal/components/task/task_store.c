@@ -55,6 +55,8 @@ static char *task_to_json(const task_t *t)
     cJSON_AddNumberToObject(root, "cs", t->cur_step);
     cJSON_AddNumberToObject(root, "gi", t->group_id);
     cJSON_AddNumberToObject(root, "cf", t->cond_fired);
+    cJSON_AddNumberToObject(root, "dh", t->daily_hour);
+    cJSON_AddNumberToObject(root, "dm", t->daily_min);
 
     if (t->step_count > 0) {
         cJSON *arr = cJSON_AddArrayToObject(root, "sp");
@@ -65,6 +67,9 @@ static char *task_to_json(const task_t *t)
             cJSON_AddNumberToObject(s, "o", t->steps[i].act.relay_on ? 1 : 0);
             cJSON_AddNumberToObject(s, "d", t->steps[i].act.duty);
             cJSON_AddNumberToObject(s, "w", t->steps[i].wait_sec);
+            cJSON_AddNumberToObject(s, "hc", t->steps[i].has_cond);
+            cJSON_AddNumberToObject(s, "ca", t->steps[i].cond_above);
+            cJSON_AddNumberToObject(s, "ct", t->steps[i].cond_temp);
             cJSON_AddItemToArray(arr, s);
         }
     }
@@ -91,6 +96,9 @@ static bool task_from_json(const char *json, task_t *t)
         return false;
     }
     memset(t, 0, sizeof(*t));
+    /* 0xFF = 「不用每天几点」—— 老记录没有这个字段，别把 0 当成「每天 0 点」 */
+    t->daily_hour = 0xFF;
+    t->daily_min = 0xFF;
 
     cJSON *v;
 #define GET_NUM(key, dst)                          \
@@ -124,6 +132,8 @@ static bool task_from_json(const char *json, task_t *t)
     GET_NUM("cs", t->cur_step);
     GET_NUM("gi", t->group_id);
     GET_NUM("cf", t->cond_fired);
+    GET_NUM("dh", t->daily_hour);
+    GET_NUM("dm", t->daily_min);
     GET_NUM64("da", t->due_at);
     GET_NUM64("cr", t->created_at);
     GET_NUM64("lr", t->last_run_at);

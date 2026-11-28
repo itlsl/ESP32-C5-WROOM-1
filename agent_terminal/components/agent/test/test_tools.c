@@ -227,6 +227,58 @@ static void test_sanitize_text(void)
     CHECK(out[0] == '\0', "空输入应该得到空串");
 }
 
+static void test_flow_tool(void)
+{
+    printf("流程工具：步骤、等待、条件\n");
+    tool_check_t ck;
+
+    /* 正常流程：每步一个动作 + 等待 + 可选条件 */
+    tool_check("create_flow",
+               "{\"title\":\"夜间通风\",\"steps\":["
+               "{\"act\":\"relay\",\"ch\":1,\"on\":true},"
+               "{\"act\":\"relay\",\"ch\":1,\"on\":false,\"wait\":300},"
+               "{\"act\":\"relay\",\"ch\":2,\"on\":true,\"temp\":30,\"above\":true}]}",
+               &ck);
+    CHECK(ck.accepted, "流程应该放行：%s", ck.reason);
+    CHECK(ck.task.type == TASK_TYPE_FLOW, "类型不对");
+    CHECK(ck.task.step_count == 3, "步数不对，实际 %d", (int)ck.task.step_count);
+    CHECK(ck.task.steps[1].wait_sec == 300, "第二步等待时间不对");
+    CHECK(ck.task.steps[0].has_cond == 0, "第一步不该带条件");
+    CHECK(ck.task.steps[2].has_cond == 1, "第三步该带条件");
+    CHECK(ck.task.steps[2].cond_above == 1, "第三步条件方向不对");
+    CHECK(ck.task.steps[2].cond_temp == 30.0f, "第三步阈值不对");
+
+    /* 没给 steps */
+    tool_check("create_flow", "{\"title\":\"x\"}", &ck);
+    CHECK(!ck.accepted, "没有 steps 应该拒绝");
+
+    /* steps 是空数组 */
+    tool_check("create_flow", "{\"title\":\"x\",\"steps\":[]}", &ck);
+    CHECK(!ck.accepted, "空 steps 应该拒绝");
+
+    /* 等待超过一小时 */
+    tool_check("create_flow",
+               "{\"title\":\"x\",\"steps\":["
+               "{\"act\":\"relay\",\"ch\":1,\"on\":true,\"wait\":99999}]}",
+               &ck);
+    CHECK(!ck.accepted, "等待超过一小时应该拒绝");
+
+    /* 步骤里的非法通道 */
+    tool_check("create_flow",
+               "{\"title\":\"x\",\"steps\":[{\"act\":\"relay\",\"ch\":9,\"on\":true}]}",
+               &ck);
+    CHECK(!ck.accepted, "步骤里的非法通道应该拒绝");
+
+    /* 每天几点开始的流程 */
+    tool_check("create_flow",
+               "{\"title\":\"每天夜里的流程\",\"daily\":\"22:00\",\"steps\":["
+               "{\"act\":\"relay\",\"ch\":1,\"on\":true}]}",
+               &ck);
+    CHECK(ck.accepted, "每天几点的流程应该放行：%s", ck.reason);
+    CHECK(ck.task.daily_hour == 22 && ck.task.daily_min == 0, "每天几点解析错：%d:%d",
+          (int)ck.task.daily_hour, (int)ck.task.daily_min);
+}
+
 static void test_task_tools(void)
 {
     printf("任务工具\n");
@@ -348,6 +400,7 @@ int main(void)
     test_tool_defs();
     test_sanitize_text();
     test_task_tools();
+    test_flow_tool();
 
     if (g_failures == 0) {
         printf("全部通过\n");

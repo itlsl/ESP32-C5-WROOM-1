@@ -52,6 +52,9 @@ void task_commit(uint32_t id);
 /** 现在几点（epoch 秒）；没有墙钟时返回 -1。 */
 int64_t task_now(void);
 
+/** 下一次「几点几分」的 epoch 秒（本地时区，UTC+8）。 */
+int64_t task_next_daily(int64_t now, int hour, int min);
+
 /**
  * @brief 任务执行完了，通知一声（往会话里冒一条）。
  *

@@ -62,16 +62,17 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
     [TOOL_CREATE_TASK] = {
         .name = "create_task",
         .description =
-            "建一条任务，让设备在将来某个时刻做某件事。kind=timer 定时 / condition 条件触发 / "
-            "flow 一串动作。title 是任务名。act=relay 开关继电器 / backlight 调背光 / remind 只提醒。"
+            "建一条任务，让设备在将来某个时刻做某件事。kind=timer 定时 / condition 条件触发。"
+            "title 是任务名。act=relay 开关继电器 / backlight 调背光 / remind 只提醒。"
             "timer 给 delay_min（多少分钟后）或 daily（每天几点如 22:00）；"
-            "condition 给 temp 加 above 加 hold_min；flow 给 steps 数组（每步带 act 和 wait）。"
+            "condition 给 temp 加 above 加 hold_min。"
             "ch 省略就是两路继电器都动。"
-            "单次 delay_min 和 flow 做完会自动从任务栏消失；"
-            "给了 repeat_min 的重复任务和 condition 一直留着。",
+            "单次 delay_min 做完会自动从任务栏消失；"
+            "给了 repeat_min 的重复任务和 condition 一直留着。"
+            "一串有先后的动作用 create_flow。",
         .parameters =
             "{\"type\":\"object\",\"properties\":{"
-            "\"kind\":{\"type\":\"string\",\"enum\":[\"timer\",\"condition\",\"flow\"]},"
+            "\"kind\":{\"type\":\"string\",\"enum\":[\"timer\",\"condition\"]},"
             "\"title\":{\"type\":\"string\"},"
             "\"source\":{\"type\":\"string\"},"
             "\"act\":{\"type\":\"string\",\"enum\":[\"relay\",\"backlight\",\"remind\"]},"
@@ -83,14 +84,37 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
             "\"daily\":{\"type\":\"string\"},"
             "\"temp\":{\"type\":\"number\"},"
             "\"above\":{\"type\":\"boolean\"},"
-            "\"hold_min\":{\"type\":\"integer\"},"
+            "\"hold_min\":{\"type\":\"integer\"}},"
+            "\"required\":[\"kind\",\"title\",\"act\"]}",
+    },
+    [TOOL_CREATE_FLOW] = {
+        .name = "create_flow",
+        .description =
+            "建一个流程任务：一串有先后的动作，做完一步接下一步。"
+            "steps 是步骤数组，每步一个动作：act=relay 开关继电器 / backlight 调背光 / remind 只提醒；"
+            "ch 省略就是两路继电器都动；wait 是这一步执行前先等多少秒（0~3600）。"
+            "要给条件就填 temp（摄氏度）和 above（true=高于才做，false=低于才做）；"
+            "不填就是无条件直接做，条件不满足就停在那一步等着。"
+            "例：{\"title\":\"夜间通风\",\"steps\":["
+            "{\"act\":\"relay\",\"ch\":1,\"on\":true},"
+            "{\"act\":\"relay\",\"ch\":1,\"on\":false,\"wait\":300},"
+            "{\"act\":\"relay\",\"ch\":2,\"on\":true,\"temp\":30,\"above\":true}]}"
+            "每天几点开始用 daily（如 22:00），几分钟后开始用 delay_min，不给就马上开始。",
+        .parameters =
+            "{\"type\":\"object\",\"properties\":{"
+            "\"title\":{\"type\":\"string\"},"
+            "\"source\":{\"type\":\"string\"},"
+            "\"delay_min\":{\"type\":\"integer\"},"
+            "\"daily\":{\"type\":\"string\"},"
             "\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{"
             "\"act\":{\"type\":\"string\",\"enum\":[\"relay\",\"backlight\",\"remind\"]},"
             "\"ch\":{\"type\":\"integer\",\"enum\":[0,1,2]},"
             "\"on\":{\"type\":\"boolean\"},"
             "\"duty\":{\"type\":\"integer\"},"
-            "\"wait\":{\"type\":\"integer\"}}}}},"     /* wait → steps.properties → items → steps → 根的 properties */
-            "\"required\":[\"kind\",\"title\",\"act\"]}",
+            "\"wait\":{\"type\":\"integer\"},"
+            "\"temp\":{\"type\":\"number\"},"
+            "\"above\":{\"type\":\"boolean\"}},\"required\":[\"act\"]}}},"
+            "\"required\":[\"title\",\"steps\"]}",
     },
     [TOOL_LIST_TASKS] = {
         .name = "list_tasks",
@@ -369,6 +393,75 @@ static bool parse_daily(cJSON *v, int32_t *hour, int32_t *min, char *reason, siz
 }
 
 /** 取一个整数参数（可正可负）。 */
+static bool get_int(cJSON *obj, const char *key, int32_t *out);
+
+/**
+ * @brief 解析任务名（title）和用户原话（source）。
+ */
+static bool parse_title_source(cJSON *args, task_req_t *req, char *reason, size_t len)
+{
+    cJSON *title = cJSON_GetObjectItem(args, "title");
+    if (!cJSON_IsString(title) || title->valuestring == NULL || title->valuestring[0] == '\0') {
+        snprintf(reason, len, "任务得有个标题");
+        return false;
+    }
+    snprintf(req->title, sizeof(req->title), "%s", title->valuestring);
+
+    /* 原始那句话：模型填就用它，不填就拿标题顶上 */
+    cJSON *src = cJSON_GetObjectItem(args, "source");
+    if (cJSON_IsString(src) && src->valuestring != NULL) {
+        snprintf(req->source, sizeof(req->source), "%s", src->valuestring);
+    } else {
+        snprintf(req->source, sizeof(req->source), "%s", req->title);
+    }
+    return true;
+}
+
+/**
+ * @brief 解析流程任务的 steps 数组。
+ *
+ * 每步 = 一个动作 + 等待（秒）+ 可选条件（温度阈值）。
+ * 条件不满足不是错误 —— 流程停在那一步等着（见 task_sched.c 的 tick_flow）。
+ */
+static bool parse_steps(cJSON *args, task_req_t *req, char *reason, size_t len)
+{
+    cJSON *steps = cJSON_GetObjectItem(args, "steps");
+    if (!cJSON_IsArray(steps)) {
+        snprintf(reason, len, "流程任务得给 steps 数组");
+        return false;
+    }
+    int n = 0;
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, steps) {
+        if (n >= TASK_STEP_MAX) {
+            break;
+        }
+        if (!parse_action(it, &req->steps[n].act, reason, len)) {
+            return false;
+        }
+        int32_t wait = 0;
+        get_int(it, "wait", &wait);
+        req->steps[n].wait_sec = wait;
+
+        cJSON *temp = cJSON_GetObjectItem(it, "temp");
+        if (cJSON_IsNumber(temp)) {
+            req->steps[n].has_cond = 1;
+            req->steps[n].cond_temp = (float)temp->valuedouble;
+            cJSON *above = cJSON_GetObjectItem(it, "above");
+            req->steps[n].cond_above =
+                (cJSON_IsBool(above) && cJSON_IsTrue(above)) ? 1 : 0;
+        }
+        n++;
+    }
+    if (n == 0) {
+        snprintf(reason, len, "steps 至少要一步");
+        return false;
+    }
+    req->step_count = (uint8_t)n;
+    return true;
+}
+
+/** 取一个整数参数（可正可负）。 */
 static bool get_int(cJSON *obj, const char *key, int32_t *out)
 {
     cJSON *v = cJSON_GetObjectItem(obj, key);
@@ -469,44 +562,14 @@ void tool_check(const char *name, const char *args_json, tool_check_t *out)
                         sizeof(out->reason));
 
         if (ok) {
-            cJSON *title = cJSON_GetObjectItem(args, "title");
-            if (!cJSON_IsString(title) || title->valuestring == NULL ||
-                title->valuestring[0] == '\0') {
-                snprintf(out->reason, sizeof(out->reason), "任务得有个标题");
-                ok = false;
-            } else {
-                snprintf(req->title, sizeof(req->title), "%s", title->valuestring);
-                /* 原始那句话：模型填就用它，不填就拿标题顶上 */
-                cJSON *src = cJSON_GetObjectItem(args, "source");
-                if (cJSON_IsString(src) && src->valuestring != NULL) {
-                    snprintf(req->source, sizeof(req->source), "%s", src->valuestring);
-                } else {
-                    snprintf(req->source, sizeof(req->source), "%s", req->title);
-                }
-            }
+            ok = parse_title_source(args, req, out->reason, sizeof(out->reason));
         }
 
         /* 流程任务的动作在 steps 里，其它类型在顶层 */
         if (ok) {
             cJSON *steps = cJSON_GetObjectItem(args, "steps");
             if (cJSON_IsArray(steps)) {
-                int n = 0;
-                cJSON *it = NULL;
-                cJSON_ArrayForEach(it, steps) {
-                    if (n >= TASK_STEP_MAX) {
-                        break;
-                    }
-                    if (!parse_action(it, &req->steps[n].act, out->reason,
-                                      sizeof(out->reason))) {
-                        ok = false;
-                        break;
-                    }
-                    int32_t wait = 0;
-                    get_int(it, "wait", &wait);
-                    req->steps[n].wait_sec = wait;
-                    n++;
-                }
-                req->step_count = (uint8_t)n;
+                ok = parse_steps(args, req, out->reason, sizeof(out->reason));
             } else {
                 ok = parse_action(args, &req->act, out->reason, sizeof(out->reason));
             }
@@ -539,6 +602,43 @@ void tool_check(const char *name, const char *args_json, tool_check_t *out)
         }
 
         /* 交给任务模块再判一遍：时间、步数、通道、亮度都在那边有更细的规矩 */
+        if (ok) {
+            char reason[72];
+            if (task_check(req, reason, sizeof(reason)) != ESP_OK) {
+                snprintf(out->reason, sizeof(out->reason), "%s", reason);
+                ok = false;
+            }
+        }
+        if (ok) {
+            out->accepted = true;
+        }
+        break;
+    }
+    case TOOL_CREATE_FLOW: {
+        task_req_t *req = &out->task;
+        req->type = TASK_TYPE_FLOW;
+        /* memset 把这里清成了 0，而 0 是合法的「每天 0 点」——
+           不显式改成 -1，「每天几点」就会被误当成「每天 0 点」。 */
+        req->daily_hour = -1;
+        req->daily_min = -1;
+
+        bool ok = parse_title_source(args, req, out->reason, sizeof(out->reason));
+        if (ok) {
+            ok = parse_steps(args, req, out->reason, sizeof(out->reason));
+        }
+        if (ok) {
+            int32_t v = 0;
+            if (get_int(args, "delay_min", &v)) {
+                req->delay_minutes = v;
+            }
+            cJSON *daily = cJSON_GetObjectItem(args, "daily");
+            if (daily != NULL && !cJSON_IsNull(daily)) {
+                ok = parse_daily(daily, &req->daily_hour, &req->daily_min, out->reason,
+                                 sizeof(out->reason));
+            }
+        }
+
+        /* 交给任务模块再判一遍：步数、等待时长、条件范围都在那边有规矩 */
         if (ok) {
             char reason[72];
             if (task_check(req, reason, sizeof(reason)) != ESP_OK) {

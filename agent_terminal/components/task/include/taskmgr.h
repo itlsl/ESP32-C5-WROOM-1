@@ -85,7 +85,10 @@ extern "C" {
 #define TASK_SOURCE_MAX 64
 
 /** 流程任务最多几步。 */
-#define TASK_STEP_MAX 4
+#define TASK_STEP_MAX 6
+
+/** 流程里一步的等待上限（秒）。超过一小时的等待不合理 —— 流程会一直占着位置。 */
+#define TASK_STEP_WAIT_MAX 3600
 
 /** 设备所在时区（秒）。本项目面向国内用户，固定 UTC+8。 */
 #define TASK_TZ_OFFSET_SEC (8 * 3600)
@@ -127,7 +130,10 @@ typedef struct {
 /** 流程任务的一步。 */
 typedef struct {
     task_action_t act;
-    int32_t wait_sec; /**< 执行这一步之前先等多少秒 */
+    int32_t wait_sec;  /**< 执行这一步之前先等多少秒 */
+    uint8_t has_cond;  /**< 这一步带条件吗（不带就无条件直接做） */
+    uint8_t cond_above; /**< 1 = 高于阈值才做，0 = 低于阈值才做 */
+    float cond_temp;   /**< 条件阈值（摄氏度） */
 } task_step_t;
 
 /** 一条任务。 */
@@ -140,6 +146,8 @@ typedef struct {
     uint8_t cur_step;      /**< 流程任务当前走到第几步 */
     uint8_t cond_above;    /**< 1 = 高于阈值触发，0 = 低于触发 */
     uint8_t cond_fired;    /**< 条件已触发过（边沿触发：条件持续满足不重复执行） */
+    uint8_t daily_hour;    /**< 每天几点开始（流程任务用；0~23，0xFF = 不用） */
+    uint8_t daily_min;     /**< 每天几分开始（流程任务用；0~59，0xFF = 不用） */
 
     task_action_t action;  /**< 定时/条件任务要做的动作 */
     float cond_temp;       /**< 条件阈值（摄氏度） */

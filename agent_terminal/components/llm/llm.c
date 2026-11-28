@@ -35,9 +35,9 @@
 
 static const char *TAG = "llm";
 
-/* 信任锚：叶证书的直接签发者（DNSPod DV TLS RSA CA 2025），有效期到 2035-01-07。
+/* 信任锚：叶证书的**直接签发者**（DNSPod DV TLS RSA CA 2025）。
  *
- * 为什么不直接用 IDF 的证书包（esp_crt_bundle_attach）：
+ * 为什么不用 IDF 的证书包（esp_crt_bundle_attach）：
  *   api.minimax.cn 的服务端证书链是**交叉签名**的 —— 链上的
  *   `DigiCert Global Root G2` 那张是被 `DigiCert Global Root CA` 交叉签的，
  *   而证书包里的 G2 是自签副本：公钥相同、签名者不同。
@@ -45,10 +45,10 @@ static const char *TAG = "llm";
  *   "Certificate matched but signature verification failed"，握手直接失败
  *   （PC 上 openssl 验同一条链是通的，说明链本身没问题）。
  *
- *   钉住叶证书的直接签发者，就只需要验 leaf 的 sha256WithRSA 签名，
- *   不碰交叉签名那一级。
+ * 只钉直接签发者这一张：mbedTLS 验到**信任锚**就收尾，不会再往根上追，
+ * 所以链上那张交叉签名的 G2 用不上（钉它只是白占一份 PSA 公钥和内存）。
  *
- *   代价：MiniMax 换了这张中间 CA 就得更新本文件（有效期到 2035 年，轮换概率低）。
+ * 代价：MiniMax 换了这张中间 CA 就得更新本文件（有效期到 2035 年，轮换概率低）。
  */
 extern const char minimax_ca_pem_start[] asm("_binary_minimax_ca_pem_start");
 extern const char minimax_ca_pem_end[] asm("_binary_minimax_ca_pem_end");
@@ -57,7 +57,10 @@ extern const char deepseek_ca_pem_end[] asm("_binary_deepseek_ca_pem_end");
 
 /* esp_http_client 用 strlen() 取长度，所以 PEM 必须自己补 NUL 结尾
  * （EMBED_FILES 嵌进来的数据不带结尾的 NUL）。
- * 只装一张 —— 装得下多少是堆的问题，见 load_ca_for_endpoint 的注释。 */
+ *
+ * 大小按实际字节定：PEM 一共 1984 字节，2048 够用。
+ * 这块是静态内存，每省 1 字节都是给堆腾的 —— 握手时要一整块连续内存
+ * 做 RSA-4096 验签（见 ca_selfcheck 的说明），静态区越大堆越碎。 */
 static char s_ca_pem[2048];
 
 #define NVS_NAMESPACE "agent_llm"
@@ -80,16 +83,17 @@ static char s_ca_pem[2048];
 #define READ_CHUNK 1024
 
 /**
- * @brief 请求体静态缓冲：TLS 握手发生在发送之前，body 留在堆上会切碎「最大连续块」。
+ * @brief 请求体缓冲：直接在堆上按需分配，不再占用 16KB 静态内存。
  *
- * 大小是算出来的：system 提示（≤1.5KB）+ 工具定义（~1KB）+ 历史（≤1.6KB）
- * + 提问（≤512B）+ 工具结果回填（≤2.1KB）≈ 6.7KB，留 1.5KB 余量。
+ * 原来这块是 16KB 的静态数组（固定上限 + 转拷贝）。现在改成堆上分配：
+ * 静态区每一字节都是从堆里抠出来的，而 TLS 握手要一整块**连续**内存
+ * 做 RSA-4096 验签（服务端中间 CA 是 4096 位，C5 的硬件加速只到 3072 位，
+ * 要落回软件模幂），静态区越大堆就越碎，握手就越容易申请不到。
  *
- * 装不下时的症状很像网络故障：请求发不出去，服务端一直等，
- * 页面上表现为「模型服务没回话」。所以宁可给足也别卡在这儿。
+ * 请求体大小本来就随对话变化（system 提示 + 工具定义 + 历史 + 工具结果），
+ * 堆上按需分配正好：多少要多少，没有固定上限，也不会浪费。
  */
-#define BODY_BUF_MAX 8192
-static char s_body_buf[BODY_BUF_MAX];
+#define BODY_BUF_MAX 16384   /**< 请求体上限：超了明确报错，但不再对应一块静态内存 */
 
 /** 读错误响应体时的上限。 */
 #define ERR_BODY_MAX 256
@@ -382,16 +386,29 @@ static esp_err_t load_ca_for_endpoint(const char *url)
 }
 
 /**
- * @brief 自检一下钉的信任锚能不能解析。
+ * @brief 启动时把钉的信任锚解析一遍（自检）。
  *
- * 只在启动时做一次 —— 解析证书要几 KB 堆，不能在发请求前做（那时堆最紧）。
+ * 顺带有个副作用很重要：mbedTLS 把证书里的公钥导入 **PSA 密钥库**，
+ * 而 PSA 的易失密钥槽是**第一次导入时一整块连续内存**（十几个槽 × 槽结构体大小）。
+ * 这块内存在进程内**只分配一次**（只有进程退出时才整体释放），
+ * 所以「第一次导入发生在什么时候」很关键：开机时堆还空，申请得到；
+ * 等到握手时堆已经被 TLS 收/发缓冲切碎，就申请不到了 —— 报 `-141`
+ * （PSA 内存不足），签名校验随之失败，握手报 `-0x2700`（证书验不过）。
+ * 所以开机就把锚解析一遍，让 PSA 那块内存提前落位。
+ *
  * mbedTLS 4.x 的 PEM 解析要求长度**含末尾的 '\0'**。
  */
 static void ca_selfcheck(void)
 {
     mbedtls_x509_crt crt;
     mbedtls_x509_crt_init(&crt);
+    ESP_LOGI(TAG, "解析信任锚前：堆 %u，最大连续块 %u",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(0));
     int ret = mbedtls_x509_crt_parse(&crt, (const unsigned char *)s_ca_pem, strlen(s_ca_pem) + 1);
+    ESP_LOGI(TAG, "解析信任锚后：堆 %u，最大连续块 %u",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(0));
     if (ret == 0) {
         ESP_LOGI(TAG, "信任锚 %u 字节（PEM），解析正常", (unsigned)strlen(s_ca_pem));
     } else {
@@ -655,16 +672,13 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
              (unsigned)heap_caps_get_largest_free_block(0));
     /* 装不下就别发 —— 发了也是残缺的 body，服务端会一直等，
        表现成「模型服务没回话」，比直接报错难查得多。 */
-    if (body_len >= sizeof(s_body_buf)) {
+    if (body_len >= BODY_BUF_MAX) {
         free(body);
         set_err(err_msg, err_len, "请求体太大，发送缓冲装不下");
         return ESP_ERR_INVALID_SIZE;
     }
-    /* 把 body 挪进静态缓冲再握手：握手发生在发送之前，body 留在堆上会把
-       「最大连续块」切碎，SSL 上下文就申请不到了。静态缓冲不参与堆碎片。 */
-    memcpy(s_body_buf, body, body_len + 1);
-    free(body);
-    body = s_body_buf;
+    /* body 就留在堆上，握手完再释放：静态区省下 16KB，
+       换回来的连续内存比请求体本身占的那点大得多（见上面 BODY_BUF_MAX 的说明）。 */
 
     esp_http_client_config_t cfg = {
         .url = url,
@@ -687,6 +701,7 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == NULL) {
         set_err(err_msg, err_len, "HTTP 客户端起不来");
+        free(body);
         return ESP_FAIL;
     }
 
@@ -779,6 +794,7 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
 out:
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
+    free(body);
     /* 每次请求都要 9KB 连续堆做 TLS 握手 —— 连着几次请求会把堆搞碎。
        打印出来才看得见是哪一轮开始不够的。 */
     ESP_LOGI(TAG, "本次请求结束，剩余堆 %u 字节", (unsigned)esp_get_free_heap_size());

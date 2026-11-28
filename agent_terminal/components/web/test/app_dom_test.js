@@ -139,16 +139,30 @@ function fetchStub(url, opts) {
       ok: true,
       json: () => Promise.resolve({
         count: 2,
+        rule_count: 3,
         time_valid: true,
+        /* 一个用户需求 = 一张卡片，需求里的每个分支是卡片里的一行 */
         tasks: [
-          { id: 1, type: '定时', title: taskTitle, state: '待执行',
-            source: '每天晚上十点把灯关掉', act: '开关继电器', act_kind: 'relay', ch: 2, on: true,
-            duty: 0, temp: 0, above: false, hold_min: 0, period_min: 1440,
-            steps: 0, due: '11-27 22:00' },
-          { id: 2, type: '条件', title: '太热就开风扇', state: '已暂停',
-            source: '温度超过30度就开风扇', act: '开关继电器', act_kind: 'relay', ch: 1, on: true,
-            duty: 0, temp: 30, above: true, hold_min: 2, period_min: 0,
-            steps: 0, due: '' },
+          { id: 1, title: taskTitle, state: '待执行', types: ['定时'],
+            source: '每天晚上十点把灯关掉',
+            rules: [
+              { id: 1, type: '定时', state: '待执行', act: '开关继电器', act_kind: 'relay',
+                ch: 2, on: true, duty: 0, temp: 0, above: false, hold_min: 0,
+                period_min: 1440, steps: 0, due: '11-27 22:00',
+                desc: '每天一次 → 继电器2通电' },
+            ] },
+          { id: 2, title: '太热就开风扇', state: '已暂停', types: ['条件'],
+            source: '温度超过30度就开风扇',
+            rules: [
+              { id: 2, type: '条件', state: '已暂停', act: '开关继电器', act_kind: 'relay',
+                ch: 1, on: true, duty: 0, temp: 30, above: true, hold_min: 2,
+                period_min: 0, steps: 0, due: '',
+                desc: '温度高于30.0℃持续2分钟时 → 继电器1通电' },
+              { id: 3, type: '条件', state: '待执行', act: '开关继电器', act_kind: 'relay',
+                ch: 0, on: false, duty: 0, temp: 25, above: false, hold_min: 0,
+                period_min: 0, steps: 0, due: '',
+                desc: '温度低于25.0℃时 → 继电器全部断开' },
+            ] },
         ],
       }),
     });
@@ -271,11 +285,24 @@ CHECK(currentView() === 'task', '切过 Tab 再进设置，返回应回任务页
   CHECK(ids.taskHeroTitle.textContent === '2 条任务',
         '任务数应显示在身份卡标题上，实际「' + ids.taskHeroTitle.textContent + '」');
   CHECK(ids.taskList.innerHTML.includes('每天22点关灯'), '任务标题应出现在列表里');
-  CHECK(ids.taskList.innerHTML.includes('继电器 2 通电'),
-        '任务动作要拼成人话，实际「' + ids.taskList.innerHTML + '」');
-  CHECK(ids.taskList.innerHTML.includes('温度高于 30℃ 持续 2 分钟'),
-        '条件任务的条件要拼成人话');
-  CHECK(ids.taskList.innerHTML.includes('每天一次'), '周期任务要说清多久一次');
+
+  /* 一个需求一张卡片，需求里的分支是卡片里的行 */
+  const cards = (ids.taskList.innerHTML.match(/class="task-item"/g) || []).length;
+  CHECK(cards === 2, '两个需求应该是两张卡片，实际 ' + cards + ' 张');
+  const rules = (ids.taskList.innerHTML.match(/class="task-rule"/g) || []).length;
+  CHECK(rules === 3, '三条规则应该是三行，实际 ' + rules + ' 行');
+
+  /* 类型徽章要标出来 */
+  CHECK(ids.taskList.innerHTML.includes('task-badge-定时'), '定时类型要有徽章');
+  CHECK(ids.taskList.innerHTML.includes('task-badge-条件'), '条件类型要有徽章');
+
+  /* 规则行说清「什么时候 → 做什么」 */
+  CHECK(ids.taskList.innerHTML.includes('每天一次 → 继电器2通电'),
+        '定时规则要说清多久一次，实际「' + ids.taskList.innerHTML + '」');
+  CHECK(ids.taskList.innerHTML.includes('温度高于30.0℃持续2分钟时'),
+        '条件规则要说清阈值和方向');
+  CHECK(ids.taskList.innerHTML.includes('继电器全部断开'),
+        '全部通道要写出来');
 
   /* 标题是模型写的 → 不可信输入，必须转义后再拼进 HTML */
   taskTitle = '<img src=x onerror=alert(1)>';

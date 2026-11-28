@@ -36,11 +36,47 @@ extern "C" {
 #endif
 
 #ifndef CONFIG_TASK_MAX
-#define CONFIG_TASK_MAX 32
+#define CONFIG_TASK_MAX 15
 #endif
 
-/** 任务条数上限。满了就拒绝新建 —— 不会默默挤掉老的。 */
+/**
+ * @brief 底层规则条数上限。
+ *
+ * 一条用户需求可能由好几条规则组成（「低于 25 度开、高于则关」是两条），
+ * 规则条数上限 = 组数上限 × 每组规则数上限。
+ */
 #define TASK_MAX CONFIG_TASK_MAX
+
+/**
+ * @brief 需求组数量上限 —— 任务栏里最多装几条「需求」。
+ *
+ * 底层的一条需求可能由好几条规则组成，但它们在任务栏里占**一个**位置。
+ * 所以这里限的是组数。
+ */
+#ifndef CONFIG_TASK_GROUP_MAX
+#define CONFIG_TASK_GROUP_MAX 5
+#endif
+
+#define TASK_GROUP_MAX CONFIG_TASK_GROUP_MAX
+
+/**
+ * @brief 一个需求组里最多几条规则。
+ *
+ * 「低于 25 度开继电器，高于则关」是 2 条。三条够用了 ——
+ * 再多就不是一句话能说清的需求了。
+ */
+#ifndef CONFIG_TASK_RULES_PER_GROUP_MAX
+#define CONFIG_TASK_RULES_PER_GROUP_MAX 3
+#endif
+
+#define TASK_RULES_PER_GROUP_MAX CONFIG_TASK_RULES_PER_GROUP_MAX
+
+/**
+ * @brief 「全部继电器」的通道编号。
+ *
+ * 用户说「把继电器关了」没说是哪一路时，默认就是两路都动。
+ */
+#define RELAY_CH_ALL 0
 
 /** 标题上限（UTF-8 字节）。中文一个字 3 字节，48 字节够放 16 个汉字。 */
 #define TASK_TITLE_MAX 48
@@ -83,7 +119,7 @@ typedef enum {
 /** 动作参数（按 act 解释）。 */
 typedef struct {
     task_act_t act;  /**< 动作类型 */
-    int32_t relay_ch; /**< TASK_ACT_RELAY：1 或 2 */
+    int32_t relay_ch; /**< TASK_ACT_RELAY：1 或 2；RELAY_CH_ALL(0) = 全部 */
     bool relay_on;    /**< TASK_ACT_RELAY：true 通电 */
     int32_t duty;     /**< TASK_ACT_BACKLIGHT：0~100 */
 } task_action_t;
@@ -97,11 +133,13 @@ typedef struct {
 /** 一条任务。 */
 typedef struct {
     uint32_t id;
+    uint32_t group_id;     /**< 需求组：同一句话拆出的多条任务归为一组显示 */
     uint8_t type;          /**< task_type_t */
     uint8_t state;         /**< task_state_t */
     uint8_t step_count;    /**< 流程任务的总步数 */
     uint8_t cur_step;      /**< 流程任务当前走到第几步 */
     uint8_t cond_above;    /**< 1 = 高于阈值触发，0 = 低于触发 */
+    uint8_t cond_fired;    /**< 条件已触发过（边沿触发：条件持续满足不重复执行） */
 
     task_action_t action;  /**< 定时/条件任务要做的动作 */
     float cond_temp;       /**< 条件阈值（摄氏度） */
@@ -129,6 +167,7 @@ typedef struct {
  */
 typedef struct {
     uint8_t type;           /**< task_type_t */
+    uint32_t group_id;      /**< 需求组：0 = 不分组（自己一个组） */
     char title[TASK_TITLE_MAX];
     char source[TASK_SOURCE_MAX];
 
@@ -184,6 +223,75 @@ esp_err_t task_add(task_req_t *req, uint32_t *out_id);
 
 /** 删除一条任务。 */
 esp_err_t task_delete(uint32_t id);
+
+/**
+ * @brief 申请一个新的需求组号。
+ *
+ * **一个用户需求 = 一个组。** 需求里说了几个分支（「低于 25 度开、高于则关」），
+ * 底层就建几条任务，但它们共用一个组号 —— 任务栏按组显示成一条。
+ *
+ * 组号单调递增，不复用。重启后从表里最大的组号往后排，旧的组不会被打散。
+ */
+uint32_t task_group_alloc(void);
+
+/**
+ * @brief 删除一个需求组里的全部任务。
+ *
+ * 任务栏上的「删除」作用于整条需求 —— 用户看到的是一条，不该只删掉半截。
+ *
+ * @param group_id 组号
+ */
+esp_err_t task_delete_group(uint32_t group_id);
+
+/**
+ * @brief 暂停 / 恢复一个需求组里的全部任务。
+ *
+ * @param group_id 组号
+ * @param paused   true = 暂停
+ */
+esp_err_t task_set_group_paused(uint32_t group_id, bool paused);
+
+/**
+ * @brief 把一条任务描述成一句人话。
+ *
+ * 「温度低于 25℃ → 继电器全部通电」。网页的任务卡片和给模型看的清单都用它，
+ * 免得两处各写一套措辞、慢慢对不上。
+ *
+ * @param t   任务
+ * @param out 输出缓冲
+ * @param len 缓冲长度
+ */
+void task_describe_one(const task_t *t, char *out, size_t len);
+
+/**
+ * @brief 一个需求组的快照 —— 网页渲染一张卡片要的东西。
+ *
+ * 一个用户需求 = 一个组。需求里说了几个分支（「低于 25 度开、高于则关」），
+ * 底层就是几条任务，但它们在任务栏里占**一张卡片**。
+ */
+typedef struct {
+    uint32_t group_id;                    /**< 组号 */
+    uint32_t task_ids[TASK_RULES_PER_GROUP_MAX]; /**< 组内各条任务的编号 */
+    uint8_t task_count;                   /**< 组内任务条数 */
+    uint8_t type_mask;                    /**< 组内出现过的任务类型（位掩码，按 task_type_t 位） */
+    uint8_t state_mask;                   /**< 组内出现过的任务状态（位掩码，按 task_state_t 位） */
+    char title[TASK_TITLE_MAX];           /**< 组标题：取组内第一条任务的标题 */
+    char source[TASK_SOURCE_MAX];         /**< 组来源：取组内第一条任务的原始那句话 */
+} task_group_t;
+
+/**
+ * @brief 取需求组列表。
+ *
+ * 按组在表里首次出现的顺序排列。**一次只搬一个组** —— 组里带着标题和来源，
+ * 几十个组一起搬会撑爆调用方的栈。
+ *
+ * @param index 序号
+ * @param out   输出
+ */
+esp_err_t task_group_at(int index, task_group_t *out);
+
+/** 当前的需求组个数。 */
+int task_group_count(void);
 
 /** 暂停 / 恢复一条任务。 */
 esp_err_t task_set_paused(uint32_t id, bool paused);

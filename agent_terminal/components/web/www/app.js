@@ -451,34 +451,12 @@ function esc(s) {
   }[c]));
 }
 
-/** 任务要做的事，说成人话。 */
-function taskActText(t) {
-  if (t.act_kind === 'relay') {
-    return '继电器 ' + t.ch + (t.on ? ' 通电' : ' 断开');
-  }
-  if (t.act_kind === 'backlight') {
-    return '背光 ' + t.duty + '%';
-  }
-  return '只提醒';
-}
-
-/** 什么时候做，说成人话。 */
-function taskWhenText(t) {
-  if (t.type === '条件') {
-    return '温度' + (t.above ? '高于 ' : '低于 ') + t.temp + '℃ 持续 ' + t.hold_min + ' 分钟';
-  }
-  if (t.type === '流程') {
-    return '共 ' + t.steps + ' 步';
-  }
-  if (t.period_min >= 1440) {
-    return '每天一次';
-  }
-  if (t.period_min > 0) {
-    return '每 ' + t.period_min + ' 分钟一次';
-  }
-  return '只做一次';
-}
-
+/**
+ * 任务栏：一个用户需求 = 一张卡片。
+ *
+ * 卡片的标题是需求名，类型徽章标着「定时 / 条件 / 流程」，
+ * 需求里的每个分支（规则）作为卡片里的一行。
+ */
 function renderTasks(d) {
   const hero = $('taskHeroTitle');
   const list = $('taskList');
@@ -493,13 +471,16 @@ function renderTasks(d) {
   hero.textContent = d.tasks.length + ' 条任务';
   list.innerHTML = d.tasks.map((t) => {
     const paused = t.state === '已暂停';
-    const bits = [esc(t.type), esc(t.state), esc(taskActText(t))].join(' · ');
-    const when = esc(taskWhenText(t)) + (t.due ? ' · 下次 ' + esc(t.due) : '');
+    const badges = (t.types || []).map((ty) =>
+      '<span class="task-badge task-badge-' + esc(ty) + '">' + esc(ty) + '</span>').join('');
+    const rules = (t.rules || []).map((r) => {
+      const due = r.due ? ' · 下次 ' + esc(r.due) : '';
+      return '<li class="task-rule">' + esc(r.desc) + due + '</li>';
+    }).join('');
     return '<div class="task-item">'
       + '<div class="task-main">'
-      + '<div class="task-title">' + esc(t.title) + '</div>'
-      + '<div class="task-meta">' + bits + '</div>'
-      + '<div class="task-sub">' + when + '</div>'
+      + '<div class="task-title">' + badges + esc(t.title) + '</div>'
+      + '<ul class="task-rules">' + rules + '</ul>'
       + '<div class="task-src">来源：' + esc(t.source) + '</div>'
       + '</div>'
       + '<div class="task-ops">'

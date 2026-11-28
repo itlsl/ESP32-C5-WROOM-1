@@ -35,7 +35,7 @@ static const char *TAG = "task_sched";
 /**
  * @brief 执行一个动作，并往会话里通知一声。
  *
- * 参数在这里再判一次：通道必须还是 1 或 2，亮度必须还在 0~100。
+ * 参数在这里再判一次：通道必须是 0（全部）、1 或 2，亮度必须还在 0~100。
  */
 static void run_action(const task_action_t *act, const char *title)
 {
@@ -43,14 +43,20 @@ static void run_action(const task_action_t *act, const char *title)
 
     switch ((task_act_t)act->act) {
     case TASK_ACT_RELAY: {
-        if (act->relay_ch != 1 && act->relay_ch != 2) {
+        if (act->relay_ch < RELAY_CH_ALL || act->relay_ch > 2) {
             ESP_LOGE(TAG, "任务「%s」的继电器通道不对（%d），不执行", title,
                      (int)act->relay_ch);
             return;
         }
-        relay_set((relay_id_t)(act->relay_ch - 1), act->relay_on);
-        snprintf(line, sizeof(line), "⚡ 任务「%s」：继电器 %d %s", title,
-                 (int)act->relay_ch, act->relay_on ? "已吸合（通电）" : "已断开");
+        if (act->relay_ch == RELAY_CH_ALL) {
+            relay_set_all(act->relay_on);
+            snprintf(line, sizeof(line), "⚡ 任务「%s」：继电器全部 %s", title,
+                     act->relay_on ? "已吸合（通电）" : "已断开");
+        } else {
+            relay_set((relay_id_t)(act->relay_ch - 1), act->relay_on);
+            snprintf(line, sizeof(line), "⚡ 任务「%s」：继电器 %d %s", title,
+                     (int)act->relay_ch, act->relay_on ? "已吸合（通电）" : "已断开");
+        }
         break;
     }
     case TASK_ACT_BACKLIGHT: {
@@ -118,7 +124,17 @@ static void tick_timer(task_t *t, int64_t now)
     task_commit(t->id);
 }
 
-/** 条件任务：条件连续满足够久就做一次，然后继续等下一次。 */
+/**
+ * @brief 条件任务：**边沿触发** —— 条件从不满足变成满足时做一次。
+ *
+ * 为什么不是「条件一直满足就一直做」：
+ * 「低于 25 度开继电器、高于则关」是两条规则。边沿触发时，
+ * 温度掉到 25 以下 → 开一次；温度回升到 25 以上 → 关一次。
+ * 两条合起来就是个恒温器。要是条件满足期间反复做，
+ * 「低于 25 度」那条会在温度一直低的时候每秒开一次。
+ *
+ * cond_fired 记着「这一轮已经做过」，条件断了才清零重新武装。
+ */
 static void tick_cond(task_t *t, int64_t now)
 {
     if (t->state != TASK_ST_PENDING) {
@@ -132,7 +148,11 @@ static void tick_cond(task_t *t, int64_t now)
     bool hit = (t->cond_above != 0) ? (temp > t->cond_temp) : (temp < t->cond_temp);
     if (!hit) {
         t->cond_since = 0; /* 条件断了，重新计时 */
+        t->cond_fired = 0; /* 重新武装 —— 下次满足时又能做一次 */
         return;
+    }
+    if (t->cond_fired) {
+        return; /* 这一轮已经做过了，等条件断掉 */
     }
     if (t->cond_since == 0) {
         t->cond_since = now;
@@ -150,7 +170,8 @@ static void tick_cond(task_t *t, int64_t now)
     run_action(&t->action, t->title);
     t->run_count++;
     t->last_run_at = now;
-    t->cond_since = 0; /* 重新开始数下一轮 */
+    t->cond_since = 0;
+    t->cond_fired = 1;
 
     if (!budget_left(t)) {
         t->state = TASK_ST_DONE;

@@ -48,6 +48,16 @@ static task_req_t base_timer(void)
     return r;
 }
 
+/** 清空任务表。 */
+static void clear_all(void)
+{
+    while (task_count() > 0) {
+        task_t one;
+        task_list(&one, 1);
+        task_delete(one.id);
+    }
+}
+
 /* ---------------------------------------------------------------- 定时任务 */
 
 static void test_timer_accept(void)
@@ -112,8 +122,12 @@ static void test_action_params(void)
     CHECK(task_check(&r, reason, sizeof(reason)) != ESP_OK, "继电器通道 3 必须拒绝，不能钳到 1");
 
     r = base_timer();
-    r.act.relay_ch = 0;
-    CHECK(task_check(&r, reason, sizeof(reason)) != ESP_OK, "继电器通道 0 必须拒绝");
+    r.act.relay_ch = -1;
+    CHECK(task_check(&r, reason, sizeof(reason)) != ESP_OK, "继电器通道 -1 必须拒绝");
+
+    r = base_timer();
+    r.act.relay_ch = RELAY_CH_ALL;
+    CHECK(task_check(&r, reason, sizeof(reason)) == ESP_OK, "通道 0（全部）应该放行：%s", reason);
 
     r = base_timer();
     r.act.relay_ch = 2;
@@ -253,14 +267,24 @@ static void test_table(void)
 static void test_table_full(void)
 {
     printf("任务表：满了会拒绝\n");
+    clear_all();
 
-    task_req_t r = base_timer();
-    for (int i = 0; i < TASK_MAX; i++) {
-        CHECK(task_add(&r, NULL) == ESP_OK, "第 %d 条应该能建", i);
+    /* 装满：5 个需求 × 每组 3 条 = 15 条底层规则 */
+    for (int g = 0; g < TASK_GROUP_MAX; g++) {
+        uint32_t gid = task_group_alloc();
+        for (int r = 0; r < TASK_RULES_PER_GROUP_MAX; r++) {
+            task_req_t req = base_timer();
+            req.group_id = gid;
+            snprintf(req.title, sizeof(req.title), "需求 %d 规则 %d", g, r);
+            CHECK(task_add(&req, NULL) == ESP_OK, "第 %d 组的第 %d 条应该能建", g, r);
+        }
     }
     CHECK(task_count() == TASK_MAX, "应该有 %d 条，实际 %d", TASK_MAX, task_count());
+    CHECK(task_group_count() == TASK_GROUP_MAX, "应该有 %d 个需求，实际 %d", TASK_GROUP_MAX,
+          task_group_count());
 
     /* 满了 → 拒绝，不能默默挤掉老的 */
+    task_req_t r = base_timer();
     CHECK(task_add(&r, NULL) == ESP_ERR_NO_MEM, "满了应该拒绝新建");
     CHECK(task_count() == TASK_MAX, "不该悄悄挤掉老的，实际 %d", task_count());
 }
@@ -268,18 +292,17 @@ static void test_table_full(void)
 static void test_reclaim(void)
 {
     printf("任务表：已完成的任务可以让位\n");
+    clear_all();
 
-    /* 清空 */
-    while (task_count() > 0) {
-        task_t one;
-        task_list(&one, 1);
-        task_delete(one.id);
-    }
-
-    task_req_t r = base_timer();
-    task_add(&r, NULL);
-    for (int i = 0; i < TASK_MAX - 1; i++) {
-        task_add(&r, NULL);
+    /* 装满 */
+    for (int g = 0; g < TASK_GROUP_MAX; g++) {
+        uint32_t gid = task_group_alloc();
+        for (int r = 0; r < TASK_RULES_PER_GROUP_MAX; r++) {
+            task_req_t req = base_timer();
+            req.group_id = gid;
+            snprintf(req.title, sizeof(req.title), "需求 %d 规则 %d", g, r);
+            task_add(&req, NULL);
+        }
     }
     CHECK(task_count() == TASK_MAX, "应该满");
 
@@ -289,8 +312,11 @@ static void test_reclaim(void)
     task_t *table = task_table(&max);
     table[0].state = TASK_ST_DONE;
 
-    CHECK(task_add(&r, NULL) == ESP_OK, "有已完成的任务时应该能腾出位置");
-    CHECK(task_count() == TASK_MAX, "建完还是满的，实际 %d", task_count());
+    /* 但需求条数也满了 —— 已完成的只是腾出**底层**位置，
+       腾不出需求位置（任务栏还是 5 条） */
+    task_req_t r = base_timer();
+    CHECK(task_add(&r, NULL) == ESP_ERR_NO_MEM, "需求满了还是应该拒绝");
+    clear_all();
 }
 
 /* ---------------------------------------------------------------- 无墙钟 */
@@ -325,6 +351,223 @@ static void test_no_wallclock(void)
     task_set_now_cb(fake_now);
 }
 
+/* ---------------------------------------------------------------- 需求组 */
+
+static void test_group(void)
+{
+    printf("需求组：一个需求 = 一个组，组里几条规则\n");
+    clear_all();
+
+    /* 「低于25度开继电器，高于则关」→ 两条规则，一个组 */
+    uint32_t gid = task_group_alloc();
+
+    task_req_t low;
+    memset(&low, 0, sizeof(low));
+    low.type = TASK_TYPE_COND;
+    low.group_id = gid;
+    snprintf(low.title, sizeof(low.title), "温度自动控制");
+    low.daily_hour = -1;
+    low.daily_min = -1;
+    low.cond_temp = 25.0f;
+    low.cond_above = 0;
+    low.act.act = TASK_ACT_RELAY;
+    low.act.relay_ch = RELAY_CH_ALL;
+    low.act.relay_on = true;
+    CHECK(task_add(&low, NULL) == ESP_OK, "低温那条规则应该能建");
+
+    task_req_t high;
+    memset(&high, 0, sizeof(high));
+    high.type = TASK_TYPE_COND;
+    high.group_id = gid;
+    snprintf(high.title, sizeof(high.title), "温度自动控制");
+    high.daily_hour = -1;
+    high.daily_min = -1;
+    high.cond_temp = 25.0f;
+    high.cond_above = 1;
+    high.act.act = TASK_ACT_RELAY;
+    high.act.relay_ch = RELAY_CH_ALL;
+    high.act.relay_on = false;
+    CHECK(task_add(&high, NULL) == ESP_OK, "高温那条规则应该能建");
+
+    CHECK(task_count() == 2, "底层应该有两条规则，实际 %d", task_count());
+    CHECK(task_group_count() == 1, "应该只有一个需求组，实际 %d", task_group_count());
+
+    task_group_t grp;
+    CHECK(task_group_at(0, &grp) == ESP_OK, "应该能取到组");
+    CHECK(grp.group_id == gid, "组号不对");
+    CHECK(grp.task_count == 2, "组里应该两条规则，实际 %d", grp.task_count);
+    CHECK(strcmp(grp.title, "温度自动控制") == 0, "组标题不对：%s", grp.title);
+    CHECK((grp.type_mask & (1u << TASK_TYPE_COND)) != 0, "类型掩码应该含条件");
+
+    /* 组里的规则要按创建顺序排（先建的在前） */
+    CHECK(grp.task_ids[0] < grp.task_ids[1], "规则顺序应该按创建顺序，实际 %u 在 %u 前",
+          (unsigned)grp.task_ids[0], (unsigned)grp.task_ids[1]);
+
+    /* 删组 = 删整条需求 */
+    CHECK(task_delete_group(gid) == ESP_OK, "删组应该成功");
+    CHECK(task_count() == 0, "删完应该空了，实际 %d", task_count());
+    CHECK(task_group_count() == 0, "组数应该归零");
+}
+
+static void test_group_limits(void)
+{
+    printf("需求组：需求条数有上限，满了拒绝新建\n");
+    clear_all();
+
+    /* 装满 TASK_GROUP_MAX 个需求 */
+    uint32_t gids[TASK_GROUP_MAX];
+    for (int i = 0; i < TASK_GROUP_MAX; i++) {
+        gids[i] = task_group_alloc();
+        task_req_t r = base_timer();
+        r.group_id = gids[i];
+        CHECK(task_add(&r, NULL) == ESP_OK, "第 %d 个需求应该能建", i);
+    }
+    CHECK(task_group_count() == TASK_GROUP_MAX, "应该有 %d 个需求，实际 %d",
+          TASK_GROUP_MAX, task_group_count());
+
+    /* 再来一个新需求 → 拒 */
+    uint32_t gid = task_group_alloc();
+    task_req_t r = base_timer();
+    r.group_id = gid;
+    CHECK(task_add(&r, NULL) == ESP_ERR_NO_MEM, "需求满了应该拒绝新建");
+
+    /* 但往已有需求里加规则不受这个限制 —— 只要没超每组规则数上限 */
+    task_req_t more = base_timer();
+    more.group_id = gids[0];
+    snprintf(more.title, sizeof(more.title), "半小时后关灯（补充）");
+    CHECK(task_add(&more, NULL) == ESP_OK, "往已有需求里加规则应该放行");
+    CHECK(task_group_count() == TASK_GROUP_MAX, "需求数不该变，实际 %d", task_group_count());
+
+    /* 每组规则数有上限：gids[0] 已经 2 条了，再加第 3 条还行，第 4 条就该拒 */
+    task_req_t third = base_timer();
+    third.group_id = gids[0];
+    snprintf(third.title, sizeof(third.title), "第 3 条规则");
+    CHECK(task_add(&third, NULL) == ESP_OK, "第 3 条规则应该能建");
+
+    task_req_t fourth = base_timer();
+    fourth.group_id = gids[0];
+    snprintf(fourth.title, sizeof(fourth.title), "第 4 条规则");
+    CHECK(task_add(&fourth, NULL) == ESP_ERR_NO_MEM, "第 4 条规则应该被拒");
+
+    clear_all();
+}
+
+static void test_group_pause(void)
+{
+    printf("需求组：暂停整条需求\n");
+    clear_all();
+
+    uint32_t gid = task_group_alloc();
+    task_req_t r = base_timer();
+    r.group_id = gid;
+    uint32_t id = 0;
+    CHECK(task_add(&r, &id) == ESP_OK, "应该能建");
+
+    CHECK(task_set_group_paused(gid, true) == ESP_OK, "暂停组应该成功");
+    task_t got;
+    CHECK(task_get(id, &got) == ESP_OK, "应该还能取到");
+    CHECK(got.state == TASK_ST_PAUSED, "状态应该是已暂停，实际 %d", got.state);
+
+    CHECK(task_set_group_paused(gid, false) == ESP_OK, "恢复组应该成功");
+    CHECK(task_get(id, &got) == ESP_OK, "应该还能取到");
+    CHECK(got.state == TASK_ST_PENDING, "状态应该是待执行，实际 %d", got.state);
+
+    /* 恢复时条件任务要重新武装 —— 不然暂停期间一直满足的条件，
+       恢复后再也不会触发 */
+    CHECK(got.cond_fired == 0, "恢复后应该重新武装，实际 cond_fired=%d", got.cond_fired);
+    CHECK(got.cond_since == 0, "恢复后计时应该清零，实际 cond_since=%lld",
+          (long long)got.cond_since);
+
+    clear_all();
+}
+
+static void test_group_overflow(void)
+{
+    printf("需求组：老数据迁移时超出上限的老需求要丢掉\n");
+    clear_all();
+
+    /* 模拟老数据：group_id 全是 0（迁移时每条自成一组），
+       条数比任务栏能装的多。直接写表 —— task_add 自己就会拦超限的 */
+    int max = 0;
+    task_t *table = task_table(&max);
+    for (int i = 0; i < TASK_GROUP_MAX + 2; i++) {
+        memset(&table[i], 0, sizeof(task_t));
+        table[i].id = (uint32_t)(i + 1);
+        table[i].group_id = 0;
+        table[i].type = TASK_TYPE_TIMER;
+        table[i].state = TASK_ST_PENDING;
+        table[i].created_at = 1000 + i;
+        snprintf(table[i].title, sizeof(table[i].title), "老需求 %d", i);
+    }
+
+    /* 重新走一遍加载流程（相当于重启） */
+    task_loaded(TASK_GROUP_MAX + 2);
+    CHECK(task_group_count() == TASK_GROUP_MAX, "迁移后应该只剩 %d 个需求，实际 %d",
+          TASK_GROUP_MAX, task_group_count());
+    CHECK(task_count() == TASK_GROUP_MAX, "多余的规则应该一起丢掉，实际 %d", task_count());
+
+    /* 留的是最新的那几条 */
+    task_t kept;
+    CHECK(task_get_at(0, &kept) == ESP_OK, "应该还有任务");
+    CHECK(kept.created_at >= 1000 + 2, "应该保留较新的需求，实际 %lld",
+          (long long)kept.created_at);
+
+    clear_all();
+}
+
+static void test_sort_by_id(void)
+{
+    printf("加载后：任务要按编号排（NVS 遍历顺序不可靠）\n");
+    clear_all();
+
+    /* 模拟 NVS 乱序返回：编号 3、1、2 */
+    int max = 0;
+    task_t *table = task_table(&max);
+    uint32_t ids[3] = {3, 1, 2};
+    for (int i = 0; i < 3; i++) {
+        memset(&table[i], 0, sizeof(task_t));
+        table[i].id = ids[i];
+        table[i].group_id = task_group_alloc();
+        table[i].type = TASK_TYPE_TIMER;
+        table[i].state = TASK_ST_PENDING;
+        snprintf(table[i].title, sizeof(table[i].title), "任务 %u", ids[i]);
+    }
+
+    task_loaded(3);
+
+    task_t a, b, c;
+    CHECK(task_get(1, &a) == ESP_OK, "应该有任务 1");
+    CHECK(task_get(2, &b) == ESP_OK, "应该有任务 2");
+    CHECK(task_get(3, &c) == ESP_OK, "应该有任务 3");
+    CHECK(task_get_at(0, &a) == ESP_OK, "应该能取第 0 条");
+    CHECK(a.id == 1, "第 0 条应该是编号 1，实际 %u", (unsigned)a.id);
+    CHECK(task_get_at(1, &b) == ESP_OK, "应该能取第 1 条");
+    CHECK(b.id == 2, "第 1 条应该是编号 2，实际 %u", (unsigned)b.id);
+    CHECK(task_get_at(2, &c) == ESP_OK, "应该能取第 2 条");
+    CHECK(c.id == 3, "第 2 条应该是编号 3，实际 %u", (unsigned)c.id);
+
+    clear_all();
+}
+
+static void test_describe_one(void)
+{
+    printf("人话描述：一句话说清一条规则\n");
+    char buf[96];
+
+    task_t t;
+    memset(&t, 0, sizeof(t));
+    t.type = TASK_TYPE_COND;
+    t.cond_temp = 25.0f;
+    t.cond_above = 0;
+    t.action.act = TASK_ACT_RELAY;
+    t.action.relay_ch = RELAY_CH_ALL;
+    t.action.relay_on = true;
+    task_describe_one(&t, buf, sizeof(buf));
+    CHECK(strstr(buf, "低于") != NULL, "应该说低于：%s", buf);
+    CHECK(strstr(buf, "25") != NULL, "应该说阈值：%s", buf);
+    CHECK(strstr(buf, "全部") != NULL, "全部通道该写出来：%s", buf);
+}
+
 int main(void)
 {
     task_set_now_cb(fake_now);
@@ -339,6 +582,12 @@ int main(void)
     test_table_full();
     test_reclaim();
     test_no_wallclock();
+    test_group();
+    test_group_limits();
+    test_group_pause();
+    test_group_overflow();
+    test_sort_by_id();
+    test_describe_one();
 
     if (g_failures == 0) {
         printf("\n全部通过\n");

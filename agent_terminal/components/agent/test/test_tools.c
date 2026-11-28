@@ -53,17 +53,24 @@ static void test_relay_channel_out_of_range(void)
 
     const char *bad[] = {
         "{\"channel\":3,\"on\":true}",
-        "{\"channel\":0,\"on\":true}",
         "{\"channel\":-1,\"on\":true}",
         "{\"channel\":1.5,\"on\":true}",
         "{\"channel\":\"one\",\"on\":true}",
         "{\"channel\":null,\"on\":true}",
-        "{\"on\":true}",
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         tool_check("set_relay", bad[i], &ck);
         CHECK(!ck.accepted, "「%s」应该被拒，实际放行了", bad[i]);
     }
+
+    /* 不给通道 = 两路都动（用户没说是哪一路） */
+    tool_check("set_relay", "{\"on\":true}", &ck);
+    CHECK(ck.accepted, "缺 channel 应该按「全部」放行：%s", ck.reason);
+    CHECK(ck.relay_channel == 0, "缺通道应该解析成 0（全部），实际 %d", ck.relay_channel);
+
+    tool_check("set_relay", "{\"channel\":0,\"on\":true}", &ck);
+    CHECK(ck.accepted, "channel=0 应该放行：%s", ck.reason);
+    CHECK(ck.relay_channel == 0, "channel=0 应该是全部，实际 %d", ck.relay_channel);
 }
 
 static void test_relay_on_invalid(void)
@@ -76,9 +83,6 @@ static void test_relay_on_invalid(void)
 
     tool_check("set_relay", "{\"channel\":1}", &ck);
     CHECK(!ck.accepted, "缺 on 应该被拒，实际放行了");
-
-    tool_check("set_relay", "{\"on\":true}", &ck);
-    CHECK(!ck.accepted, "缺 channel 应该被拒，实际放行了");
 }
 
 static void test_backlight_duty(void)
@@ -245,6 +249,15 @@ static void test_task_tools(void)
                "\"on\":true,\"delay_min\":30}",
                &ck);
     CHECK(!ck.accepted, "通道 3 必须拒绝");
+
+    /* 不给 ch = 两路都动 */
+    tool_check("create_task",
+               "{\"kind\":\"timer\",\"title\":\"x\",\"act\":\"relay\","
+               "\"on\":true,\"delay_min\":30}",
+               &ck);
+    CHECK(ck.accepted, "缺 ch 应该按「全部」放行：%s", ck.reason);
+    CHECK(ck.task.act.relay_ch == 0, "缺 ch 应该解析成 0（全部），实际 %d",
+          (int)ck.task.act.relay_ch);
 
     /* 不认识的 kind */
     tool_check("create_task",

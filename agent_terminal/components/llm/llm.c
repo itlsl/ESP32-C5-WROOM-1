@@ -79,8 +79,16 @@ static char s_ca_pem[2048];
 /** 一次从 socket 搬多少字节。 */
 #define READ_CHUNK 1024
 
-/** 请求体静态缓冲：TLS 握手发生在发送之前，body 留在堆上会切碎「最大连续块」。 */
-#define BODY_BUF_MAX 4096
+/**
+ * @brief 请求体静态缓冲：TLS 握手发生在发送之前，body 留在堆上会切碎「最大连续块」。
+ *
+ * 大小是算出来的：system 提示（≤1.5KB）+ 工具定义（~1KB）+ 历史（≤1.6KB）
+ * + 提问（≤512B）+ 工具结果回填（≤2.1KB）≈ 6.7KB，留 1.5KB 余量。
+ *
+ * 装不下时的症状很像网络故障：请求发不出去，服务端一直等，
+ * 页面上表现为「模型服务没回话」。所以宁可给足也别卡在这儿。
+ */
+#define BODY_BUF_MAX 8192
 static char s_body_buf[BODY_BUF_MAX];
 
 /** 读错误响应体时的上限。 */

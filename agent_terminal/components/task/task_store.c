@@ -53,6 +53,8 @@ static char *task_to_json(const task_t *t)
     cJSON_AddNumberToObject(root, "lr", (double)t->last_run_at);
     cJSON_AddNumberToObject(root, "sc", t->step_count);
     cJSON_AddNumberToObject(root, "cs", t->cur_step);
+    cJSON_AddNumberToObject(root, "gi", t->group_id);
+    cJSON_AddNumberToObject(root, "cf", t->cond_fired);
 
     if (t->step_count > 0) {
         cJSON *arr = cJSON_AddArrayToObject(root, "sp");
@@ -120,6 +122,8 @@ static bool task_from_json(const char *json, task_t *t)
     GET_NUM("mg", t->min_gap_sec);
     GET_NUM("sc", t->step_count);
     GET_NUM("cs", t->cur_step);
+    GET_NUM("gi", t->group_id);
+    GET_NUM("cf", t->cond_fired);
     GET_NUM64("da", t->due_at);
     GET_NUM64("cr", t->created_at);
     GET_NUM64("lr", t->last_run_at);

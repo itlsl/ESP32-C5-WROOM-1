@@ -487,10 +487,12 @@ static void format_due(int64_t epoch, char *out, size_t len)
 }
 
 /**
- * 任务列表。
+ * 任务列表 —— **按需求组**输出。
+ *
+ * 一个用户需求 = 一张卡片。组里的几条规则（分支）作为卡片里的行。
  *
  * 一次只搬一条任务：httpd 的任务栈只有 6144 字节，
- * 32 条一起搬（7.4KB）会直接爆栈。
+ * 一次搬完所有任务会直接爆栈。所以逐条取。
  */
 static esp_err_t tasks_get(httpd_req_t *req)
 {
@@ -500,36 +502,72 @@ static esp_err_t tasks_get(httpd_req_t *req)
         return ESP_FAIL;
     }
     cJSON *arr = cJSON_AddArrayToObject(root, "tasks");
-    int n = task_count();
-    cJSON_AddNumberToObject(root, "count", n);
+    int groups = task_group_count();
+    cJSON_AddNumberToObject(root, "count", groups);
+    cJSON_AddNumberToObject(root, "rule_count", task_count());
     cJSON_AddBoolToObject(root, "time_valid", net_time_valid());
 
-    task_t t;
-    for (int i = 0; i < n; i++) {
-        if (task_get_at(i, &t) != ESP_OK) {
+    for (int g = 0; g < groups; g++) {
+        task_group_t grp;
+        if (task_group_at(g, &grp) != ESP_OK) {
             continue;
         }
         cJSON *item = cJSON_CreateObject();
-        cJSON_AddNumberToObject(item, "id", t.id);
-        cJSON_AddStringToObject(item, "type", task_type_name(t.type));
-        cJSON_AddStringToObject(item, "title", t.title);
-        cJSON_AddStringToObject(item, "state", task_state_name(t.state));
-        cJSON_AddStringToObject(item, "source", t.source);
-        cJSON_AddStringToObject(item, "act", task_act_name(t.action.act));
-        cJSON_AddStringToObject(item, "act_kind", task_act_kind(t.action.act));
-        cJSON_AddNumberToObject(item, "ch", t.action.relay_ch);
-        cJSON_AddBoolToObject(item, "on", t.action.relay_on);
-        cJSON_AddNumberToObject(item, "duty", t.action.duty);
-        cJSON_AddNumberToObject(item, "temp", t.cond_temp);
-        cJSON_AddBoolToObject(item, "above", t.cond_above != 0);
-        cJSON_AddNumberToObject(item, "hold_min", t.cond_hold_sec / 60);
-        cJSON_AddNumberToObject(item, "period_min", t.period_sec / 60);
-        cJSON_AddNumberToObject(item, "steps", t.step_count);
-        char due[24] = "";
-        if (t.type == TASK_TYPE_TIMER) {
-            format_due(t.due_at, due, sizeof(due));
+        cJSON_AddNumberToObject(item, "id", grp.group_id);
+        cJSON_AddStringToObject(item, "title", grp.title);
+        cJSON_AddStringToObject(item, "source", grp.source);
+
+        /* 类型徽章：组里出现过哪几种类型 */
+        cJSON *types = cJSON_AddArrayToObject(item, "types");
+        for (int ty = 0; ty < TASK_TYPE_COUNT; ty++) {
+            if (grp.type_mask & (1u << ty)) {
+                cJSON_AddItemToArray(types, cJSON_CreateString(task_type_name((uint8_t)ty)));
+            }
         }
-        cJSON_AddStringToObject(item, "due", due);
+
+        /* 组状态：只要有一条还没完就是「待执行」，全暂停才是「已暂停」 */
+        const char *state = "待执行";
+        if (grp.state_mask & (1u << TASK_ST_RUNNING)) {
+            state = "运行中";
+        } else if ((grp.state_mask & (1u << TASK_ST_PENDING)) == 0) {
+            state = (grp.state_mask & (1u << TASK_ST_PAUSED)) ? "已暂停" : "已完成";
+        }
+        cJSON_AddStringToObject(item, "state", state);
+
+        /* 组里的每条规则一行 */
+        cJSON *rules = cJSON_AddArrayToObject(item, "rules");
+        for (int r = 0; r < grp.task_count; r++) {
+            task_t t;
+            if (task_get(grp.task_ids[r], &t) != ESP_OK) {
+                continue;
+            }
+            cJSON *rule = cJSON_CreateObject();
+            cJSON_AddNumberToObject(rule, "id", t.id);
+            cJSON_AddStringToObject(rule, "type", task_type_name(t.type));
+            cJSON_AddStringToObject(rule, "state", task_state_name(t.state));
+            cJSON_AddStringToObject(rule, "act", task_act_name(t.action.act));
+            cJSON_AddStringToObject(rule, "act_kind", task_act_kind(t.action.act));
+            cJSON_AddNumberToObject(rule, "ch", t.action.relay_ch);
+            cJSON_AddBoolToObject(rule, "on", t.action.relay_on);
+            cJSON_AddNumberToObject(rule, "duty", t.action.duty);
+            cJSON_AddNumberToObject(rule, "temp", t.cond_temp);
+            cJSON_AddBoolToObject(rule, "above", t.cond_above != 0);
+            cJSON_AddNumberToObject(rule, "hold_min", t.cond_hold_sec / 60);
+            cJSON_AddNumberToObject(rule, "period_min", t.period_sec / 60);
+            cJSON_AddNumberToObject(rule, "steps", t.step_count);
+            char due[24] = "";
+            if (t.type == TASK_TYPE_TIMER) {
+                format_due(t.due_at, due, sizeof(due));
+            }
+            cJSON_AddStringToObject(rule, "due", due);
+
+            /* 一句话规则：给人看的 */
+            char one[96];
+            task_describe_one(&t, one, sizeof(one));
+            cJSON_AddStringToObject(rule, "desc", one);
+
+            cJSON_AddItemToArray(rules, rule);
+        }
         cJSON_AddItemToArray(arr, item);
     }
 
@@ -567,14 +605,19 @@ static bool task_id_from_body(httpd_req_t *req, uint32_t *out_id)
     return true;
 }
 
-/** 删掉一条任务。 */
+/**
+ * 删掉一条需求。
+ *
+ * 删的是**整个组** —— 用户在任务栏里看到的是一条需求，
+ * 点删除就该整条消失，不能只删掉其中一半。
+ */
 static esp_err_t task_delete_post(httpd_req_t *req)
 {
     uint32_t id = 0;
     if (!task_id_from_body(req, &id)) {
         return ESP_FAIL;
     }
-    if (task_delete(id) != ESP_OK) {
+    if (task_delete_group(id) != ESP_OK) {
         httpd_resp_set_status(req, "404 Not Found");
         httpd_resp_set_type(req, "application/json");
         return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"没有这条任务\"}");
@@ -583,7 +626,7 @@ static esp_err_t task_delete_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
-/** 暂停 / 恢复一条任务。 */
+/** 暂停 / 恢复一条需求（整组）。 */
 static esp_err_t task_pause_post(httpd_req_t *req)
 {
     char body[128];
@@ -604,7 +647,7 @@ static esp_err_t task_pause_post(httpd_req_t *req)
         return ESP_FAIL;
     }
     bool paused = (paused_s[0] == '1');
-    if (task_set_paused(id, paused) != ESP_OK) {
+    if (task_set_group_paused(id, paused) != ESP_OK) {
         httpd_resp_set_status(req, "404 Not Found");
         httpd_resp_set_type(req, "application/json");
         return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"这条任务没法暂停\"}");

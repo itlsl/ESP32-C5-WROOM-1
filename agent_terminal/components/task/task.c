@@ -22,6 +22,14 @@ static int s_count;
 /** 下一个任务编号。单调递增，不复用（复用会让「任务 id」在日志里对不上）。 */
 static uint32_t s_next_id = 1;
 
+/**
+ * 下一个需求组号。单调递增，不复用。
+ *
+ * 组号 = 一个用户需求。需求里说了几个分支（「低于 25 度开、高于则关」），
+ * 底层建几条任务共用一个组号，任务栏按组显示成一条。
+ */
+static uint32_t s_next_group = 1;
+
 /** 墙钟时间源。没注册就等于「设备还不知道现在几点」。 */
 static task_now_cb_t s_now_cb;
 
@@ -68,6 +76,45 @@ static void copy_text(char *dst, size_t dst_len, const char *src)
     dst[n] = '\0';
 }
 
+/**
+ * @brief 表里一共几个需求组，按组首次出现的顺序列出组号。
+ *
+ * 不重复 —— 同一个组只算一次。
+ *
+ * 上限给 TASK_MAX（不是 TASK_GROUP_MAX）：组数最多等于任务数，
+ * 收窄了会让多出来的组既不显示也删不掉 —— 用户在任务栏里看不到它，
+ * 却还占着位置。
+ */
+static int collect_groups(uint32_t *ids, int max)
+{
+    int n = 0;
+    for (int i = 0; i < s_count && n < max; i++) {
+        bool seen = false;
+        for (int j = 0; j < n; j++) {
+            if (ids[j] == s_tasks[i].group_id) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            ids[n++] = s_tasks[i].group_id;
+        }
+    }
+    return n;
+}
+
+/** 某个组里现在有几条任务。 */
+static int group_count(uint32_t gid)
+{
+    int n = 0;
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].group_id == gid) {
+            n++;
+        }
+    }
+    return n;
+}
+
 /** 现在几点（epoch 秒）。没有墙钟时返回 -1。 */
 static int64_t now_sec(void)
 {
@@ -104,15 +151,16 @@ static int64_t next_daily(int64_t now, int hour, int min)
 /**
  * @brief 判定一个动作合不合法。
  *
- * 越界的继电器通道一律拒绝，不钳制 —— 钳到 1 等于「模型想说 3 号，
- * 结果开了 1 号」。亮度越界钳制（亮度超范围没有安全含义）。
+ * 继电器通道：0（全部）是合法的 —— 用户说「把继电器关了」没指明哪一路，
+ * 默认两路都动。1/2 是单路。其它值一律拒绝，不钳制 —— 钳到 1 等于
+ * 「模型想说 3 号，结果开了 1 号」。亮度越界钳制（亮度超范围没有安全含义）。
  */
 static bool check_action(task_action_t *a, char *reason, size_t len)
 {
     switch ((task_act_t)a->act) {
     case TASK_ACT_RELAY:
-        if (a->relay_ch != 1 && a->relay_ch != 2) {
-            say(reason, len, "继电器通道只能是 1 或 2");
+        if (a->relay_ch < RELAY_CH_ALL || a->relay_ch > 2) {
+            say(reason, len, "继电器通道只能是 0（全部）、1 或 2");
             return false;
         }
         return true;
@@ -292,8 +340,12 @@ static void describe_action(const task_action_t *a, char *buf, size_t len)
 {
     switch ((task_act_t)a->act) {
     case TASK_ACT_RELAY:
-        snprintf(buf, len, "继电器%d%s", (int)a->relay_ch,
-                 a->relay_on ? "通电" : "断开");
+        if (a->relay_ch == RELAY_CH_ALL) {
+            snprintf(buf, len, "继电器全部%s", a->relay_on ? "通电" : "断开");
+        } else {
+            snprintf(buf, len, "继电器%d%s", (int)a->relay_ch,
+                     a->relay_on ? "通电" : "断开");
+        }
         break;
     case TASK_ACT_BACKLIGHT:
         snprintf(buf, len, "背光%d%%", (int)a->duty);
@@ -321,8 +373,13 @@ static void describe_when(const task_t *t, char *buf, size_t len)
         }
         break;
     case TASK_TYPE_COND:
-        snprintf(buf, len, "温度%s%.1f℃持续%d分钟时", t->cond_above ? "高于" : "低于",
-                 (double)t->cond_temp, (int)(t->cond_hold_sec / 60));
+        if (t->cond_hold_sec > 0) {
+            snprintf(buf, len, "温度%s%.1f℃持续%d分钟时", t->cond_above ? "高于" : "低于",
+                     (double)t->cond_temp, (int)(t->cond_hold_sec / 60));
+        } else {
+            snprintf(buf, len, "温度%s%.1f℃时", t->cond_above ? "高于" : "低于",
+                     (double)t->cond_temp);
+        }
         break;
     case TASK_TYPE_FLOW:
         snprintf(buf, len, "共%d步", (int)t->step_count);
@@ -333,6 +390,27 @@ static void describe_when(const task_t *t, char *buf, size_t len)
     }
 }
 
+void task_describe_one(const task_t *t, char *out, size_t len)
+{
+    if (out == NULL || len == 0) {
+        return;
+    }
+    char act[40];
+    char when[48];
+    describe_action(&t->action, act, sizeof(act));
+    describe_when(t, when, sizeof(when));
+    snprintf(out, len, "%s → %s", when, act);
+}
+
+/**
+ * @brief 把任务表写成一串文字（给模型看）。
+ *
+ * **按需求组写**：一个用户需求一行，组里的几条规则跟在后面。
+ * 模型看到的是「一个需求有几个分支」，不是「表里有几条独立的任务」——
+ * 否则它会以为用户要了五件事。
+ *
+ * 每行的开头是**组号**，模型 `delete_task` 时用的就是这个号。
+ */
 int task_describe(char *out, size_t len)
 {
     if (out == NULL || len == 0) {
@@ -340,21 +418,27 @@ int task_describe(char *out, size_t len)
     }
     out[0] = '\0';
     size_t o = 0;
-    for (int i = 0; i < s_count; i++) {
-        const task_t *t = &s_tasks[i];
-        char act[40];
-        if (t->type == TASK_TYPE_FLOW) {
-            snprintf(act, sizeof(act), "%d步动作", (int)t->step_count);
-        } else {
-            describe_action(&t->action, act, sizeof(act));
-        }
-        char when[48];
-        describe_when(t, when, sizeof(when));
 
-        char line[192];
-        int k = snprintf(line, sizeof(line), "%u. %s｜%s｜%s｜%s｜%s", (unsigned)t->id,
-                         task_type_name(t->type), t->title, task_state_name(t->state), act,
-                         when);
+    uint32_t ids[TASK_GROUP_MAX];
+    int groups = collect_groups(ids, TASK_GROUP_MAX);
+
+    for (int g = 0; g < groups; g++) {
+        /* 组内第一条：拿它当需求的门面（标题、类型、状态） */
+        const task_t *first = NULL;
+        for (int i = 0; i < s_count; i++) {
+            if (s_tasks[i].group_id == ids[g]) {
+                first = &s_tasks[i];
+                break;
+            }
+        }
+        if (first == NULL) {
+            continue;
+        }
+
+        char line[224];
+        int k = snprintf(line, sizeof(line), "%u. %s｜%s｜%s", (unsigned)ids[g],
+                         task_type_name(first->type), first->title,
+                         task_state_name(first->state));
         if (k < 0) {
             continue;
         }
@@ -365,8 +449,26 @@ int task_describe(char *out, size_t len)
         o += (size_t)k;
         out[o++] = '\n';
         out[o] = '\0';
+
+        /* 组里的每一条规则一行，模型才知道这个需求由什么构成 */
+        for (int i = 0; i < s_count; i++) {
+            const task_t *t = &s_tasks[i];
+            if (t->group_id != ids[g]) {
+                continue;
+            }
+            char one[96];
+            task_describe_one(t, one, sizeof(one));
+            k = snprintf(line, sizeof(line), "  - %s", one);
+            if (k < 0 || o + (size_t)k + 2 > len) {
+                break;
+            }
+            memcpy(out + o, line, (size_t)k);
+            o += (size_t)k;
+            out[o++] = '\n';
+            out[o] = '\0';
+        }
     }
-    return s_count;
+    return groups;
 }
 
 /**
@@ -390,11 +492,48 @@ static void reclaim(void)
     }
 }
 
+/**
+ * @brief 腾出一个**需求位**：整条需求都已完成的话，整条删掉。
+ *
+ * 任务栏满了要挡新需求进来，但已经办完的老需求可以走 —— 用户自己都
+ * 看不上它了，留着只是占位置。
+ */
+static void reclaim_group(void)
+{
+    for (int i = 0; i < s_count; i++) {
+        uint32_t gid = s_tasks[i].group_id;
+        bool all_done = true;
+        for (int j = 0; j < s_count; j++) {
+            if (s_tasks[j].group_id == gid && s_tasks[j].state != TASK_ST_DONE) {
+                all_done = false;
+                break;
+            }
+        }
+        if (!all_done) {
+            continue;
+        }
+        /* 整组删掉 */
+        for (int j = 0; j < s_count;) {
+            if (s_tasks[j].group_id == gid) {
+                uint32_t dead = s_tasks[j].id;
+                memmove(&s_tasks[j], &s_tasks[j + 1],
+                        (size_t)(s_count - j - 1) * sizeof(task_t));
+                s_count--;
+                task_store_remove(dead);
+                continue;
+            }
+            j++;
+        }
+        return;
+    }
+}
+
 /** 请求 → 任务条目。 */
 static void fill_task(task_t *t, const task_req_t *req, int64_t now)
 {
     memset(t, 0, sizeof(*t));
     t->id = s_next_id++;
+    t->group_id = req->group_id;
     t->type = req->type;
     t->state = TASK_ST_PENDING;
     t->created_at = now;
@@ -448,6 +587,25 @@ esp_err_t task_add(task_req_t *req, uint32_t *out_id)
         now = 0;
     }
 
+    /* 组号没给就自己开一个 —— 单独建的一条任务自成一组 */
+    if (req->group_id == 0) {
+        req->group_id = task_group_alloc();
+    }
+
+    /* 这个组已经有多少条规则了？超了就拒 */
+    int in_group = group_count(req->group_id);
+    if (in_group >= TASK_RULES_PER_GROUP_MAX) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    /* 新组会占掉一个需求栏位置。满了先看看有没有办完的老需求能走 */
+    if (in_group == 0 && task_group_count() >= TASK_GROUP_MAX) {
+        reclaim_group();
+        if (task_group_count() >= TASK_GROUP_MAX) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
     if (s_count >= TASK_MAX) {
         reclaim();
         if (s_count >= TASK_MAX) {
@@ -492,10 +650,110 @@ esp_err_t task_set_paused(uint32_t id, bool paused)
             return ESP_ERR_INVALID_STATE;
         }
         s_tasks[i].state = paused ? TASK_ST_PAUSED : TASK_ST_PENDING;
+        /* 恢复时重新武装条件任务 —— 不然暂停期间一直满足的条件，
+           恢复后就再也不会触发了 */
+        if (!paused) {
+            s_tasks[i].cond_since = 0;
+            s_tasks[i].cond_fired = 0;
+        }
         task_commit(id);
         return ESP_OK;
     }
     return ESP_ERR_NOT_FOUND;
+}
+
+/* ---------------------------------------------------------------- 需求组 */
+
+uint32_t task_group_alloc(void)
+{
+    return s_next_group++;
+}
+
+/**
+ * @brief 表里一共几个组。
+ *
+ * 按组首次出现的顺序数，不重复。
+ */
+int task_group_count(void)
+{
+    uint32_t ids[TASK_MAX];
+    return collect_groups(ids, TASK_MAX);
+}
+
+esp_err_t task_group_at(int index, task_group_t *out)
+{
+    if (out == NULL || index < 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* 上限给 TASK_MAX —— 组数可能超过 TASK_GROUP_MAX（老数据迁移时
+       每条任务自成一组），收窄了会让多出来的组既不显示也删不掉 */
+    uint32_t ids[TASK_MAX];
+    int n = collect_groups(ids, TASK_MAX);
+    if (index >= n) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    uint32_t gid = ids[index];
+
+    memset(out, 0, sizeof(*out));
+    out->group_id = gid;
+
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].group_id != gid) {
+            continue;
+        }
+        if (out->task_count < TASK_RULES_PER_GROUP_MAX) {
+            out->task_ids[out->task_count++] = s_tasks[i].id;
+        }
+        out->type_mask |= (uint8_t)(1u << s_tasks[i].type);
+        out->state_mask |= (uint8_t)(1u << s_tasks[i].state);
+        /* 标题和来源取组内第一条 —— 那一���是模型最先写下的，通常就是需求本身 */
+        if (out->title[0] == '\0') {
+            copy_text(out->title, sizeof(out->title), s_tasks[i].title);
+            copy_text(out->source, sizeof(out->source), s_tasks[i].source);
+        }
+    }
+    return ESP_OK;
+}
+
+esp_err_t task_delete_group(uint32_t group_id)
+{
+    bool found = false;
+    for (int i = 0; i < s_count;) {
+        if (s_tasks[i].group_id == group_id) {
+            uint32_t dead = s_tasks[i].id;
+            memmove(&s_tasks[i], &s_tasks[i + 1],
+                    (size_t)(s_count - i - 1) * sizeof(task_t));
+            s_count--;
+            task_store_remove(dead);
+            found = true;
+            continue; /* 删完不前进，接着看同一条 */
+        }
+        i++;
+    }
+    return found ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t task_set_group_paused(uint32_t group_id, bool paused)
+{
+    bool found = false;
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].group_id != group_id) {
+            continue;
+        }
+        /* 流程任务跑到一半不能暂停 —— 它正站在某一步的中间 */
+        if (s_tasks[i].state == TASK_ST_RUNNING) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        s_tasks[i].state = paused ? TASK_ST_PAUSED : TASK_ST_PENDING;
+        /* 同 task_set_paused()：恢复时重新武装条件任务 */
+        if (!paused) {
+            s_tasks[i].cond_since = 0;
+            s_tasks[i].cond_fired = 0;
+        }
+        task_commit(s_tasks[i].id);
+        found = true;
+    }
+    return found ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
 void task_commit(uint32_t id)
@@ -516,6 +774,84 @@ task_t *task_table(int *max)
     return s_tasks;
 }
 
+/**
+ * @brief 丢掉超出上限的老需求（连它的规则一起）。
+ *
+ * 老记录没有组号，迁移时每条自成一组 —— 6 条老任务就是 6 个需求，
+ * 超过任务栏能装的条数。多出来的那些用户在任务栏里看不到、也删不掉，
+ * 只能扔掉最旧的。
+ */
+static void drop_overflow_groups(void)
+{
+    uint32_t ids[TASK_MAX];
+    int64_t newest[TASK_MAX];
+    int n = collect_groups(ids, TASK_MAX);
+    if (n <= TASK_GROUP_MAX) {
+        return;
+    }
+
+    /* 每个组里最新的创建时刻 —— 用它判断谁更老 */
+    for (int i = 0; i < n; i++) {
+        newest[i] = 0;
+        for (int j = 0; j < s_count; j++) {
+            if (s_tasks[j].group_id == ids[i] && s_tasks[j].created_at > newest[i]) {
+                newest[i] = s_tasks[j].created_at;
+            }
+        }
+    }
+
+    /* 反复删掉「最旧且还没处理」的组，直到剩下 TASK_GROUP_MAX 个 */
+    for (int k = n - TASK_GROUP_MAX; k > 0; k--) {
+        int oldest = -1;
+        for (int i = 0; i < n; i++) {
+            if (ids[i] == 0) {
+                continue; /* 已删 */
+            }
+            if (oldest < 0 || newest[i] < newest[oldest]) {
+                oldest = i;
+            }
+        }
+        if (oldest < 0) {
+            break;
+        }
+        uint32_t gid = ids[oldest];
+        ids[oldest] = 0; /* 组号 0 不合法，拿它当「已处理」标记 */
+        for (int j = 0; j < s_count;) {
+            if (s_tasks[j].group_id == gid) {
+                uint32_t dead = s_tasks[j].id;
+                memmove(&s_tasks[j], &s_tasks[j + 1],
+                        (size_t)(s_count - j - 1) * sizeof(task_t));
+                s_count--;
+                task_store_remove(dead);
+                continue;
+            }
+            j++;
+        }
+    }
+}
+
+/**
+ * @brief 按任务编号升序排表。
+ *
+ * **NVS 的遍历顺序不是写入顺序。** NVS 用变长 entry，删掉的 key 会留下
+ * 空洞，新写入的 entry 复用这些空洞 —— 于是「t6」可能排在「t7」前面。
+ *
+ * 不排序的话，重启后任务栏里的顺序是随机的：同一条需求的两个分支
+ * 可能上下颠倒，用户看着像抽风。任务编号单调递增，正好代表创建顺序。
+ */
+static void sort_by_id(void)
+{
+    for (int i = 1; i < s_count; i++) {
+        task_t tmp = s_tasks[i];
+        int j = i - 1;
+        while (j >= 0 && s_tasks[j].id > tmp.id) {
+            s_tasks[j + 1] = s_tasks[j];
+            j--;
+        }
+        s_tasks[j + 1] = tmp;
+    }
+}
+
 void task_loaded(int count)
 {
     if (count < 0) {
@@ -526,13 +862,27 @@ void task_loaded(int count)
     }
     s_count = count;
     uint32_t max_id = 0;
+    uint32_t max_group = 0;
     for (int i = 0; i < s_count; i++) {
         if (s_tasks[i].id > max_id) {
             max_id = s_tasks[i].id;
         }
+        if (s_tasks[i].group_id > max_group) {
+            max_group = s_tasks[i].group_id;
+        }
+        /* 老记录没有组号（字段是后加的）—— 每条自己成一组，
+           别让它们全挤进 group 0 变成一个大需求 */
+        if (s_tasks[i].group_id == 0) {
+            s_tasks[i].group_id = task_group_alloc();
+        }
     }
+    sort_by_id();
+    drop_overflow_groups();
     if (max_id >= s_next_id) {
         s_next_id = max_id + 1;
+    }
+    if (max_group >= s_next_group) {
+        s_next_group = max_group + 1;
     }
 }
 

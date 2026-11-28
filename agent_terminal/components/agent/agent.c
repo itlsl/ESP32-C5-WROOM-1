@@ -42,11 +42,28 @@ static const char *TAG = "agent";
 /** 历史里单条消息的字节上限。 */
 #define HISTORY_TEXT_MAX 768
 
+/**
+ * @brief 历史总字节上限。
+ *
+ * 只按条数留历史是不够的：10 条 × 768 字节 = 7.7KB，
+ * 而请求体缓冲只有 8KB（还有 system 提示、工具定义、工具结果要占）。
+ * 聊几轮就装不下了 —— 症状是「模型服务没回话」，看着像网络问题。
+ *
+ * 超过这个总量就挤掉最老的一条。
+ */
+#define HISTORY_BYTES_MAX 1600
+
 /** 用户单次提问的字节上限。 */
 #define QUESTION_MAX 512
 
-/** system 提示（设备状态）的字节上限。 */
-#define SYSTEM_MAX 1024
+/**
+ * system 提示（设备状态）的字节上限。
+ *
+ * ⚠️ 超出就会被 snprintf 截断，**丢的是尾部的 device_state 段** ——
+ * 模型就看不到真实读数了（它会改去调 read_status 工具，绕一圈）。
+ * 加 task_rules 那些字之前先量一下，别让这里变成隐形的天花板。
+ */
+#define SYSTEM_MAX 1536
 
 /** 会话任务栈：里面跑着 TLS 握手，比别的任务宽。
  *  （加了工具调用后 llm_sse_t 变大了 —— 它在 chat_stream_with 的栈上，
@@ -85,6 +102,7 @@ static bool s_active;
 
 static history_item_t s_history[HISTORY_MAX];
 static int s_hist_count;
+static int s_hist_bytes;
 
 /* 连通性测试的参数与结果。
    放在静态区而不是会话任务的栈上：任务栈要留给 TLS 握手。 */
@@ -140,6 +158,16 @@ static int64_t s_tool_hits[TOOL_RATE_PER_MIN];
 static int s_tool_hit_idx;
 
 /**
+ * 当前这轮对话的需求组号。0 = 还没建过任务。
+ *
+ * **一轮对话 = 一个需求 = 一个组。** 用户一句话说了几个分支，模型建几条任务，
+ * 它们共用这个组号 —— 任务栏按组显示成一条，而不是几条半截的。
+ *
+ * 每轮提问开始时清零；本轮第一次建任务时分配组号。
+ */
+static uint32_t s_turn_group;
+
+/**
  * 任务列表的描述文本。
  *
  * 静态缓冲而不是栈上的局部变量：会话任务的栈要留给 TLS 握手，
@@ -158,14 +186,25 @@ typedef struct {
 
 static void history_push(const char *role, const char *text)
 {
+    size_t len = strlen(text);
+
+    /* 总量超了就挤掉最老的一条 —— 请求体缓冲装不下更多 */
+    while (s_hist_count > 0 && s_hist_bytes + (int)len > HISTORY_BYTES_MAX) {
+        s_hist_bytes -= (int)strlen(s_history[0].content);
+        memmove(&s_history[0], &s_history[1], sizeof(history_item_t) * (s_hist_count - 1));
+        s_hist_count--;
+    }
     if (s_hist_count >= HISTORY_MAX) {
-        /* 满了就挤掉最老的一条 */
+        /* 条数满了也挤掉最老的一条 */
+        s_hist_bytes -= (int)strlen(s_history[0].content);
         memmove(&s_history[0], &s_history[1], sizeof(history_item_t) * (HISTORY_MAX - 1));
         s_hist_count = HISTORY_MAX - 1;
     }
+
     history_item_t *item = &s_history[s_hist_count++];
     snprintf(item->role, sizeof(item->role), "%s", role);
     snprintf(item->content, sizeof(item->content), "%s", text);
+    s_hist_bytes += (int)strlen(item->content);
 }
 
 /* ---------------------------------------------------------------- 设备状态 */
@@ -215,6 +254,14 @@ static void build_system_prompt(char *out, size_t len)
              "不要只口头说「已经帮你打开」：工具执行完会拿到真实结果，照着结果告诉用户。\n"
              "下面的状态是此刻的真实读数，直接引用具体数值。\n"
              "用简体中文，简洁直接。\n\n"
+             "<task_rules>\n"
+             "以后要做的事建成任务。用户一句话说了几个分支就建几条任务，"
+             "一个分支一条，标题写同一个需求名。\n"
+             "例：「低于25度开继电器，高于则关」→ 两条 condition："
+             "一条 above=false temp=25 开，一条 above=true temp=25 关。\n"
+             "没说哪一路继电器就别填 ch（省略=两路都动）。"
+             "建完用一句话告诉用户，别罗列每个分支。\n"
+             "</task_rules>\n\n"
              "<device_state>\n"
              "- 环境温度：%s\n"
              "- 继电器 1：%s\n"
@@ -295,6 +342,16 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
 {
     switch (ck->id) {
     case TOOL_SET_RELAY: {
+        if (ck->relay_channel == RELAY_CH_ALL) {
+            /* 用户没说是哪一路 —— 两路都动 */
+            esp_err_t err = relay_set_all(ck->relay_on);
+            if (err != ESP_OK) {
+                snprintf(out, len, "失败：继电器操作出错（%s）", esp_err_to_name(err));
+            } else {
+                snprintf(out, len, "继电器全部已%s", ck->relay_on ? "吸合（通电）" : "断开");
+            }
+            break;
+        }
         relay_id_t rid = (ck->relay_channel == 1) ? RELAY_1 : RELAY_2;
         esp_err_t err = relay_set(rid, ck->relay_on);
         if (err != ESP_OK) {
@@ -333,6 +390,13 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         break;
     }
     case TOOL_CREATE_TASK: {
+        /* 本轮第一次建任务时开一个组：这一轮建的所有任务都归它，
+           任务栏按组显示成一条需求 */
+        if (s_turn_group == 0) {
+            s_turn_group = task_group_alloc();
+        }
+        ck->task.group_id = s_turn_group;
+
         uint32_t id = 0;
         esp_err_t err = task_add(&ck->task, &id);
         if (err == ESP_OK) {
@@ -340,7 +404,7 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         } else if (err == ESP_ERR_INVALID_STATE) {
             snprintf(out, len, "失败：设备还没校准时间（没连过外网），定时任务建不了");
         } else if (err == ESP_ERR_NO_MEM) {
-            snprintf(out, len, "失败：任务表满了（%d 条），先删掉几条再���", TASK_MAX);
+            snprintf(out, len, "失败：任务栏满了（最多 %d 条需求），先删掉几条再建", TASK_GROUP_MAX);
         } else {
             snprintf(out, len, "失败：任务没建起来（%s）", esp_err_to_name(err));
         }
@@ -356,7 +420,8 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         break;
     }
     case TOOL_DELETE_TASK: {
-        esp_err_t err = task_delete(ck->task_id);
+        /* id 是需求组号 —— 删掉整条需求（含它下面的所有分支） */
+        esp_err_t err = task_delete_group(ck->task_id);
         if (err == ESP_OK) {
             snprintf(out, len, "任务 %u 已删除", (unsigned)ck->task_id);
         } else if (err == ESP_ERR_NOT_FOUND) {
@@ -609,6 +674,10 @@ static void chat_task(void *arg)
 
         /* 本次提问的工具累计区从零开始 */
         s_tool_acc_count = 0;
+
+        /* 新的一轮 = 新的需求组：本轮建的任务都归这一组，
+           任务栏按组显示成一条 */
+        s_turn_group = 0;
 
         for (int round = 0; round <= TOOL_ROUNDS_MAX; round++) {
             tool_round_t cur;

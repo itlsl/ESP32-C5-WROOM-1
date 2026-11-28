@@ -6,6 +6,7 @@
 
 - 初始化两路继电器输出（默认全断开）
 - 通断控制与状态查询
+- **两路一起通断**（用户没说是哪一路时的默认行为）
 - **吸合超时保护**（可选，`CONFIG_RELAY_MAX_ON_SEC > 0` 时生效）：
   吸合超过上限就强制断开。默认 0 = 不限时。
 
@@ -14,8 +15,12 @@
 ```c
 esp_err_t relay_init(void);
 esp_err_t relay_set(relay_id_t id, bool on);  /* RELAY_1 / RELAY_2 */
+esp_err_t relay_set_all(bool on);            /* 两路一起 */
 bool      relay_get(relay_id_t id);
 ```
+
+`relay_set_all()` 的存在是因为「用户没说哪一路」不等于「用户只想要某一路」——
+说「把继电器关了」就是两路都关。任务和智能体工具都按这个语义走。
 
 ## 配置项
 

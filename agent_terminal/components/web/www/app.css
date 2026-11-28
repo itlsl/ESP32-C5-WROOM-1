@@ -823,6 +823,37 @@ input:focus-visible {
 
 .task-title { font-size: 15px; font-weight: 600; color: var(--ink); }
 
+/* 类型徽章：定时 / 条件 / 流程 —— 让人一眼看出这条是哪种任务 */
+.task-badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 4px 7px;
+  margin-right: 6px;
+  border-radius: var(--r-sm);
+  background: var(--surface-soft);
+  color: var(--slate);
+  vertical-align: 2px;
+}
+
+.task-badge-条件 { background: #eef4ff; color: #2b5fd9; }
+.task-badge-定时 { background: #fff3e6; color: #b4650f; }
+.task-badge-流程 { background: #ecf8f0; color: #1f7a44; }
+
+/* 需求里的每个分支一行 */
+.task-rules {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  list-style: disc;
+}
+
+.task-rule {
+  font-size: 13px;
+  color: var(--slate);
+  line-height: 1.5;
+}
+
 .task-meta { margin-top: 4px; font-size: 13px; color: var(--slate); }
 
 .task-sub { margin-top: 2px; font-size: 12px; color: var(--stone); }

@@ -26,20 +26,25 @@
  * 模型照着填的准确率最高。parameters 是 JSON Schema，required 里的参数
  * 缺一个就该被拒。
  *
- * ⚠️ 这里的中文一个字 3 字节，别写太长：工具定义是要塞进请求体的，
- * 请求体越大会话越慢（而且要占堆）。
+ * ⚠️ 这里的中文一个字 3 字节，别写太长：工具定义是要塞进请求体的
+ * （6 个工具合计 2.3KB），请求体越大会话越慢（而且要占堆）。
+ *
+ * ⚠️ **别把长篇规矩写进 description。** 工具定义每次请求都带，
+ * 而「一句话拆几个分支」这类规矩写进 system 提示更合适 ——
+ * system 提示虽然也每次带，但它不在每个工具下面重复 N 遍。
  */
 static const tool_def_t s_tools[TOOL_COUNT] = {
     [TOOL_SET_RELAY] = {
         .name = "set_relay",
         .description =
-            "把某一路继电器通电或断电。channel 是编号（1 或 2），"
+            "把继电器通电或断电。channel 是编号（1 或 2）；"
+            "用户没说哪一路就整个省略，等于两路都动。"
             "on 是 true 表示通电、false 表示断电。用户要求就立即调用。",
         .parameters =
             "{\"type\":\"object\",\"properties\":{"
-            "\"channel\":{\"type\":\"integer\",\"enum\":[1,2]},"
+            "\"channel\":{\"type\":\"integer\",\"enum\":[0,1,2]},"
             "\"on\":{\"type\":\"boolean\"}},"
-            "\"required\":[\"channel\",\"on\"]}",
+            "\"required\":[\"on\"]}",
     },
     [TOOL_SET_BACKLIGHT] = {
         .name = "set_backlight",
@@ -60,14 +65,15 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
             "建一条任务，让设备在将来某个时刻做某件事。kind=timer 定时 / condition 条件触发 / "
             "flow 一串动作。title 是任务名。act=relay 开关继电器 / backlight 调背光 / remind 只提醒。"
             "timer 给 delay_min（多少分钟后）或 daily（每天几点如 22:00）；"
-            "condition 给 temp 加 above 加 hold_min；flow 给 steps 数组（每步带 act 和 wait）。",
+            "condition 给 temp 加 above 加 hold_min；flow 给 steps 数组（每步带 act 和 wait）。"
+            "ch 省略就是两路继电器都动。",
         .parameters =
             "{\"type\":\"object\",\"properties\":{"
             "\"kind\":{\"type\":\"string\",\"enum\":[\"timer\",\"condition\",\"flow\"]},"
             "\"title\":{\"type\":\"string\"},"
             "\"source\":{\"type\":\"string\"},"
             "\"act\":{\"type\":\"string\",\"enum\":[\"relay\",\"backlight\",\"remind\"]},"
-            "\"ch\":{\"type\":\"integer\",\"enum\":[1,2]},"
+            "\"ch\":{\"type\":\"integer\",\"enum\":[0,1,2]},"
             "\"on\":{\"type\":\"boolean\"},"
             "\"duty\":{\"type\":\"integer\"},"
             "\"delay_min\":{\"type\":\"integer\"},"
@@ -78,7 +84,7 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
             "\"hold_min\":{\"type\":\"integer\"},"
             "\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{"
             "\"act\":{\"type\":\"string\",\"enum\":[\"relay\",\"backlight\",\"remind\"]},"
-            "\"ch\":{\"type\":\"integer\",\"enum\":[1,2]},"
+            "\"ch\":{\"type\":\"integer\",\"enum\":[0,1,2]},"
             "\"on\":{\"type\":\"boolean\"},"
             "\"duty\":{\"type\":\"integer\"},"
             "\"wait\":{\"type\":\"integer\"}}}}},"     /* wait → steps.properties → items → steps → 根的 properties */
@@ -91,7 +97,9 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
     },
     [TOOL_DELETE_TASK] = {
         .name = "delete_task",
-        .description = "删掉一条任务。id 用 list_tasks 给的编号。用户要求删除时调用。",
+        .description =
+            "删掉一条任务（整个需求，含它下面的所有分支）。"
+            "id 用 list_tasks 给的编号。用户要求删除时调用。",
         .parameters =
             "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},"
             "\"required\":[\"id\"]}",
@@ -130,29 +138,49 @@ void tool_sanitize_text(const char *in, char *out, size_t len)
 /* ---------------------------------------------------------------- 参数解析 */
 
 /**
- * 解析继电器编号：只认 1 和 2。
+ * @brief 解析继电器编号：0（全部）、1、2 都认。
  *
  * 越界一律拒绝，**不钳制** —— 钳到 1 等于「模型想说 3 号，结果开了 1 号」。
+ *
+ * @param v       参数（可以是 NULL —— 没给就是「全部」）
+ * @param out     输出通道号
+ * @param present 输出：参数给没给
  */
-static bool parse_channel(cJSON *v, int *out)
+static bool parse_channel(cJSON *v, int *out, bool *present)
 {
+    if (present != NULL) {
+        *present = false;
+    }
+    if (v == NULL) {
+        /* 用户没说是哪一路 —— 默认两路都动 */
+        *out = RELAY_CH_ALL;
+        return true;
+    }
     if (cJSON_IsNumber(v)) {
         double d = v->valuedouble;
-        if (d != 1.0 && d != 2.0) {
+        if (d != 0.0 && d != 1.0 && d != 2.0) {
             return false;
         }
         *out = (int)d;
+        if (present != NULL) {
+            *present = true;
+        }
         return true;
     }
     if (cJSON_IsString(v) && v->valuestring != NULL) {
-        if (strcmp(v->valuestring, "1") == 0) {
+        if (strcmp(v->valuestring, "0") == 0 || strcmp(v->valuestring, "all") == 0) {
+            *out = RELAY_CH_ALL;
+        } else if (strcmp(v->valuestring, "1") == 0) {
             *out = 1;
-            return true;
-        }
-        if (strcmp(v->valuestring, "2") == 0) {
+        } else if (strcmp(v->valuestring, "2") == 0) {
             *out = 2;
-            return true;
+        } else {
+            return false;
         }
+        if (present != NULL) {
+            *present = true;
+        }
+        return true;
     }
     return false;
 }
@@ -270,8 +298,10 @@ static bool parse_act_kind(cJSON *v, task_act_t *out, char *reason, size_t len)
 /**
  * @brief 解析一个动作（顶层的或流程里的一步）。
  *
- * 参数照样走「通道只认 1/2、亮度钳到 0~100」那套 —— 任务里的动作
+ * 参数照样走「通道只认 0/1/2、亮度钳到 0~100」那套 —— 任务里的动作
  * 和模型当场调工具是同一套安全边界。
+ *
+ * 通道可以不给：用户说「打开继电器」没说是哪一路，就是两路都动。
  */
 static bool parse_action(cJSON *obj, task_action_t *act, char *reason, size_t len)
 {
@@ -280,9 +310,9 @@ static bool parse_action(cJSON *obj, task_action_t *act, char *reason, size_t le
     }
     switch (act->act) {
     case TASK_ACT_RELAY: {
-        int channel = 0;
-        if (!parse_channel(cJSON_GetObjectItem(obj, "ch"), &channel)) {
-            snprintf(reason, len, "ch 只能是 1 或 2");
+        int channel = RELAY_CH_ALL;
+        if (!parse_channel(cJSON_GetObjectItem(obj, "ch"), &channel, NULL)) {
+            snprintf(reason, len, "ch 只能是 0（全部）、1 或 2");
             return false;
         }
         bool on = false;
@@ -396,9 +426,9 @@ void tool_check(const char *name, const char *args_json, tool_check_t *out)
     /* 3. 逐个工具校参数 */
     switch (id) {
     case TOOL_SET_RELAY: {
-        int channel = 0;
-        if (!parse_channel(cJSON_GetObjectItem(args, "channel"), &channel)) {
-            snprintf(out->reason, sizeof(out->reason), "channel 只能是 1 或 2");
+        int channel = RELAY_CH_ALL;
+        if (!parse_channel(cJSON_GetObjectItem(args, "channel"), &channel, NULL)) {
+            snprintf(out->reason, sizeof(out->reason), "channel 只能是 0（全部）、1 或 2");
             break;
         }
         if (!parse_on(cJSON_GetObjectItem(args, "on"), &out->relay_on)) {

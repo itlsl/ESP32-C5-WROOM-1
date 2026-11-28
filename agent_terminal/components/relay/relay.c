@@ -101,3 +101,15 @@ bool relay_get(relay_id_t id)
     }
     return s_relay_state[id];
 }
+
+esp_err_t relay_set_all(bool on)
+{
+    esp_err_t err = ESP_OK;
+    for (int i = 0; i < RELAY_COUNT; i++) {
+        esp_err_t e = relay_set((relay_id_t)i, on);
+        if (e != ESP_OK) {
+            err = e;
+        }
+    }
+    return err;
+}

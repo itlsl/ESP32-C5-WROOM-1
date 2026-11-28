@@ -221,7 +221,16 @@ esp_err_t task_store_load(task_t *out, int max, int *out_count)
     err = nvs_open(NVS_NS, NVS_READONLY, &h);
     if (err != ESP_OK) {
         /* 一个任务都没有是很正常的状态，不是错误 */
+        ESP_LOGI(TAG, "NVS 里没有 %s 命名空间（一条任务都没存过）", NVS_NS);
         return ESP_OK;
+    }
+
+    /* 分区还剩多少空间 —— 空间耗尽时新任务存不进去（重启就没了） */
+    nvs_stats_t st;
+    if (nvs_get_stats(NULL, &st) == ESP_OK) {
+        ESP_LOGI(TAG, "NVS 空间：已用 entry %u，空闲 entry %u，命名空间 %u",
+                 (unsigned)st.used_entries, (unsigned)st.free_entries,
+                 (unsigned)st.namespace_count);
     }
 
     int count = 0;
@@ -316,5 +325,7 @@ esp_err_t task_store_remove(uint32_t id)
         err = nvs_commit(h);
     }
     nvs_close(h);
+    /* 每次删都留个痕迹 —— 任务莫名消失时，这里能看出是谁动的手 */
+    ESP_LOGI(TAG, "从 NVS 删掉任务 %u", (unsigned)id);
     return err;
 }

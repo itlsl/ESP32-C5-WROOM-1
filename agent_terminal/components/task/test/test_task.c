@@ -568,6 +568,93 @@ static void test_describe_one(void)
     CHECK(strstr(buf, "全部") != NULL, "全部通道该写出来：%s", buf);
 }
 
+static void test_is_once(void)
+{
+    printf("一次性 / 循环：做完即走 vs 一直留着\n");
+    task_t t;
+
+    memset(&t, 0, sizeof(t));
+    t.type = TASK_TYPE_TIMER;
+    t.period_sec = 0;
+    CHECK(task_is_once(&t), "单次定时是一次性的");
+
+    t.period_sec = 1800;
+    CHECK(!task_is_once(&t), "重复定时是循环的");
+
+    t.period_sec = 86400;
+    CHECK(!task_is_once(&t), "每天几点是循环的");
+
+    t.type = TASK_TYPE_FLOW;
+    CHECK(task_is_once(&t), "流程是一次性的");
+
+    t.type = TASK_TYPE_COND;
+    CHECK(!task_is_once(&t), "条件任务是循环的");
+
+    CHECK(!task_is_once(NULL), "空指针不该崩");
+}
+
+static void test_done_purged_on_load(void)
+{
+    printf("加载时清掉「已完成」的僵尸记录\n");
+    clear_all();
+
+    int max = 0;
+    task_t *table = task_table(&max);
+    uint32_t ids[2] = {1, 2};
+    for (int i = 0; i < 2; i++) {
+        memset(&table[i], 0, sizeof(task_t));
+        table[i].id = ids[i];
+        table[i].group_id = task_group_alloc();
+        table[i].type = TASK_TYPE_TIMER;
+        table[i].state = (i == 0) ? TASK_ST_DONE : TASK_ST_PENDING;
+        snprintf(table[i].title, sizeof(table[i].title), "任务 %u", ids[i]);
+    }
+
+    task_loaded(2);
+
+    task_t t;
+    CHECK(task_get(1, &t) != ESP_OK, "已完成的任务不该留在表里");
+    CHECK(task_get(2, &t) == ESP_OK, "待执行的任务该留着");
+    CHECK(task_count() == 1, "表里应该只剩 1 条，实际 %d", task_count());
+
+    clear_all();
+}
+
+static void test_group_seq(void)
+{
+    printf("任务栏序号：位置和内部组号之间换算\n");
+    clear_all();
+
+    uint32_t g1 = task_group_alloc();
+    uint32_t g2 = task_group_alloc();
+    uint32_t g3 = task_group_alloc();
+
+    task_req_t req = base_timer();
+    req.group_id = g1;
+    CHECK(task_add(&req, NULL) == ESP_OK, "第一条应该能建");
+    req.group_id = g2;
+    CHECK(task_add(&req, NULL) == ESP_OK, "第二条应该能建");
+    req.group_id = g3;
+    CHECK(task_add(&req, NULL) == ESP_OK, "第三条应该能建");
+
+    CHECK(task_group_seq_of(g1) == 1, "第一个组是第 1 号");
+    CHECK(task_group_seq_of(g2) == 2, "第二个组是第 2 号");
+    CHECK(task_group_seq_of(g3) == 3, "第三个组是第 3 号");
+    CHECK(task_group_seq_of(9999) == 0, "不存在的组没有序号");
+
+    uint32_t gid = 0;
+    CHECK(task_group_id_at(2, &gid) == ESP_OK, "应该能按序号取到组");
+    CHECK(gid == g2, "第 2 号对应第二个组");
+    CHECK(task_group_id_at(9, &gid) == ESP_ERR_NOT_FOUND, "越界的序号该找不到");
+    CHECK(task_group_id_at(0, &gid) == ESP_ERR_INVALID_ARG, "序号从 1 开始");
+
+    /* 删掉中间一个，后面的序号往前挪（位置序号） */
+    CHECK(task_delete_group(g2) == ESP_OK, "删掉第二个组");
+    CHECK(task_group_seq_of(g3) == 2, "删掉中间一个后，后面的补到第 2 号");
+
+    clear_all();
+}
+
 int main(void)
 {
     task_set_now_cb(fake_now);
@@ -588,6 +675,9 @@ int main(void)
     test_group_overflow();
     test_sort_by_id();
     test_describe_one();
+    test_is_once();
+    test_done_purged_on_load();
+    test_group_seq();
 
     if (g_failures == 0) {
         printf("\n全部通过\n");

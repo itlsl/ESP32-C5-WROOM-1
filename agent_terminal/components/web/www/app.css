@@ -841,6 +841,24 @@ input:focus-visible {
 .task-badge-定时 { background: #fff3e6; color: #b4650f; }
 .task-badge-流程 { background: #ecf8f0; color: #1f7a44; }
 
+/* 生命周期徽章：一次性（做完就消失）/ 循环（一直留着） */
+.task-badge-一次性 { background: #f3f4f6; color: #4b5563; }
+.task-badge-循环 { background: #fdeaf3; color: #b02a6b; }
+
+/* 任务栏里的序号（第几号） */
+.task-seq {
+  display: inline-block;
+  min-width: 18px;
+  text-align: center;
+  font-size: 11px;
+  line-height: 16px;
+  margin-right: 6px;
+  border-radius: 9px;
+  background: var(--brand-blue-deep);
+  color: #fff;
+  vertical-align: 2px;
+}
+
 /* 需求里的每个分支一行 */
 .task-rules {
   margin: 6px 0 0;

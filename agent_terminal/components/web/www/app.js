@@ -471,7 +471,10 @@ function renderTasks(d) {
   hero.textContent = d.tasks.length + ' 条任务';
   list.innerHTML = d.tasks.map((t) => {
     const paused = t.state === '已暂停';
-    const badges = (t.types || []).map((ty) =>
+    /* 徽章：类型（定时/条件/流程）+ 生命周期（一次性/循环） */
+    const kinds = (t.types || []).slice();
+    kinds.push(t.once ? '一次性' : '循环');
+    const badges = kinds.map((ty) =>
       '<span class="task-badge task-badge-' + esc(ty) + '">' + esc(ty) + '</span>').join('');
     const rules = (t.rules || []).map((r) => {
       const due = r.due ? ' · 下次 ' + esc(r.due) : '';
@@ -479,7 +482,8 @@ function renderTasks(d) {
     }).join('');
     return '<div class="task-item">'
       + '<div class="task-main">'
-      + '<div class="task-title">' + badges + esc(t.title) + '</div>'
+      + '<div class="task-title">' + badges
+      + '<span class="task-seq">' + (t.seq || 0) + '</span>' + esc(t.title) + '</div>'
       + '<ul class="task-rules">' + rules + '</ul>'
       + '<div class="task-src">来源：' + esc(t.source) + '</div>'
       + '</div>'

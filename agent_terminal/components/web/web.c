@@ -514,6 +514,8 @@ static esp_err_t tasks_get(httpd_req_t *req)
         }
         cJSON *item = cJSON_CreateObject();
         cJSON_AddNumberToObject(item, "id", grp.group_id);
+        /* seq = 任务栏里的序号（第几号），给人看的；id 是内部组号 */
+        cJSON_AddNumberToObject(item, "seq", g + 1);
         cJSON_AddStringToObject(item, "title", grp.title);
         cJSON_AddStringToObject(item, "source", grp.source);
 
@@ -536,10 +538,15 @@ static esp_err_t tasks_get(httpd_req_t *req)
 
         /* 组里的每条规则一行 */
         cJSON *rules = cJSON_AddArrayToObject(item, "rules");
+        /* 一次性还是循环：组里只要有一条循环规则，整条需求就算循环 */
+        bool all_once = true;
         for (int r = 0; r < grp.task_count; r++) {
             task_t t;
             if (task_get(grp.task_ids[r], &t) != ESP_OK) {
                 continue;
+            }
+            if (!task_is_once(&t)) {
+                all_once = false;
             }
             cJSON *rule = cJSON_CreateObject();
             cJSON_AddNumberToObject(rule, "id", t.id);
@@ -568,6 +575,8 @@ static esp_err_t tasks_get(httpd_req_t *req)
 
             cJSON_AddItemToArray(rules, rule);
         }
+        /* 这条需求是一次性的（做完卡片就消失）还是循环的（一直留着） */
+        cJSON_AddBoolToObject(item, "once", all_once && grp.task_count > 0);
         cJSON_AddItemToArray(arr, item);
     }
 

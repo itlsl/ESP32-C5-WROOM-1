@@ -63,7 +63,7 @@ static const char *TAG = "agent";
  * 模型就看不到真实读数了（它会改去调 read_status 工具，绕一圈）。
  * 加 task_rules 那些字之前先量一下，别让这里变成隐形的天花板。
  */
-#define SYSTEM_MAX 1536
+#define SYSTEM_MAX 2048
 
 /** 会话任务栈：里面跑着 TLS 握手，比别的任务宽。
  *  （加了工具调用后 llm_sse_t 变大了 —— 它在 chat_stream_with 的栈上，
@@ -261,6 +261,8 @@ static void build_system_prompt(char *out, size_t len)
              "一条 above=false temp=25 开，一条 above=true temp=25 关。\n"
              "没说哪一路继电器就别填 ch（省略=两路都动）。"
              "建完用一句话告诉用户，别罗列每个分支。\n"
+             "只做一次的任务（单次定时、流程）做完会自己从任务栏消失；"
+             "重复定时和条件任务一直留着。\n"
              "</task_rules>\n\n"
              "<device_state>\n"
              "- 环境温度：%s\n"
@@ -400,7 +402,10 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         uint32_t id = 0;
         esp_err_t err = task_add(&ck->task, &id);
         if (err == ESP_OK) {
-            snprintf(out, len, "任务已建好：%s（编号 %u）", ck->task.title, (unsigned)id);
+            /* 报的是**任务栏里的序号**（第几号），不是底层流水号 ——
+               用户在网页上看到的编号要和这个对得上 */
+            int seq = task_group_seq_of(s_turn_group);
+            snprintf(out, len, "任务已建好：%s（第 %d 号）", ck->task.title, seq);
         } else if (err == ESP_ERR_INVALID_STATE) {
             snprintf(out, len, "失败：设备还没校准时间（没连过外网），定时任务建不了");
         } else if (err == ESP_ERR_NO_MEM) {
@@ -420,12 +425,17 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         break;
     }
     case TOOL_DELETE_TASK: {
-        /* id 是需求组号 —— 删掉整条需求（含它下面的所有分支） */
-        esp_err_t err = task_delete_group(ck->task_id);
+        /* 模型给的是**任务栏里的序号**（第几号）—— 先换成内部组号再删，
+           删的是整条需求（含它下面的所有分支） */
+        uint32_t gid = 0;
+        esp_err_t err = task_group_id_at((int)ck->task_id, &gid);
         if (err == ESP_OK) {
-            snprintf(out, len, "任务 %u 已删除", (unsigned)ck->task_id);
-        } else if (err == ESP_ERR_NOT_FOUND) {
-            snprintf(out, len, "失败：没有编号 %u 的任务", (unsigned)ck->task_id);
+            err = task_delete_group(gid);
+        }
+        if (err == ESP_OK) {
+            snprintf(out, len, "第 %u 号任务已删除", (unsigned)ck->task_id);
+        } else if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_INVALID_ARG) {
+            snprintf(out, len, "失败：没有第 %u 号任务", (unsigned)ck->task_id);
         } else {
             snprintf(out, len, "失败：删除任务出错（%s）", esp_err_to_name(err));
         }

@@ -402,6 +402,24 @@ void task_describe_one(const task_t *t, char *out, size_t len)
     snprintf(out, len, "%s → %s", when, act);
 }
 
+bool task_is_once(const task_t *t)
+{
+    if (t == NULL) {
+        return false;
+    }
+    switch ((task_type_t)t->type) {
+    case TASK_TYPE_TIMER:
+        /* 有重复间隔（或每天几点）的定时是循环的，其余是只做一次 */
+        return t->period_sec <= 0;
+    case TASK_TYPE_FLOW:
+        return true; /* 一串动作走完就完了 */
+    case TASK_TYPE_COND:
+        return false; /* 一直盯着条件，等下一次触发 */
+    default:
+        return false;
+    }
+}
+
 /**
  * @brief 把任务表写成一串文字（给模型看）。
  *
@@ -409,7 +427,7 @@ void task_describe_one(const task_t *t, char *out, size_t len)
  * 模型看到的是「一个需求有几个分支」，不是「表里有几条独立的任务」——
  * 否则它会以为用户要了五件事。
  *
- * 每行的开头是**组号**，模型 `delete_task` 时用的就是这个号。
+ * 每行的开头是**位置序号**（任务栏里的第几号），模型 `delete_task` 时用的就是这个号。
  */
 int task_describe(char *out, size_t len)
 {
@@ -419,8 +437,8 @@ int task_describe(char *out, size_t len)
     out[0] = '\0';
     size_t o = 0;
 
-    uint32_t ids[TASK_GROUP_MAX];
-    int groups = collect_groups(ids, TASK_GROUP_MAX);
+    uint32_t ids[TASK_MAX];
+    int groups = collect_groups(ids, TASK_MAX);
 
     for (int g = 0; g < groups; g++) {
         /* 组内第一条：拿它当需求的门面（标题、类型、状态） */
@@ -436,7 +454,8 @@ int task_describe(char *out, size_t len)
         }
 
         char line[224];
-        int k = snprintf(line, sizeof(line), "%u. %s｜%s｜%s", (unsigned)ids[g],
+        /* 编号给的是**位置序号**（1 起）—— 模型和用户看的都是任务栏里的第几张卡 */
+        int k = snprintf(line, sizeof(line), "%d. %s｜%s｜%s", g + 1,
                          task_type_name(first->type), first->title,
                          task_state_name(first->state));
         if (k < 0) {
@@ -680,6 +699,32 @@ int task_group_count(void)
     return collect_groups(ids, TASK_MAX);
 }
 
+int task_group_seq_of(uint32_t group_id)
+{
+    uint32_t ids[TASK_MAX];
+    int n = collect_groups(ids, TASK_MAX);
+    for (int i = 0; i < n; i++) {
+        if (ids[i] == group_id) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+esp_err_t task_group_id_at(int seq, uint32_t *out_gid)
+{
+    if (out_gid == NULL || seq < 1) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint32_t ids[TASK_MAX];
+    int n = collect_groups(ids, TASK_MAX);
+    if (seq > n) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    *out_gid = ids[seq - 1];
+    return ESP_OK;
+}
+
 esp_err_t task_group_at(int index, task_group_t *out)
 {
     if (out == NULL || index < 0) {
@@ -878,6 +923,17 @@ void task_loaded(int count)
     }
     sort_by_id();
     drop_overflow_groups();
+
+    /* 清掉「已完成」的僵尸记录 —— 一次性任务做完当场就删了，表里不该再有
+       已完成的老数据（老版本固件留下的）。留着只是占任务栏的位置。 */
+    for (int i = 0; i < s_count;) {
+        if (s_tasks[i].state == TASK_ST_DONE) {
+            task_delete(s_tasks[i].id);
+            continue; /* 删除后 s_count 变了，同一位置要重新看 */
+        }
+        i++;
+    }
+
     if (max_id >= s_next_id) {
         s_next_id = max_id + 1;
     }

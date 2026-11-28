@@ -66,7 +66,9 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
             "flow 一串动作。title 是任务名。act=relay 开关继电器 / backlight 调背光 / remind 只提醒。"
             "timer 给 delay_min（多少分钟后）或 daily（每天几点如 22:00）；"
             "condition 给 temp 加 above 加 hold_min；flow 给 steps 数组（每步带 act 和 wait）。"
-            "ch 省略就是两路继电器都动。",
+            "ch 省略就是两路继电器都动。"
+            "单次 delay_min 和 flow 做完会自动从任务栏消失；"
+            "给了 repeat_min 的重复任务和 condition 一直留着。",
         .parameters =
             "{\"type\":\"object\",\"properties\":{"
             "\"kind\":{\"type\":\"string\",\"enum\":[\"timer\",\"condition\",\"flow\"]},"
@@ -92,14 +94,16 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
     },
     [TOOL_LIST_TASKS] = {
         .name = "list_tasks",
-        .description = "列出设备当前记着的所有任务。用户问「我有哪些定时任务」时调用。",
+        .description =
+            "列出设备当前记着的所有任务，按任务栏里的序号编号。"
+            "用户问「我有哪些定时任务」时调用。",
         .parameters = "{\"type\":\"object\",\"properties\":{}}",
     },
     [TOOL_DELETE_TASK] = {
         .name = "delete_task",
         .description =
             "删掉一条任务（整个需求，含它下面的所有分支）。"
-            "id 用 list_tasks 给的编号。用户要求删除时调用。",
+            "id 用 list_tasks 给的序号（任务栏里的第几号）。用户要求删除时调用。",
         .parameters =
             "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},"
             "\"required\":[\"id\"]}",

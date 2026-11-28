@@ -143,7 +143,7 @@ function fetchStub(url, opts) {
         time_valid: true,
         /* 一个用户需求 = 一张卡片，需求里的每个分支是卡片里的一行 */
         tasks: [
-          { id: 1, title: taskTitle, state: '待执行', types: ['定时'],
+          { id: 1, seq: 1, title: taskTitle, state: '待执行', types: ['定时'], once: false,
             source: '每天晚上十点把灯关掉',
             rules: [
               { id: 1, type: '定时', state: '待执行', act: '开关继电器', act_kind: 'relay',
@@ -151,7 +151,7 @@ function fetchStub(url, opts) {
                 period_min: 1440, steps: 0, due: '11-27 22:00',
                 desc: '每天一次 → 继电器2通电' },
             ] },
-          { id: 2, title: '太热就开风扇', state: '已暂停', types: ['条件'],
+          { id: 2, seq: 2, title: '太热就开风扇', state: '已暂停', types: ['条件'], once: true,
             source: '温度超过30度就开风扇',
             rules: [
               { id: 2, type: '条件', state: '已暂停', act: '开关继电器', act_kind: 'relay',
@@ -295,6 +295,14 @@ CHECK(currentView() === 'task', '切过 Tab 再进设置，返回应回任务页
   /* 类型徽章要标出来 */
   CHECK(ids.taskList.innerHTML.includes('task-badge-定时'), '定时类型要有徽章');
   CHECK(ids.taskList.innerHTML.includes('task-badge-条件'), '条件类型要有徽章');
+
+  /* 任务栏序号要显示出来 */
+  CHECK(ids.taskList.innerHTML.includes('task-seq'), '卡片上要有序号');
+  CHECK(ids.taskList.innerHTML.includes('>1</span>'), '第一张卡片序号是 1');
+
+  /* 生命周期徽章：一次性 / 循环 */
+  CHECK(ids.taskList.innerHTML.includes('task-badge-循环'), '循环任务要有「循环」徽章');
+  CHECK(ids.taskList.innerHTML.includes('task-badge-一次性'), '一次性任务要有「一次性」徽章');
 
   /* 规则行说清「什么时候 → 做什么」 */
   CHECK(ids.taskList.innerHTML.includes('每天一次 → 继电器2通电'),

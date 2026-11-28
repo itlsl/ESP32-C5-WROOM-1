@@ -83,6 +83,24 @@ static void run_action(const task_action_t *act, const char *title)
 
 /* ---------------------------------------------------------------- 三类任务 */
 
+/**
+ * @brief 一次性任务做完了：从表里删掉，顺带把位置腾出来。
+ *
+ * 删在通知之前 —— 通知里说「已从任务栏移除」时，它确实已经不在表里了。
+ */
+static void finish_once(const task_t *t)
+{
+    char title[TASK_TITLE_MAX];
+    char line[128];
+
+    snprintf(title, sizeof(title), "%s", t->title);
+    task_delete(t->id);
+
+    snprintf(line, sizeof(line), "✅ 任务「%s」已完成，已从任务栏移除", title);
+    ESP_LOGI(TAG, "%s", line);
+    task_notify(line);
+}
+
 /** 预算检查：执行次数用完了就不再执行。 */
 static bool budget_left(const task_t *t)
 {
@@ -115,6 +133,11 @@ static void tick_timer(task_t *t, int64_t now)
     t->run_count++;
     t->last_run_at = now;
 
+    if (task_is_once(t)) {
+        /* 一次性任务：做完就删，卡片随之消失，不占任务栏位置 */
+        finish_once(t);
+        return;
+    }
     if (t->period_sec > 0) {
         /* 从现在重新排下一次：设备卡住很久之后恢复，也只补一次，不会堆积 */
         t->due_at = now + t->period_sec;
@@ -210,9 +233,14 @@ static void tick_flow(task_t *t, int64_t now)
     run_action(&t->steps[t->cur_step].act, t->title);
     t->cur_step++;
     if (t->cur_step >= t->step_count) {
-        t->state = TASK_ST_DONE;
         t->run_count++;
         t->last_run_at = now;
+        if (task_is_once(t)) {
+            /* 流程是一次性的：走完就删 */
+            finish_once(t);
+            return;
+        }
+        t->state = TASK_ST_DONE;
     } else {
         t->due_at = now + t->steps[t->cur_step].wait_sec;
     }
@@ -226,7 +254,9 @@ static void tick_task(void *arg)
     (void)arg;
     while (true) {
         int64_t now = task_now();
-        for (int i = 0; i < task_slot_count(); i++) {
+        /* 从后往前扫：一次性任务做完会被删掉（后面的元素往前挪一位），
+           从后往前删才不会漏掉紧挨着的那一条。 */
+        for (int i = task_slot_count() - 1; i >= 0; i--) {
             task_t *t = task_slot(i);
             if (t == NULL) {
                 continue;

@@ -264,6 +264,20 @@ esp_err_t task_set_group_paused(uint32_t group_id, bool paused);
 void task_describe_one(const task_t *t, char *out, size_t len);
 
 /**
+ * @brief 这条任务是不是「做完即走」的一次性任务。
+ *
+ * 一次性任务执行完就从任务表里删掉（卡片随之消失，不占任务栏位置）；
+ * 循环任务做完还在那儿，接着等下一轮。
+ *
+ * 判据看的是任务的**行为**，不是模型说什么：
+ *   - 定时且没有重复间隔 → 一次性（「30分钟后关灯」）；
+ *   - 定时且有重复间隔或每天几点 → 循环（「每30分钟开一次」「每天22点」）；
+ *   - 流程 → 一次性（一串动作走完就完了）；
+ *   - 条件 → 循环（一直盯着条件，等下一次触发）。
+ */
+bool task_is_once(const task_t *t);
+
+/**
  * @brief 一个需求组的快照 —— 网页渲染一张卡片要的东西。
  *
  * 一个用户需求 = 一个组。需求里说了几个分支（「低于 25 度开、高于则关」），
@@ -292,6 +306,30 @@ esp_err_t task_group_at(int index, task_group_t *out);
 
 /** 当前的需求组个数。 */
 int task_group_count(void);
+
+/**
+ * @brief 需求组在任务栏里的**序号**（1 起）。
+ *
+ * 序号就是**位置** —— 任务栏从上往下第几张卡片。上限 5，所以序号是 1~5。
+ *
+ * 删掉中间一个，后面的序号会往前挪（位置序号）。这是有意为之：
+ * 用户看到的编号和任务栏里的位置永远一致。
+ *
+ * @param group_id 组号（内部标识，不直接暴露给用户和模型）
+ * @return 序号（1 起）；组不在表里返回 0
+ */
+int task_group_seq_of(uint32_t group_id);
+
+/**
+ * @brief 按序号取组号。
+ *
+ * 模型和用户说的是「第 2 个任务」这种位置序号，内部用组号 ——
+ * 中间隔一层转换，两边才都对得上。
+ *
+ * @param seq     序号（1 起）
+ * @param out_gid 输出组号
+ */
+esp_err_t task_group_id_at(int seq, uint32_t *out_gid);
 
 /** 暂停 / 恢复一条任务。 */
 esp_err_t task_set_paused(uint32_t id, bool paused);

@@ -303,6 +303,7 @@ static uint32_t measure_freq_hz(gpio_num_t pin, uint32_t ms, int *out_count)
    本身准不准。GPIO4 现在是 CN1 上的 NTC 温度传感器输入（ADC1_CH3），
    LEDC 输出会把分压电压覆盖成方波，ADC 只能读到 0V/3.3V —— 自检已删除。 */
 
+
 /**
  * @brief 打印 I2S 三根时钟线的实测频率，并与期望值对比。
  */
@@ -343,10 +344,17 @@ void app_main(void)
         ESP_LOGE(TAG, "显示屏初始化失败，继续启动以便观察日志");
     }
 
-    /* 音频：ES8311 + I2S + 功放使能 */
-    ESP_ERROR_CHECK(audio_init());
-    audio_dump_regs(); /* 把 ES8311 实际寄存器状态打出来，对照数据手册核对 */
-    log_i2s_clock_truth(); /* 实测 MCLK/BCLK/LRCK 频率，排除时钟问题 */
+    /* 音频：ES8311 + I2S + 功放使能。
+     *
+     * 音频是可选外设，失败不能拖垮整机：ES8311 不应答时这里 abort 会让芯片
+     * 反复复位（表现为屏幕一闪一闪），继电器 / Web / 模型全都用不了。
+     * 2026-12-01：这块板上 ES8311 完全不应答（I2C 读写全失败），改成失败即跳过。 */
+    if (audio_init() == ESP_OK) {
+        audio_dump_regs(); /* 把 ES8311 实际寄存器状态打出来，对照数据手册核对 */
+        log_i2s_clock_truth(); /* 实测 MCLK/BCLK/LRCK 频率，排除时钟问题 */
+    } else {
+        ESP_LOGE(TAG, "音频初始化失败，跳过音频功能（其余功能照常启动）");
+    }
     /* 调试麦克风期间只跑录音，排除播放干扰：
        - audio_diag_echo_zero() 会改写 REG44 并占用 TX，关闭；
        - playback_task 会持续占用 TX，关闭。 */

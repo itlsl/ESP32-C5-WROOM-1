@@ -6,18 +6,33 @@
 
 - 初始化两路继电器输出（默认全断开）
 - 通断控制与状态查询
+- **两路一起通断**（用户没说是哪一路时的默认行为）
+- **吸合超时保护**（可选，`CONFIG_RELAY_MAX_ON_SEC > 0` 时生效）：
+  吸合超过上限就强制断开。默认 0 = 不限时。
 
 ## 对外接口
 
 ```c
 esp_err_t relay_init(void);
 esp_err_t relay_set(relay_id_t id, bool on);  /* RELAY_1 / RELAY_2 */
+esp_err_t relay_set_all(bool on);            /* 两路一起 */
 bool      relay_get(relay_id_t id);
 ```
 
+`relay_set_all()` 的存在是因为「用户没说哪一路」不等于「用户只想要某一路」——
+说「把继电器关了」就是两路都关。任务和智能体工具都按这个语义走。
+
+## 配置项
+
+| 项 | 默认值 | 说明 |
+|---|---|---|
+| `CONFIG_RELAY_MAX_ON_SEC` | `0` | 继电器最大连续通电时长（秒）。**0 = 不限时**，一直保持到有人关掉它。负载是加热器、风扇这类持续通电就危险的东西时，打开它（1800 = 30 分钟是个保守起点），改完重新编译烧录 |
+
+这个上限与「谁来控制继电器」无关 —— 智能体调用工具、网页点按钮，都一样受它管。
+
 ## 依赖
 
-`bsp`（引脚）、`esp_driver_gpio`。
+`bsp`（引脚）、`esp_driver_gpio`、`esp_timer`（超时保护）。
 
 ## 踩过的坑
 
@@ -25,3 +40,5 @@ bool      relay_get(relay_id_t id);
   所以 `relay_set(id, true)` 是把 GPIO 拉高。
 - 继电器触点侧是 12VDC，与 3V3 控制侧完全隔离，测试时别把 12V 误接到 GPIO。
 - 原理图上 IO10 → K2、IO15 → K3，与「RELAY_1/2」的编号顺序相反已在 `bsp_pins.h` 里对齐。
+- **超时定时器每路要一个**（两路可能同时吸合、到点时间不同），
+  定时器的回调参数传的是继电器编号（`(void*)(uintptr_t)i`）。

@@ -44,7 +44,13 @@ class El {
   appendChild(c) { this.children.push(c); return c; }
   remove() { this.removed = true; }
   addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
-  click() { (this.listeners['click'] || []).forEach((f) => f()); }
+  click() { (this.listeners['click'] || []).forEach((f) => f({ target: this })); }
+  /* 事件委托要用 closest —— 桩只认 .task-btn 这一种简单选择器 */
+  closest(sel) {
+    const cls = (this.className || '').split(' ');
+    if (sel === '.task-btn' && cls.includes('task-btn')) { return this; }
+    return null;
+  }
   submit() { (this.listeners['submit'] || []).forEach((f) => f({ preventDefault() {} })); }
 }
 
@@ -82,10 +88,12 @@ const segEls = {};
   segEls[n] = seg;
 });
 
+/* 会话页的「状态」行已经删了，sessionState / sessionHint 这两个节点
+   在真实 DOM 里也不存在 —— 桩里也不给，才能验出 app.js 那些空指针的坑 */
 ['pageTitle', 'backBtn', 'settingsBtn', 'llmTestBtn', 'tabbar', 'netWifi', 'tempValue',
- 'heroState', 'sessionState', 'sessionHint', 'settingsSsid', 'blSlider', 'blValue',
+ 'heroState', 'settingsSsid', 'blSlider', 'blValue', 'modelLed',
  'tempChart', 'tempMin', 'tempMax', 'wifiMsg', 'scanBtn', 'scanState', 'apList',
- 'toWifiBtn', 'toLlmBtn'].forEach((id) => {
+ 'toWifiBtn', 'toLlmBtn', 'taskList', 'taskHeroTitle'].forEach((id) => {
   ids[id] = new El('div');
 });
 ids.blSlider.max = '30';
@@ -115,13 +123,57 @@ const history = {
 };
 
 /* ---------------- fetch 桩 ---------------- */
-function fetchStub(url) {
+/* 设备报的健康状态：测试里可以把它翻成「模型有问题」 */
+let llmOk = true;
+/* 任务标题：测试里换成带标签的字符串，验它有没有被转义 */
+let taskTitle = '每天22点关灯';
+/* 最近一次写请求，测试用来验「点删除真的发了请求」 */
+let lastPost = null;
+function fetchStub(url, opts) {
+  if (opts && opts.method === 'POST') {
+    lastPost = url + ' ' + (opts.body || '');
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) });
+  }
+  if (url === '/api/tasks') {
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({
+        count: 2,
+        rule_count: 3,
+        time_valid: true,
+        /* 一个用户需求 = 一张卡片，需求里的每个分支是卡片里的一行 */
+        tasks: [
+          { id: 1, seq: 1, title: taskTitle, state: '待执行', types: ['定时'], once: false,
+            source: '每天晚上十点把灯关掉',
+            rules: [
+              { id: 1, type: '定时', state: '待执行', act: '开关继电器', act_kind: 'relay',
+                ch: 2, on: true, duty: 0, temp: 0, above: false, hold_min: 0,
+                period_min: 1440, steps: 0, due: '11-27 22:00',
+                desc: '每天一次 → 继电器2通电' },
+            ] },
+          { id: 2, seq: 2, title: '太热就开风扇', state: '已暂停', types: ['条件'], once: true,
+            source: '温度超过30度就开风扇',
+            rules: [
+              { id: 2, type: '条件', state: '已暂停', act: '开关继电器', act_kind: 'relay',
+                ch: 1, on: true, duty: 0, temp: 30, above: true, hold_min: 2,
+                period_min: 0, steps: 0, due: '',
+                desc: '温度高于30.0℃持续2分钟时 → 继电器1通电' },
+              { id: 3, type: '条件', state: '待执行', act: '开关继电器', act_kind: 'relay',
+                ch: 0, on: false, duty: 0, temp: 25, above: false, hold_min: 0,
+                period_min: 0, steps: 0, due: '',
+                desc: '温度低于25.0℃时 → 继电器全部断开' },
+            ] },
+        ],
+      }),
+    });
+  }
   if (url === '/api/status') {
     return Promise.resolve({
       ok: true,
       json: () => Promise.resolve({
         sta: true, ssid: 'SELSL', rssi: -37, ip: '192.168.1.9',
         temp: 22.8, state: '待机', relay1: false, relay2: false, bl: 50, bl_max: 30,
+        llm_ok: llmOk, llm_reason: llmOk ? '' : '余额不足 (1008)',
       }),
     });
   }
@@ -130,13 +182,16 @@ function fetchStub(url) {
 
 /* ---------------- 跑 app.js ---------------- */
 const src = fs.readFileSync(process.argv[2], 'utf8');
+/* 页面 2 秒刷一次状态的回调，测试里手动触发 */
+let refreshTick = null;
 const sandbox = {
   document,
   window: { addEventListener() {} },
   location,
   history,
   fetch: fetchStub,
-  setInterval: () => 0,
+  /* 把定时刷新回调收下来，测试里可以手动触发一次 */
+  setInterval: (fn) => { refreshTick = fn; return 0; },
   clearInterval: () => {},
   setTimeout,
   clearTimeout,
@@ -203,5 +258,78 @@ ids.settingsBtn.click();
 ids.backBtn.click();
 CHECK(currentView() === 'task', '切过 Tab 再进设置，返回应回任务页，实际是 ' + currentView());
 
-console.log(failures === 0 ? '\n全部通过' : '\n失败 ' + failures + ' 项');
-process.exit(failures === 0 ? 0 : 1);
+/* 场景 7：模型状态灯 —— 颜色跟着设备报的健康状态走 */
+(async () => {
+  await new Promise((r) => setTimeout(r, 10));
+  console.log('模型状态灯：');
+  /* render() 里不能有裸的 DOM 引用 —— 会话页的「状态」行删了之后，
+     sessionState / sessionHint 在 DOM 里就没有了，引用它们会让整个
+     render() 抛异常，温度曲线和继电器就全都不刷新了 */
+  CHECK(ids.tempValue.textContent === '22.8',
+        '状态渲染不能因为某个节点不存在就整体挂掉（温度实际「' + ids.tempValue.textContent + '」');
+  CHECK(ids.modelLed.classList.contains('is-ok'), '设备说模型可用时灯应是绿的');
+  CHECK(!ids.modelLed.classList.contains('is-bad'), '模型可用时不该是红的');
+
+  /* 设备报「模型有问题」时，灯要转红并带上原因 */
+  llmOk = false;
+  await refreshTick();
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(ids.modelLed.classList.contains('is-bad'), '设备报有问题时灯应转红');
+  CHECK(!ids.modelLed.classList.contains('is-ok'), '转红之后不该还留着绿的样式');
+  CHECK(ids.modelLed.title === '余额不足 (1008)',
+        '红灯要带上原因，实际「' + ids.modelLed.title + '」');
+
+  console.log('任务页：');
+  tabEls.task.click();
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(ids.taskHeroTitle.textContent === '2 条任务',
+        '任务数应显示在身份卡标题上，实际「' + ids.taskHeroTitle.textContent + '」');
+  CHECK(ids.taskList.innerHTML.includes('每天22点关灯'), '任务标题应出现在列表里');
+
+  /* 一个需求一张卡片，需求里的分支是卡片里的行 */
+  const cards = (ids.taskList.innerHTML.match(/class="task-item"/g) || []).length;
+  CHECK(cards === 2, '两个需求应该是两张卡片，实际 ' + cards + ' 张');
+  const rules = (ids.taskList.innerHTML.match(/class="task-rule"/g) || []).length;
+  CHECK(rules === 3, '三条规则应该是三行，实际 ' + rules + ' 行');
+
+  /* 类型徽章要标出来 */
+  CHECK(ids.taskList.innerHTML.includes('task-badge-定时'), '定时类型要有徽章');
+  CHECK(ids.taskList.innerHTML.includes('task-badge-条件'), '条件类型要有徽章');
+
+  /* 任务栏序号要显示出来 */
+  CHECK(ids.taskList.innerHTML.includes('task-seq'), '卡片上要有序号');
+  CHECK(ids.taskList.innerHTML.includes('>1</span>'), '第一张卡片序号是 1');
+
+  /* 生命周期徽章：一次性 / 循环 */
+  CHECK(ids.taskList.innerHTML.includes('task-badge-循环'), '循环任务要有「循环」徽章');
+  CHECK(ids.taskList.innerHTML.includes('task-badge-一次性'), '一次性任务要有「一次性」徽章');
+
+  /* 规则行说清「什么时候 → 做什么」 */
+  CHECK(ids.taskList.innerHTML.includes('每天一次 → 继电器2通电'),
+        '定时规则要说清多久一次，实际「' + ids.taskList.innerHTML + '」');
+  CHECK(ids.taskList.innerHTML.includes('温度高于30.0℃持续2分钟时'),
+        '条件规则要说清阈值和方向');
+  CHECK(ids.taskList.innerHTML.includes('继电器全部断开'),
+        '全部通道要写出来');
+
+  /* 标题是模型写的 → 不可信输入，必须转义后再拼进 HTML */
+  taskTitle = '<img src=x onerror=alert(1)>';
+  await sandbox.refreshTasks();
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(!ids.taskList.innerHTML.includes('<img'),
+        '任务标题里的标签必须被转义，实际「' + ids.taskList.innerHTML + '」');
+  CHECK(ids.taskList.innerHTML.includes('&lt;img'), '标签应转义成实体');
+
+  /* 点删除 → 真的发 /api/task/delete */
+  const delBtn = new El('button');
+  delBtn.className = 'task-btn task-btn-danger';
+  delBtn.dataset.op = 'del';
+  delBtn.dataset.id = '1';
+  await ids.taskList.listeners['click'][0]({ target: delBtn });
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(lastPost && lastPost.indexOf('/api/task/delete') === 0,
+        '点删除要调 /api/task/delete，实际「' + lastPost + '」');
+
+  console.log(failures === 0 ? '\n全部通过' : '\n失败 ' + failures + ' 项');
+  process.exit(failures === 0 ? 0 : 1);
+})();

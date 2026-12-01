@@ -12,6 +12,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
@@ -122,6 +123,23 @@ esp_err_t net_get_sta_info(char *ssid, size_t len, int *rssi);
  * 20 秒内没连上用 NVS 里的旧凭据回滚。由 web 的 POST /wifi 调用。
  */
 esp_err_t net_submit_credentials(const char *ssid, const char *password);
+
+/* ------------------------------------------------------------ 时间 */
+
+/**
+ * @brief 是否已经校过时间。
+ *
+ * 设备开机后不知道真实日期时间，要等连上外网、由 SNTP 校过时才有。
+ * 没校过时「每天 22 点关灯」这类定时任务建不了 —— 算不出到期时刻。
+ */
+bool net_time_valid(void);
+
+/**
+ * @brief 当前墙上时间（epoch 秒）。
+ *
+ * @return 没校过时返回 -1
+ */
+int64_t net_time_now(void);
 
 /** 注册后端下行数据回调。 */
 void net_set_rx_callback(net_rx_cb_t cb);

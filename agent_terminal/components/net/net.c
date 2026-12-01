@@ -12,13 +12,18 @@
 #include "net.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
+#include <time.h>
 
 #include "captive_dns.h"
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_heap_caps.h"
+#include "esp_http_client.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -244,6 +249,160 @@ static void arm_retry(void)
 
 /* ---------------------------------------------------------------- 事件 */
 
+/* ---------------------------------------------------------------- 校时 */
+
+/** 校过时间了吗。没校过时设备不知道现在几点。 */
+static volatile bool s_time_valid;
+
+/** 月份缩写 → 月份序号。 */
+static int month_from_name(const char *m)
+{
+    static const char *const names[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    for (int i = 0; i < 12; i++) {
+        if (strncmp(m, names[i], 3) == 0) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * @brief 公历日期 → 天数（Howard Hinnant 的算法）。
+ *
+ * 不走 timegm/mktime —— 那两个依赖 TZ 环境变量与 libc 的时区实现，
+ * 自己算只有 6 行，行为完全确定。
+ */
+static int64_t days_from_civil(int y, int m, int d)
+{
+    y -= (m <= 2);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+/** 解析 HTTP 的 Date 头："Sun, 06 Nov 1994 08:49:37 GMT"。 */
+static bool parse_http_date(const char *s, int64_t *out_epoch)
+{
+    int day = 0;
+    int year = 0;
+    int hh = 0;
+    int mm = 0;
+    int ss = 0;
+    char mon[8] = {0};
+    /* 跳过 "Sun,"，然后依次读 日 月 年 时:分:秒 */
+    if (sscanf(s, "%*3[^,], %d %7s %d %d:%d:%d", &day, mon, &year, &hh, &mm, &ss) != 6) {
+        return false;
+    }
+    int m = month_from_name(mon);
+    if (m == 0 || day < 1 || day > 31 || year < 1970 || year > 2100) {
+        return false;
+    }
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60) {
+        return false;
+    }
+    int64_t days = days_from_civil(year, m, day);
+    *out_epoch = days * 86400 + hh * 3600 + mm * 60 + ss; /* Date 头是 GMT */
+    return true;
+}
+
+/**
+ * @brief 取一次服务器时间。
+ *
+ * 不用 SNTP：`esp_netif_sntp` 常驻要占 24KB 堆（UDP socket + 收包线程 +
+ * 收包缓冲），而堆一紧，mbedTLS 的握手就握不上 —— 它要 **16.7KB 连续**堆。
+ * 表现是「连不上模型服务（检查设备能不能上外网）」，网络其实好好的。
+ * 换成 HTTP 之后请求发完就 cleanup，常驻开销接近 0。
+ */
+static void http_fetch_time(void)
+{
+    esp_http_client_config_t cfg = {
+        .url = CONFIG_AGENT_TIME_URL,
+        .method = HTTP_METHOD_HEAD,
+        .timeout_ms = 8000,
+    };
+    ESP_LOGI(TAG, "校时前：堆 %u 字节，最大连续块 %u 字节",
+             (unsigned)heap_caps_get_free_size(0),
+             (unsigned)heap_caps_get_largest_free_block(0));
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == NULL) {
+        ESP_LOGW(TAG, "校时：HTTP 客户端起不来");
+        return;
+    }
+    esp_http_client_set_header(client, "Connection", "close");
+
+    if (esp_http_client_open(client, 0) == ESP_OK) {
+        if (esp_http_client_fetch_headers(client) >= 0) {
+            /* v6.1 里响应头要用 get_response_header（get_header 读的是请求头） */
+            char *date = NULL;
+            if (esp_http_client_get_response_header(client, "Date", &date) == ESP_OK &&
+                date != NULL) {
+                int64_t epoch = 0;
+                if (parse_http_date(date, &epoch)) {
+                    struct timeval tv = {.tv_sec = (time_t)epoch, .tv_usec = 0};
+                    settimeofday(&tv, NULL);
+                    s_time_valid = true;
+                    ESP_LOGI(TAG, "时间已校准（HTTP Date 头）：%s", date);
+                } else {
+                    ESP_LOGW(TAG, "校时：Date 头解析不了「%s」", date);
+                }
+            } else {
+                ESP_LOGW(TAG, "校时：响应里没有 Date 头");
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "校时：连不上 %s", CONFIG_AGENT_TIME_URL);
+    }
+    esp_http_client_cleanup(client);
+}
+
+static void time_sync_task(void *arg);
+
+/** 校时重试的定时器（失败才重试，成功就不再来）。 */
+static esp_timer_handle_t s_time_retry_timer;
+
+/** 重试回调。 */
+static void time_retry_cb(void *arg)
+{
+    (void)arg;
+    xTaskCreate(time_sync_task, "time_sync", 4096, NULL, 3, NULL);
+}
+
+/** 一次性校时任务：校完就把自己删掉，任务栈一起回收。 */
+static void time_sync_task(void *arg)
+{
+    (void)arg;
+    http_fetch_time();
+    if (!s_time_valid) {
+        /* 没校上就 5 分钟后再试一次 —— 设备时间不对，
+           服务器证书会被判定为「尚未生效」，握手必败。 */
+        esp_timer_start_once(s_time_retry_timer, 5 * 60 * 1000000LL);
+    }
+    ESP_LOGI(TAG, "校时结束（当前时间 %lld，校时%s），剩余堆 %u",
+             (long long)time(NULL), s_time_valid ? "成功" : "失败",
+             (unsigned)esp_get_free_heap_size());
+    vTaskDelete(NULL);
+}
+
+bool net_time_valid(void)
+{
+    return s_time_valid;
+}
+
+int64_t net_time_now(void)
+{
+    if (!s_time_valid) {
+        return -1;
+    }
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) != 0) {
+        return -1;
+    }
+    return (int64_t)tv.tv_sec;
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
@@ -273,6 +432,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         esp_timer_stop(s_retry_timer);
         esp_timer_stop(s_rollback_timer);
         ESP_LOGI(TAG, "WiFi 已连接，IP: " IPSTR "，SSID=%s", IP2STR(&event->ip_info.ip), s_creds.ssid);
+
+        ESP_LOGI(TAG, "WiFi 连上后：堆 %u 字节，最大连续块 %u 字节",
+                 (unsigned)heap_caps_get_free_size(0),
+                 (unsigned)heap_caps_get_largest_free_block(0));
+
+        /* 有外网了就校时。设备不知道现在几点，「每天 22 点关灯」这类
+           定时任务就建不了。校时跑在一次性任务里，跑完任务栈就回收了。 */
+        xTaskCreate(time_sync_task, "time_sync", 4096, NULL, 3, NULL);
 
         /* 联网了就关掉配网热点，手机列表里少一个；
            外网一断上面的断开事件会延时把它开回来。 */
@@ -400,10 +567,21 @@ esp_err_t net_init(void)
     ESP_ERROR_CHECK(esp_netif_create_default_wifi_sta() == NULL ? ESP_FAIL : ESP_OK);
     ESP_ERROR_CHECK(esp_netif_create_default_wifi_ap() == NULL ? ESP_FAIL : ESP_OK);
 
+    /* 时区：国内固定 UTC+8。POSIX 的 TZ 写法里偏移量是反的，
+       所以 UTC+8 写成 CST-8。 */
+    setenv("TZ", "CST-8", 1);
+    tzset();
+
     /* AP 的固定 IP 必须在 WiFi 启动前设好 */
     ESP_RETURN_ON_ERROR(ap_set_static_ip(), TAG, "配置 AP 静态 IP 失败");
 
     creds_load();
+
+    esp_timer_create_args_t time_retry_args = {
+        .callback = time_retry_cb,
+        .name = "time_retry",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&time_retry_args, &s_time_retry_timer));
 
     esp_timer_create_args_t retry_args = {
         .callback = retry_timer_cb,

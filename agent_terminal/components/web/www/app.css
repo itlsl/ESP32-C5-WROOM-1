@@ -45,6 +45,13 @@
   --success-text: #0f7d52;
   --danger: #b33f3f;
 
+  /* 代码块的浅底 */
+  --code-bg: rgba(0, 0, 0, 0.06);
+
+  /* 模型状态灯（要压在彩色卡片上，所以比 success-text / danger 更亮） */
+  --led-ok: #3ecf8e;
+  --led-bad: #ff6b6b;
+
   /* 字体 */
   --font-body: "DM Sans", Inter, -apple-system, BlinkMacSystemFont, "Helvetica Neue",
                "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
@@ -191,6 +198,27 @@ body {
   margin-top: 2px;
   text-wrap: balance;
 }
+
+/* 标题行：左边标题，右边状态灯 */
+.hero-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* 模型状态灯：白圈让它在彩色卡片上也看得清 */
+.led {
+  flex: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--on-primary-hairline);
+  box-shadow: 0 0 0 2px var(--on-primary);
+}
+
+.led.is-ok { background: var(--led-ok); }
+.led.is-bad { background: var(--led-bad); }
 
 .hero-sub {
   font-size: 14px;
@@ -771,6 +799,127 @@ input:focus-visible {
   color: var(--on-primary);
   font-weight: 600;
 }
+
+/* ------------------------------------------------------------ 任务 */
+
+.task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-xl);
+  padding: 16px;
+}
+
+.task-main { flex: 1; min-width: 0; }
+
+.task-title { font-size: 15px; font-weight: 600; color: var(--ink); }
+
+/* 类型徽章：定时 / 条件 / 流程 —— 让人一眼看出这条是哪种任务 */
+.task-badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 4px 7px;
+  margin-right: 6px;
+  border-radius: var(--r-sm);
+  background: var(--surface-soft);
+  color: var(--slate);
+  vertical-align: 2px;
+}
+
+.task-badge-条件 { background: #eef4ff; color: #2b5fd9; }
+.task-badge-定时 { background: #fff3e6; color: #b4650f; }
+.task-badge-流程 { background: #ecf8f0; color: #1f7a44; }
+
+/* 生命周期徽章：一次性（做完就消失）/ 循环（一直留着） */
+.task-badge-一次性 { background: #f3f4f6; color: #4b5563; }
+.task-badge-循环 { background: #fdeaf3; color: #b02a6b; }
+
+/* 任务栏里的序号（第几号） */
+.task-seq {
+  display: inline-block;
+  min-width: 18px;
+  text-align: center;
+  font-size: 11px;
+  line-height: 16px;
+  margin-right: 6px;
+  border-radius: 9px;
+  background: var(--brand-blue-deep);
+  color: #fff;
+  vertical-align: 2px;
+}
+
+/* 需求里的每个分支一行 */
+.task-rules {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  list-style: disc;
+}
+
+.task-rule {
+  font-size: 13px;
+  color: var(--slate);
+  line-height: 1.5;
+}
+
+.task-meta { margin-top: 4px; font-size: 13px; color: var(--slate); }
+
+.task-sub { margin-top: 2px; font-size: 12px; color: var(--stone); }
+
+/* 来源那行可能很长，挤成一行加省略号 */
+.task-src {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--stone);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-ops {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: none;
+}
+
+/* 任务操作按钮：名字里带 btn —— 药丸圆角只给控件用。 */
+.task-btn {
+  display: inline-block;
+  width: auto;
+  height: auto;
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
+  color: var(--charcoal);
+  border-radius: var(--r-full);
+  font-size: 12px;
+  line-height: 1;
+  padding: 8px 12px;
+  min-height: 30px;
+  cursor: pointer;
+}
+
+/* 禁用态要走三个通道：底色、字色、指针 */
+.task-btn:disabled {
+  background: var(--surface-soft);
+  color: var(--stone);
+  border-color: var(--hairline-soft);
+  cursor: not-allowed;
+}
+
+.task-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+.task-btn-danger { color: var(--danger); }
 
 /* ------------------------------------------------------------ 动效降级 */
 @media (prefers-reduced-motion: reduce) {

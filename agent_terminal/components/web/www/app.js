@@ -65,6 +65,9 @@ function applyView(name) {
   if (name !== 'wifi') {
     NetScan.closeForm();
   }
+  if (name === 'task') {
+    refreshTasks();
+  }
 }
 
 /**
@@ -100,6 +103,23 @@ window.addEventListener('hashchange', () => {
 
 /* ------------------------------------------------------------ 数据刷新 */
 
+/**
+ * 模型状态灯：绿=模型可用，红=有问题。
+ *
+ * 颜色**以设备为准** —— /api/status 每 2 秒带一次设备记着的健康状态
+ * （见 components/llm 的 llm_health_get），前端不自己猜。
+ * reason 是出问题时的原因，挂在 title 上，鼠标悬停能看到。
+ */
+function setLed(ok, reason) {
+  const led = $('modelLed');
+  if (!led) {
+    return;
+  }
+  led.classList.toggle('is-ok', !!ok);
+  led.classList.toggle('is-bad', !ok);
+  led.title = reason || '';
+}
+
 function renderRelay(id, on) {
   const seg = document.querySelector(`.seg[data-relay="${id}"]`);
   if (!seg) {
@@ -134,12 +154,14 @@ function render(d) {
     renderRelay(2, d.relay2);
   }
 
-  $('sessionState').textContent = d.state || '--';
-  /* 会话提示条还在，但会话页已经改成聊天视图了，没有这个节点就不动它 */
+  /* 会话页不再显示「状态」行，sessionHint 节点也已经不在了 */
   const sessionHint = $('sessionHint');
   if (sessionHint) {
     sessionHint.textContent = SESSION_HINTS[d.state] || '--';
   }
+
+  /* 模型状态灯：设备说能用就是绿的 */
+  setLed(d.llm_ok, d.llm_ok ? '' : (d.llm_reason || '模型不可用'));
 
   $('settingsSsid').textContent = d.sta ? d.ssid || '--' : '--';
 
@@ -162,11 +184,11 @@ function renderOffline() {
   $('heroState').textContent = '无响应';
   $('netWifi').textContent = '--';
   $('tempValue').textContent = '--';
-  $('sessionState').textContent = '--';
   const sessionHint = $('sessionHint');
   if (sessionHint) {
     sessionHint.textContent = '设备无响应';
   }
+  setLed(false, '设备无响应');
 }
 
 /**
@@ -419,3 +441,97 @@ if (!location.hash) {
 applyView(location.hash.replace('#', '') || 'live');
 refresh();
 setInterval(refresh, 2000);
+
+/* ------------------------------------------------------------ 任务 */
+
+/* 任务标题、来源都是模型写出来的，属于不可信输入 —— 拼进 HTML 前必须转义。 */
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+/**
+ * 任务栏：一个用户需求 = 一张卡片。
+ *
+ * 卡片的标题是需求名，类型徽章标着「定时 / 条件 / 流程」，
+ * 需求里的每个分支（规则）作为卡片里的一行。
+ */
+function renderTasks(d) {
+  const hero = $('taskHeroTitle');
+  const list = $('taskList');
+  if (!hero || !list) {
+    return;
+  }
+  if (!d.tasks.length) {
+    hero.textContent = '暂无任务';
+    list.innerHTML = '';
+    return;
+  }
+  hero.textContent = d.tasks.length + ' 条任务';
+  list.innerHTML = d.tasks.map((t) => {
+    const paused = t.state === '已暂停';
+    /* 徽章：类型（定时/条件/流程）+ 生命周期（一次性/循环） */
+    const kinds = (t.types || []).slice();
+    kinds.push(t.once ? '一次性' : '循环');
+    const badges = kinds.map((ty) =>
+      '<span class="task-badge task-badge-' + esc(ty) + '">' + esc(ty) + '</span>').join('');
+    const rules = (t.rules || []).map((r) => {
+      const due = r.due ? ' · 下次 ' + esc(r.due) : '';
+      return '<li class="task-rule">' + esc(r.desc) + due + '</li>';
+    }).join('');
+    return '<div class="task-item">'
+      + '<div class="task-main">'
+      + '<div class="task-title">' + badges
+      + '<span class="task-seq">' + (t.seq || 0) + '</span>' + esc(t.title) + '</div>'
+      + '<ul class="task-rules">' + rules + '</ul>'
+      + '<div class="task-src">来源：' + esc(t.source) + '</div>'
+      + '</div>'
+      + '<div class="task-ops">'
+      + '<button class="task-btn" data-op="pause" data-id="' + t.id + '" data-paused="'
+      + (paused ? '1' : '0') + '">' + (paused ? '恢复' : '暂停') + '</button>'
+      + '<button class="task-btn task-btn-danger" data-op="del" data-id="' + t.id + '">删除</button>'
+      + '</div>'
+      + '</div>';
+  }).join('');
+}
+
+async function refreshTasks() {
+  try {
+    const r = await fetch('/api/tasks', { cache: 'no-store' });
+    if (!r.ok) {
+      return;
+    }
+    renderTasks(await r.json());
+  } catch (e) {
+    /* 板子掉线时页面已经显示「无响应」，这里静默即可 */
+  }
+}
+
+$('taskList').addEventListener('click', async (e) => {
+  const btn = e.target.closest('.task-btn');
+  if (!btn) {
+    return;
+  }
+  const id = btn.dataset.id;
+  btn.disabled = true;
+  try {
+    if (btn.dataset.op === 'del') {
+      await fetch('/api/task/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'id=' + id,
+      });
+    } else {
+      await fetch('/api/task/pause', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'id=' + id + '&paused=' + (btn.dataset.paused === '1' ? '0' : '1'),
+      });
+    }
+  } catch (err) {
+    /* 下面的刷新会显示出实际状态 */
+  }
+  btn.disabled = false;
+  refreshTasks();
+});

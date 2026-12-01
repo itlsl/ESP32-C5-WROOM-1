@@ -32,4 +32,6 @@ CLAUDE.local.md
 # 例外：模型客户端的公开信任锚必须入库 ——
 # 它是服务端的中间 CA（任何人都能从证书链里拿到，不是密钥），
 # 但构建要用它当 EMBED_FILES，不入库的话换台机器就编译不过。
+# 每个端点一张：多钉一张就多一份 PSA 公钥导入，白吃堆。
 !agent_terminal/components/llm/certs/minimax_ca.pem
+!agent_terminal/components/llm/certs/deepseek_ca.pem

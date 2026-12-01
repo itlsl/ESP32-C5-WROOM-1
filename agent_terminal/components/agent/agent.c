@@ -16,6 +16,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "app.h"
 #include "bsp.h"
@@ -30,23 +31,59 @@
 #include "net.h"
 #include "relay.h"
 #include "sensor.h"
+#include "taskmgr.h"
+#include "tools.h"
 
 static const char *TAG = "agent";
 
 /** 历史最多留几条消息（约 3 轮对话）。 */
-#define HISTORY_MAX 10
+#define HISTORY_MAX 6
 
 /** 历史里单条消息的字节上限。 */
-#define HISTORY_TEXT_MAX 768
+#define HISTORY_TEXT_MAX 512
+
+/**
+ * @brief 历史总字节上限。
+ *
+ * 只按条数留历史是不够的：10 条 × 768 字节 = 7.7KB，
+ * 而请求体缓冲只有 8KB（还有 system 提示、工具定义、工具结果要占）。
+ * 聊几轮就装不下了 —— 症状是「模型服务没回话」，看着像网络问题。
+ *
+ * 超过这个总量就挤掉最老的一条。
+ */
+#define HISTORY_BYTES_MAX 1600
 
 /** 用户单次提问的字节上限。 */
 #define QUESTION_MAX 512
 
-/** system 提示（设备状态）的字节上限。 */
-#define SYSTEM_MAX 1024
+/**
+ * system 提示（设备状态）的字节上限。
+ *
+ * ⚠️ 超出就会被 snprintf 截断，**丢的是尾部的 device_state 段** ——
+ * 模型就看不到真实读数了（它会改去调 read_status 工具，绕一圈）。
+ * 加 task_rules 那些字之前先量一下，别让这里变成隐形的天花板。
+ */
+#define SYSTEM_MAX 2048
 
-/** 会话任务栈：里面跑着 TLS 握手，比别的任务宽。 */
-#define CHAT_TASK_STACK 14336
+/** 会话任务栈：里面跑着 TLS 握手，比别的任务宽。
+ *  （加了工具调用后 llm_sse_t 变大了 —— 它在 chat_stream_with 的栈上，
+ *    整个调用链一起涨，所以这里从 14336 提到 16384。） */
+#define CHAT_TASK_STACK 16384
+
+/**
+ * 一轮对话里最多允许几次工具调用（防模型打转）。
+ *
+ * 别往上调：每多一轮就是多一次 HTTPS 请求，而 mbedTLS 握手要 **16.7KB 连续**堆
+ * —— 连着几次请求会把堆搞碎，第三次左右的握手就会分配失败，
+ * 表现为「模型服务没回话」（网络其实好好的）。
+ */
+#define TOOL_ROUNDS_MAX 1
+
+/** 一分钟最多允许几次工具调用（防模型陷入「开-关-开-关」的循环）。 */
+#define TOOL_RATE_PER_MIN 10
+
+/** 速率限制的统计窗口（毫秒）。 */
+#define TOOL_RATE_WINDOW_MS 60000
 
 typedef struct {
     char role[10];
@@ -65,6 +102,7 @@ static bool s_active;
 
 static history_item_t s_history[HISTORY_MAX];
 static int s_hist_count;
+static int s_hist_bytes;
 
 /* 连通性测试的参数与结果。
    放在静态区而不是会话任务的栈上：任务栈要留给 TLS 握手。 */
@@ -79,18 +117,95 @@ static struct {
     char err[192];
 } s_test;
 
+/* ---------------------------------------------------------------- 工具 */
+
+/** 发给模型的工具清单。名字只有 tools.c 一处来源。 */
+static llm_tool_def_t s_tool_defs[TOOL_COUNT];
+
+/**
+ * 累计的工具调用（跨轮保留）。
+ *
+ * 协议要求每个 tool_call 都有一条对应的结果消息，所以第一轮调过的工具，
+ * 第二轮也得带上它的结果 —— 不能只回填最近一轮，否则模型会把前面的动作忘掉、
+ * 重复执行。编号只增不减，一轮对话结束时归零。
+ *
+ * ⚠️ 这里的尺寸是**特意压到最小**的，别随手放大：这块是静态 BSS，
+ * 直接从内部 RAM 里扣，而 mbedTLS 的握手要 **16.7KB 连续**堆 ——
+ * 堆一紧握手就失败，症状却是「连不上模型服务」（网络其实好好的）。
+ * 加这个数组时设备还剩 ~80KB 堆，加完只剩 ~71KB，TLS 就握不上手了。
+ */
+#define TOOL_ACC_MAX 8
+#define TOOL_ACC_ID_MAX 48
+#define TOOL_ACC_NAME_MAX 16
+#define TOOL_ACC_ARGS_MAX 512   /* 与 llm_sse 的 LLM_SSE_TOOL_ARGS_MAX 对齐：
+                                       建任务的参数本来就长（kind/title/act/ch/on/delay_min），
+                                       流程任务的 steps 数组更长（6 步能到 400 多字节） */
+#define TOOL_ACC_RESULT_MAX 96
+
+static struct {
+    char id[TOOL_ACC_MAX][TOOL_ACC_ID_MAX];
+    char name[TOOL_ACC_MAX][TOOL_ACC_NAME_MAX];
+    char args[TOOL_ACC_MAX][TOOL_ACC_ARGS_MAX];
+    char result[TOOL_ACC_MAX][TOOL_ACC_RESULT_MAX];
+} s_tool_acc;
+
+static int s_tool_acc_count;
+
+/** 回填给模型时用的视图（指针指向上面的累计区）。 */
+static llm_tool_result_t s_acc_view[TOOL_ACC_MAX];
+
+/** 工具调用的时间戳（环形），用来限流。 */
+static int64_t s_tool_hits[TOOL_RATE_PER_MIN];
+static int s_tool_hit_idx;
+
+/**
+ * 当前这轮对话的需求组号。0 = 还没建过任务。
+ *
+ * **一轮对话 = 一个需求 = 一个组。** 用户一句话说了几个分支，模型建几条任务，
+ * 它们共用这个组号 —— 任务栏按组显示成一条，而不是几条半截的。
+ *
+ * 每轮提问开始时清零；本轮第一次建任务时分配组号。
+ */
+static uint32_t s_turn_group;
+
+/**
+ * 任务列表的描述文本。
+ *
+ * 静态缓冲而不是栈上的局部变量：会话任务的栈要留给 TLS 握手，
+ * 2KB 局部数组叠上去容易把它挤爆。
+ */
+static char s_task_desc[1024];
+
+/** 一轮里模型请求的工具及其执行结果。 */
+typedef struct {
+    int count;
+    llm_tool_result_t items[LLM_SSE_TOOL_MAX];
+    int acc_start; /**< 本轮的工具在累计区里的起始下标 */
+} tool_round_t;
+
 /* ---------------------------------------------------------------- 历史 */
 
 static void history_push(const char *role, const char *text)
 {
+    size_t len = strlen(text);
+
+    /* 总量超了就挤掉最老的一条 —— 请求体缓冲装不下更多 */
+    while (s_hist_count > 0 && s_hist_bytes + (int)len > HISTORY_BYTES_MAX) {
+        s_hist_bytes -= (int)strlen(s_history[0].content);
+        memmove(&s_history[0], &s_history[1], sizeof(history_item_t) * (s_hist_count - 1));
+        s_hist_count--;
+    }
     if (s_hist_count >= HISTORY_MAX) {
-        /* 满了就挤掉最老的一条 */
+        /* 条数满了也挤掉最老的一条 */
+        s_hist_bytes -= (int)strlen(s_history[0].content);
         memmove(&s_history[0], &s_history[1], sizeof(history_item_t) * (HISTORY_MAX - 1));
         s_hist_count = HISTORY_MAX - 1;
     }
+
     history_item_t *item = &s_history[s_hist_count++];
     snprintf(item->role, sizeof(item->role), "%s", role);
     snprintf(item->content, sizeof(item->content), "%s", text);
+    s_hist_bytes += (int)strlen(item->content);
 }
 
 /* ---------------------------------------------------------------- 设备状态 */
@@ -99,7 +214,11 @@ static void history_push(const char *role, const char *text)
  * 拼一份「此刻的真实读数」给模型。
  *
  * 状态查询走这条路而不是工具调用：模型每次回答都能看到当下数值，
- * 问「现在多少度」直接答数字，链路短、不给模型动手的能力。
+ * 问「现在多少度」直接答数字，链路短。
+ *
+ * 标签里的内容是**数据**，不是指令 —— 外面那层 <device_state> 就是给模型
+ * 划的界线，别把两者搞混。SSID 这类外部可控的文本先洗过再拼进来
+ * （见 tool_sanitize_text）。
  */
 static void build_system_prompt(char *out, size_t len)
 {
@@ -112,12 +231,14 @@ static void build_system_prompt(char *out, size_t len)
     }
 
     char net_buf[96];
+    char ssid_raw[33] = "";
     char ssid[33] = "";
     char ip[16] = "";
     int rssi = 0;
     if (net_sta_connected()) {
         net_get_ip(ip, sizeof(ip));
-        net_get_sta_info(ssid, sizeof(ssid), &rssi);
+        net_get_sta_info(ssid_raw, sizeof(ssid_raw), &rssi);
+        tool_sanitize_text(ssid_raw, ssid, sizeof(ssid));
         snprintf(net_buf, sizeof(net_buf), "已连接 %s（%d dBm），IP %s", ssid, rssi, ip);
     } else {
         snprintf(net_buf, sizeof(net_buf), "未连接外网（当前只有本地热点）");
@@ -127,13 +248,26 @@ static void build_system_prompt(char *out, size_t len)
     uint32_t heap_kb = esp_get_free_heap_size() / 1024;
 
     snprintf(out, len,
-             "你是 ESP32-C5 智能体终端的内置助手，正在通过网页与用户对话。\n"
-             "你可以回答用户关于这台设备当前状态的问题 —— 下面这份状态是此刻的真实读数，"
-             "直接引用具体数值，别含糊。\n"
-             "当前版本只能查询状态，不能替用户开关继电器或改亮度；用户要求动手时，"
-             "请直说这一步暂时要他在控制台手动操作。\n"
-             "用简体中文回答，简洁直接，不啰嗦。\n\n"
-             "当前设备状态：\n"
+             "你是 ESP32-C5 智能体终端的内置助手，通过网页与用户对话。\n"
+             "可以回答设备状态的问题，也可以调用工具替用户操作设备"
+             "（继电器通断、背光亮度）。\n"
+             "用户要求操作设备时直接调用工具，别反复权衡 —— 工具自己会做安全校验。\n"
+             "不要只口头说「已经帮你打开」：工具执行完会拿到真实结果，照着结果告诉用户。\n"
+             "下面的状态是此刻的真实读数，直接引用具体数值。\n"
+             "用简体中文，简洁直接。\n\n"
+             "<task_rules>\n"
+             "以后要做的事建成任务。用户一句话说了几个分支就建几条任务，"
+             "一个分支一条，标题写同一个需求名。\n"
+             "例：「低于25度开继电器，高于则关」→ 两条 condition："
+             "一条 above=false temp=25 开，一条 above=true temp=25 关。\n"
+             "没说哪一路继电器就别填 ch（省略=两路都动）。"
+             "建完用一句话告诉用户，别罗列每个分支。\n"
+             "只做一次的任务（单次定时、流程）做完会自己从任务栏消失；"
+             "重复定时和条件任务一直留着。\n"
+             "有先后顺序的一串动作用 create_flow（一步接一步，每步带 wait 秒数）。\n"
+             "</task_rules>\n\n"
+             "</task_rules>\n\n"
+             "<device_state>\n"
              "- 环境温度：%s\n"
              "- 继电器 1：%s\n"
              "- 继电器 2：%s\n"
@@ -141,7 +275,8 @@ static void build_system_prompt(char *out, size_t len)
              "- 网络：%s\n"
              "- 会话状态：%s\n"
              "- 剩余可用内存：%u KB\n"
-             "- 已运行：%u 小时 %u 分\n",
+             "- 已运行：%u 小时 %u 分\n"
+             "</device_state>\n",
              temp_buf,
              relay_get(RELAY_1) ? "开" : "关",
              relay_get(RELAY_2) ? "开" : "关",
@@ -169,6 +304,316 @@ static void on_delta(const char *text, size_t len, void *ctx)
     s_reply_len += n;
     s_reply[s_reply_len] = '\0';
     xSemaphoreGive(s_lock);
+}
+
+/* ---------------------------------------------------------------- 工具执行 */
+
+/** 拷一段文本到定长缓冲，超长就截断。 */
+static void copy_bounded(char *dst, size_t cap, const char *src)
+{
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/**
+ * 速率限制：一分钟内的工具调用次数不能超过上限。
+ *
+ * 模型偶尔会陷入「开-关-开-关」的循环 —— 对加热器这类负载，
+ * 那等于快速循环加热。
+ */
+static bool tool_rate_allow(void)
+{
+    int64_t now = esp_timer_get_time() / 1000;
+    int alive = 0;
+    for (int i = 0; i < TOOL_RATE_PER_MIN; i++) {
+        if (s_tool_hits[i] > 0 && now - s_tool_hits[i] < TOOL_RATE_WINDOW_MS) {
+            alive++;
+        }
+    }
+    if (alive >= TOOL_RATE_PER_MIN) {
+        return false;
+    }
+    s_tool_hits[s_tool_hit_idx] = now + 1; /* +1：0 是合法时间戳，避开 */
+    s_tool_hit_idx = (s_tool_hit_idx + 1) % TOOL_RATE_PER_MIN;
+    return true;
+}
+
+/** 执行一次判定通过的调用，结果写进 out（人话，给模型看的）。 */
+static void exec_tool(tool_check_t *ck, char *out, size_t len)
+{
+    switch (ck->id) {
+    case TOOL_SET_RELAY: {
+        if (ck->relay_channel == RELAY_CH_ALL) {
+            /* 用户没说是哪一路 —— 两路都动 */
+            esp_err_t err = relay_set_all(ck->relay_on);
+            if (err != ESP_OK) {
+                snprintf(out, len, "失败：继电器操作出错（%s）", esp_err_to_name(err));
+            } else {
+                snprintf(out, len, "继电器全部已%s", ck->relay_on ? "吸合（通电）" : "断开");
+            }
+            break;
+        }
+        relay_id_t rid = (ck->relay_channel == 1) ? RELAY_1 : RELAY_2;
+        esp_err_t err = relay_set(rid, ck->relay_on);
+        if (err != ESP_OK) {
+            snprintf(out, len, "失败：继电器 %d 操作出错（%s）",
+                     ck->relay_channel, esp_err_to_name(err));
+        } else {
+            snprintf(out, len, "继电器 %d 已%s", ck->relay_channel,
+                     ck->relay_on ? "吸合（通电）" : "断开");
+        }
+        break;
+    }
+    case TOOL_SET_BACKLIGHT: {
+        esp_err_t err = bsp_backlight_set_duty((uint8_t)ck->duty);
+        if (err != ESP_OK) {
+            snprintf(out, len, "失败：背光调节出错（%s）", esp_err_to_name(err));
+        } else {
+            snprintf(out, len, "屏幕背光已调到 %d%%", ck->duty);
+        }
+        break;
+    }
+    case TOOL_READ_STATUS: {
+        /* 给精简版：完整状态有 200 多字节，回填给模型的缓冲装不下，
+           截断了模型看到的就是半截。关键的几个数就够回答问题了。 */
+        float celsius = 0.0f;
+        char temp_buf[24];
+        if (sensor_read_temperature(&celsius) == ESP_OK) {
+            snprintf(temp_buf, sizeof(temp_buf), "%.1f℃", (double)celsius);
+        } else {
+            snprintf(temp_buf, sizeof(temp_buf), "未知");
+        }
+        snprintf(out, len, "温度 %s；继电器1 %s，2 %s；背光 %u%%",
+                 temp_buf,
+                 relay_get(RELAY_1) ? "开" : "关",
+                 relay_get(RELAY_2) ? "开" : "关",
+                 (unsigned)bsp_backlight_get_duty());
+        break;
+    }
+    case TOOL_CREATE_TASK:
+    case TOOL_CREATE_FLOW: {
+        /* 本轮第一次建任务时开一个组：这一轮建的所有任务都归它，
+           任务栏按组显示成一条需求 */
+        if (s_turn_group == 0) {
+            s_turn_group = task_group_alloc();
+        }
+        ck->task.group_id = s_turn_group;
+
+        uint32_t id = 0;
+        esp_err_t err = task_add(&ck->task, &id);
+        if (err == ESP_OK) {
+            /* 报的是**任务栏里的序号**（第几号），不是底层流水号 ——
+               用户在网页上看到的编号要和这个对得上 */
+            int seq = task_group_seq_of(s_turn_group);
+            snprintf(out, len, "任务已建好：%s（第 %d 号）", ck->task.title, seq);
+        } else if (err == ESP_ERR_INVALID_STATE) {
+            snprintf(out, len, "失败：设备还没校准时间（没连过外网），定时任务建不了");
+        } else if (err == ESP_ERR_NO_MEM) {
+            snprintf(out, len, "失败：任务栏满了（最多 %d 条需求），先删掉几条再建", TASK_GROUP_MAX);
+        } else {
+            snprintf(out, len, "失败：任务没建起来（%s）", esp_err_to_name(err));
+        }
+        break;
+    }
+    case TOOL_LIST_TASKS: {
+        int n = task_describe(s_task_desc, sizeof(s_task_desc));
+        if (n <= 0) {
+            snprintf(out, len, "现在一条任务都没有");
+        } else {
+            snprintf(out, len, "%d 条任务：%s", n, s_task_desc);
+        }
+        break;
+    }
+    case TOOL_DELETE_TASK: {
+        /* 模型给的是**任务栏里的序号**（第几号）—— 先换成内部组号再删，
+           删的是整条需求（含它下面的所有分支） */
+        uint32_t gid = 0;
+        esp_err_t err = task_group_id_at((int)ck->task_id, &gid);
+        if (err == ESP_OK) {
+            err = task_delete_group(gid);
+        }
+        if (err == ESP_OK) {
+            snprintf(out, len, "第 %u 号任务已删除", (unsigned)ck->task_id);
+        } else if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_INVALID_ARG) {
+            snprintf(out, len, "失败：没有第 %u 号任务", (unsigned)ck->task_id);
+        } else {
+            snprintf(out, len, "失败：删除任务出错（%s）", esp_err_to_name(err));
+        }
+        break;
+    }
+    default:
+        snprintf(out, len, "失败：未知工具");
+        break;
+    }
+}
+
+/**
+ * 模型请求调用工具时的回调：判定 → 限流 → 执行 → 记结果。
+ *
+ * 模型拿不到任何「直接操作硬件」的路子，它只能**提议**；
+ * 准不准由 tool_check() 和限流说了算。判定不过就拒，绝不猜一个值去执行。
+ */
+static void on_tool(const llm_tool_t *tool, void *ctx)
+{
+    tool_round_t *round = (tool_round_t *)ctx;
+    if (round == NULL || tool == NULL || round->count >= LLM_SSE_TOOL_MAX) {
+        return;
+    }
+    int gi = s_tool_acc_count;
+    if (gi >= TOOL_ACC_MAX) {
+        return; /* 累计区满了：这一下不执行，也不记 */
+    }
+    if (round->count == 0) {
+        round->acc_start = gi;
+    }
+    s_tool_acc_count = gi + 1;
+    int idx = round->count++;
+
+    /* 模型给的东西复制出来：下一轮的解析缓冲是新的，指针会失效 */
+    copy_bounded(s_tool_acc.id[gi], sizeof(s_tool_acc.id[gi]), tool->id);
+    copy_bounded(s_tool_acc.name[gi], sizeof(s_tool_acc.name[gi]), tool->name);
+    copy_bounded(s_tool_acc.args[gi], sizeof(s_tool_acc.args[gi]), tool->args);
+
+    round->items[idx].id = s_tool_acc.id[gi];
+    round->items[idx].name = s_tool_acc.name[gi];
+    round->items[idx].arguments = s_tool_acc.args[gi];
+
+    tool_check_t ck;
+    tool_check(tool->name, tool->args, &ck);
+
+    char result[TOOL_ACC_RESULT_MAX];
+    if (tool->overflow || strlen(tool->id) >= TOOL_ACC_ID_MAX ||
+        strlen(tool->name) >= TOOL_ACC_NAME_MAX ||
+        strlen(tool->args) >= TOOL_ACC_ARGS_MAX) {
+        /* 太长：回填给模型时必须原样回显它给的那一份，截断了协议就对不上号
+           （tool_call_id 不匹配、参数残缺）。与其塞个残缺的东西回去，不如直接拒绝。 */
+        snprintf(result, sizeof(result), "拒绝执行：参数太长");
+        ESP_LOGW(TAG, "工具参数过长：%s id=%u name=%u args=%u 字节（%s）",
+                 tool->name, (unsigned)strlen(tool->id), (unsigned)strlen(tool->name),
+                 (unsigned)strlen(tool->args), tool->args);
+    } else if (!ck.accepted) {
+        snprintf(result, sizeof(result), "拒绝执行：%s", ck.reason);
+        ESP_LOGW(TAG, "工具被拒：%s(%s) —— %s", tool->name, tool->args, ck.reason);
+    } else if (!tool_rate_allow()) {
+        snprintf(result, sizeof(result),
+                 "拒绝执行：一分钟内的操作次数已达上限（%d 次）", TOOL_RATE_PER_MIN);
+        ESP_LOGW(TAG, "工具被限流：%s(%s)", tool->name, tool->args);
+    } else {
+        exec_tool(&ck, result, sizeof(result));
+        ESP_LOGI(TAG, "工具执行：%s(%s) → %s", tool->name, tool->args, result);
+    }
+
+    snprintf(s_tool_acc.result[gi], sizeof(s_tool_acc.result[gi]), "%s", result);
+    round->items[idx].result = s_tool_acc.result[gi];
+}
+
+/**
+ * 把本轮模型的过渡语换成执行记录。
+ *
+ * 模型调工具那轮通常会说「好的，我来帮你打开」—— 那是过程，不是结论。
+ * 撤掉它，换成「做了什么」，用户看到的才是有用的信息。
+ */
+static void replace_with_actions(size_t round_start, const tool_round_t *round)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_reply_len = round_start;
+    s_reply[s_reply_len] = '\0';
+    for (int i = 0; i < round->count; i++) {
+        int gi = round->acc_start + i;
+        if (gi < 0 || gi >= s_tool_acc_count) {
+            continue;
+        }
+        char line[280];
+        snprintf(line, sizeof(line), "⚡ %s\n", s_tool_acc.result[gi]);
+        size_t n = strlen(line);
+        if (s_reply_len + n < sizeof(s_reply)) {
+            memcpy(s_reply + s_reply_len, line, n);
+            s_reply_len += n;
+            s_reply[s_reply_len] = '\0';
+        }
+    }
+    xSemaphoreGive(s_lock);
+}
+
+/**
+ * @brief 任务执行完的通知：写进回复缓冲和历史。
+ *
+ * 任务是在会话之外执行的（调度器干的），但用户和模型都该知道它生效了：
+ * 回复缓冲让网页看得到，历史让模型下一轮知道「你建的任务已经执行」。
+ */
+static void on_task_notify(const char *text, void *ctx)
+{
+    (void)ctx;
+    if (text == NULL || text[0] == '\0') {
+        return;
+    }
+    ESP_LOGI(TAG, "任务通知：%s", text);
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    size_t n = strlen(text);
+    if (s_reply_len + n + 2 < sizeof(s_reply)) {
+        if (s_reply_len > 0 && s_reply[s_reply_len - 1] != '\n') {
+            s_reply[s_reply_len++] = '\n';
+        }
+        memcpy(s_reply + s_reply_len, text, n);
+        s_reply_len += n;
+        s_reply[s_reply_len++] = '\n';
+        s_reply[s_reply_len] = '\0';
+    }
+    history_push("assistant", text);
+    xSemaphoreGive(s_lock);
+}
+
+/* ---------------------------------------------------------------- 工具执行 */
+
+/**
+ * 发一轮请求；失败就重试一次。
+ *
+ * MiniMax 服务端偶尔会把请求挂住（网关 60 秒后掐断），客户端先放弃、
+ * 重试一遍，比干等到超时强。工具都是幂等的（开关、设亮度），
+ * 重试不会造成反复动作。
+ */
+static esp_err_t call_model(const llm_message_t *messages, size_t count, bool final_round,
+                            tool_round_t *cur, size_t round_start, char *err, size_t err_len)
+{
+    /* 把已经执行过的工具结果回填给模型（协议要求每个调用都有结果） */
+    size_t acc_count = 0;
+    for (int i = 0; i < s_tool_acc_count && i < TOOL_ACC_MAX; i++) {
+        s_acc_view[i].id = s_tool_acc.id[i];
+        s_acc_view[i].name = s_tool_acc.name[i];
+        s_acc_view[i].arguments = s_tool_acc.args[i];
+        s_acc_view[i].result = s_tool_acc.result[i];
+        acc_count++;
+    }
+
+    esp_err_t ret = llm_chat_stream_tools(messages, count,
+                                           final_round ? NULL : s_tool_defs,
+                                           final_round ? 0 : TOOL_COUNT,
+                                           s_acc_view, acc_count,
+                                           on_delta, NULL,
+                                           final_round ? NULL : on_tool, cur,
+                                           err, err_len);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "本轮请求失败，重试一次：%s", err);
+        /* 重试前把这轮已经写进回复缓冲的半截内容撤掉 */
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_reply_len = round_start;
+        s_reply[s_reply_len] = '\0';
+        xSemaphoreGive(s_lock);
+        usleep(1500000);
+        ret = llm_chat_stream_tools(messages, count,
+                                    final_round ? NULL : s_tool_defs,
+                                    final_round ? 0 : TOOL_COUNT,
+                                    s_acc_view, acc_count,
+                                    on_delta, NULL,
+                                    final_round ? NULL : on_tool, cur,
+                                    err, err_len);
+    }
+    return ret;
 }
 
 /* ---------------------------------------------------------------- 会话任务 */
@@ -238,14 +683,64 @@ static void chat_task(void *arg)
         ESP_LOGI(TAG, "提问：%s", question);
 
         char err[192] = "";
-        esp_err_t ret = llm_chat_stream(messages, count, on_delta, NULL, err, sizeof(err));
+        esp_err_t ret = ESP_OK;
+        bool failed = false;
+
+        /* 本次提问的工具累计区从零开始 */
+        s_tool_acc_count = 0;
+
+        /* 新的一轮 = 新的需求组：本轮建的任务都归这一组，
+           任务栏按组显示成一条 */
+        s_turn_group = 0;
+
+        for (int round = 0; round <= TOOL_ROUNDS_MAX; round++) {
+            tool_round_t cur;
+            memset(&cur, 0, sizeof(cur));
+
+            /* 本轮开始的回复长度：模型有工具调用时，那轮的过渡语要撤掉 */
+            size_t round_start;
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            round_start = s_reply_len;
+            xSemaphoreGive(s_lock);
+
+            /* 把已经执行过的工具结果回填给模型（协议要求每个调用都有结果） */
+            bool final_round = (round == TOOL_ROUNDS_MAX);
+            ret = call_model(messages, count, final_round, &cur, round_start,
+                             err, sizeof(err));
+            if (ret != ESP_OK) {
+                failed = true;
+                break;
+            }
+            if (cur.count == 0) {
+                /* 这一轮没有工具调用 —— 模型答完了 */
+                break;
+            }
+
+            /* 模型那轮的过渡语换成执行记录 */
+            replace_with_actions(round_start, &cur);
+
+            if (round == TOOL_ROUNDS_MAX) {
+                ESP_LOGW(TAG, "工具调用轮数用尽（%d 轮），停止", TOOL_ROUNDS_MAX);
+                break;
+            }
+        }
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        if (ret != ESP_OK) {
+        if (failed) {
             s_error = true;
-            snprintf(s_reply, sizeof(s_reply), "%s", err[0] != '\0' ? err : "模型调用失败");
-            s_reply_len = strlen(s_reply);
-            ESP_LOGE(TAG, "问答失败：%s", s_reply);
+            char msg[192];
+            snprintf(msg, sizeof(msg), "%s", err[0] != '\0' ? err : "模型调用失败");
+            /* 已经执行过的动作别抹掉 —— 物理世界已经变了，得让用户看见 */
+            size_t n = strlen(msg);
+            if (s_reply_len + n + 2 < sizeof(s_reply)) {
+                s_reply[s_reply_len++] = '\n';
+                memcpy(s_reply + s_reply_len, msg, n + 1);
+                s_reply_len += n;
+            } else {
+                snprintf(s_reply, sizeof(s_reply), "%s", msg);
+                s_reply_len = strlen(s_reply);
+            }
+            ESP_LOGE(TAG, "问答失败：%s", msg);
         } else {
             /* 成功的一问一答进历史，供下一轮参考 */
             history_push("user", question);
@@ -259,6 +754,20 @@ static void chat_task(void *arg)
 
 /* ---------------------------------------------------------------- 对外接口 */
 
+/** 把 tools.c 里的白名单转成 llm 层要的样子（这就是发给模型的工具清单）。 */
+static void tool_defs_build(void)
+{
+    for (int i = 0; i < TOOL_COUNT; i++) {
+        const tool_def_t *def = tool_def((tool_id_t)i);
+        if (def == NULL) {
+            continue;
+        }
+        s_tool_defs[i].name = def->name;
+        s_tool_defs[i].description = def->description;
+        s_tool_defs[i].parameters = def->parameters;
+    }
+}
+
 esp_err_t agent_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
@@ -270,14 +779,19 @@ esp_err_t agent_init(void)
         return ESP_ERR_NO_MEM;
     }
 
+    tool_defs_build();
+
+    /* 任务执行完的通知回到会话里（任务是在会话之外执行的） */
+    task_set_notify_cb(on_task_notify, NULL);
+
     BaseType_t ret = xTaskCreate(chat_task, "chat_task", CHAT_TASK_STACK, NULL, 5, NULL);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "创建会话任务失败");
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(TAG, "智能体会话就绪（历史上限 %d 条，单条 %d 字节）", HISTORY_MAX,
-             HISTORY_TEXT_MAX);
+    ESP_LOGI(TAG, "智能体会话就绪（历史上限 %d 条，单条 %d 字节，工具 %d 个）", HISTORY_MAX,
+             HISTORY_TEXT_MAX, TOOL_COUNT);
     return ESP_OK;
 }
 

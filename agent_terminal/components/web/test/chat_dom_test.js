@@ -18,7 +18,7 @@ class El {
     this.tagName = tag;
     this.className = '';
     this._text = '';
-    this.innerHTML = '';
+    this._html = '';
     this.children = [];
     this.style = {};
     this.value = '';
@@ -37,16 +37,24 @@ class El {
     };
   }
   get textContent() { return this._text; }
-  set textContent(v) { this._text = String(v); }
+  set textContent(v) { this._text = String(v); this._html = ''; }
+  /* innerHTML 一变，textContent 也要跟着变（跟真实浏览器一致）——
+     简单剥掉标签就够了，测试只关心文字内容 */
+  get innerHTML() { return this._html; }
+  set innerHTML(v) {
+    this._html = String(v);
+    this._text = this._html.replace(/<[^>]*>/g, '');
+  }
   appendChild(c) { this.children.push(c); return c; }
   remove() { this.removed = true; }
+  setAttribute(k, v) { this[k] = v; }
   addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
   click() { (this.listeners['click'] || []).forEach((f) => f()); }
   submit() { (this.listeners['submit'] || []).forEach((f) => f({ preventDefault() {} })); }
 }
 
 const ids = {};
-['chatLog', 'chatEmpty', 'chatSend', 'chatInput', 'chatForm', 'chatKeyState',
+['chatLog', 'chatEmpty', 'chatSend', 'chatInput', 'chatForm', 'chatModel',
  'llmKeyState', 'llmEndpointInput', 'llmModelInput', 'llmKeyInput', 'llmKeyMsg',
  'llmKeyToggle', 'llmKeySave', 'llmKeyClear', 'settingsModel', 'llmTestBtn'].forEach((id) => {
   ids[id] = new El('div');
@@ -63,6 +71,9 @@ const document = {
 /* ---------------- fetch 桩 ---------------- */
 let pollCount = 0;
 const seen = [];
+/* /api/chat/poll 返回的文本。测试里改它来模拟「会话之外冒出来的新内容」 */
+let pollText = null;
+
 function fetchStub(url, opts) {
   seen.push({ url, opts });
   if (url === '/api/llm/key' && (!opts || opts.method === undefined)) {
@@ -89,7 +100,11 @@ function fetchStub(url, opts) {
   }
   if (url === '/api/chat/poll') {
     pollCount++;
-    const text = pollCount < 3 ? '现在设备温度是 2' : '现在设备温度是 21.6℃，继电器都关着。';
+    /* 模型爱用 Markdown —— 回复里带 ** 和列表，页面要渲染成 HTML */
+    const text = pollText !== null
+      ? pollText
+      : (pollCount < 3 ? '现在设备温度是 2'
+                       : '现在设备温度是 **21.6℃**，继电器都关着。');
     return Promise.resolve({
       ok: true,
       json: () => Promise.resolve({ text, done: pollCount >= 3, error: false, active: pollCount < 3 }),
@@ -100,10 +115,17 @@ function fetchStub(url, opts) {
 
 /* ---------------- 跑 chat.js ---------------- */
 const src = fs.readFileSync(process.argv[2], 'utf8');
+const location = { hash: '#session' };
+/* 空闲轮询的回调，测试里手动触发 */
+let idleTick = null;
+
 const sandbox = {
   document,
   window: { addEventListener() {} },
-  location: { hash: '#session' },
+  location,
+  /* 空闲轮询的定时器：测试里收下来，手动触发 */
+  setInterval: (fn) => { idleTick = fn; return 0; },
+  clearInterval: () => {},
   fetch: fetchStub,
   setTimeout,
   clearTimeout,
@@ -117,14 +139,16 @@ vm.runInContext(src, sandbox, { filename: 'chat.js' });
   await new Promise((r) => setTimeout(r, 10));
 
   console.log('Key 状态条：');
-  CHECK(ids.chatKeyState.textContent === '已就绪',
-        '显示「已就绪」，实际「' + ids.chatKeyState.textContent + '」');
   CHECK(ids.llmEndpointInput.value.indexOf('api.minimax.cn') > 0,
         '端点已回填，实际「' + ids.llmEndpointInput.value + '」');
   CHECK(ids.llmModelInput.value === 'MiniMax-M3.1-Flash',
         '模型名已回填，实际「' + ids.llmModelInput.value + '」');
   CHECK(ids.settingsModel.textContent === '已配置（8tRo）',
         '设置页摘要不对，实际「' + ids.settingsModel.textContent + '」');
+
+  console.log('模型名：');
+  CHECK(ids.chatModel.textContent === 'MiniMax-M3.1-Flash',
+        '会话页要显示当前模型名，实际「' + ids.chatModel.textContent + '」');
 
   console.log('提问：');
   ids.chatInput.value = '现在设备温度多少度';
@@ -138,6 +162,10 @@ vm.runInContext(src, sandbox, { filename: 'chat.js' });
   CHECK(bubbles[1].className.includes('ai'), 'AI 气泡样式类不对：' + bubbles[1].className);
   CHECK(bubbles[1].textContent === '现在设备温度是 21.6℃，继电器都关着。',
         'AI 气泡最终内容不对，实际「' + bubbles[1].textContent + '」');
+  CHECK(bubbles[1].innerHTML.indexOf('<strong>21.6℃</strong>') >= 0,
+        '模型回复里的 **粗体** 要渲染成 <strong>，实际「' + bubbles[1].innerHTML + '」');
+  CHECK(bubbles[1].innerHTML.indexOf('**') < 0,
+        '渲染后不该再露出 ** 符号，实际「' + bubbles[1].innerHTML + '」');
   CHECK(!bubbles[1].classList.contains('is-error'), '正常回复不该标红');
   CHECK(ids.chatSend.disabled === false, '结束后发送按钮应恢复可用');
   CHECK(pollCount >= 3, '轮询了 ' + pollCount + ' 次');
@@ -156,6 +184,16 @@ vm.runInContext(src, sandbox, { filename: 'chat.js' });
   const testCall = seen.find((s) => s.url === '/api/llm/test' && s.opts && s.opts.method === 'POST');
   CHECK(!!testCall, '确实用 POST 发起测试');
   CHECK(ids.llmTestBtn.textContent === '测试', '测试完按钮文字应复原，实际「' + ids.llmTestBtn.textContent + '」');
+
+  /* 任务执行完的通知：会话之外冒出来的新内容，要冒成一个新气泡 */
+  console.log('任务通知：');
+  pollText = '现在设备温度是 **21.6℃**，继电器都关着。\n⚡ 任务「每天22点关灯」：继电器 2 已吸合（通电）';
+  await idleTick();
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(ids.chatLog.children.length === 3,
+        '任务通知应该冒成第三个气泡，实际 ' + ids.chatLog.children.length);
+  CHECK(ids.chatLog.children[2].innerHTML.indexOf('任务') >= 0,
+        '新气泡里应该是任务通知，实际「' + ids.chatLog.children[2].innerHTML + '」');
 
   console.log(failures === 0 ? '\n全部通过' : '\n失败 ' + failures + ' 项');
   process.exit(failures === 0 ? 0 : 1);

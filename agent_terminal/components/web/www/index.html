@@ -11,8 +11,8 @@
   <!-- DM Sans 非阻塞加载：局域网上打不开字体站时不影响首屏，回退到 Inter / 系统字体 -->
   <link rel="stylesheet" media="print" onload="this.media='all'"
         href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="/app.css?v=13">
-  <link rel="stylesheet" href="/chat.css?v=1">
+  <link rel="stylesheet" href="/app.css?v=14">
+  <link rel="stylesheet" href="/chat.css?v=2">
 </head>
 <body>
 
@@ -89,10 +89,13 @@
   <!-- 2 会话（智能体对话） -->
   <section class="view view-chat" data-view="session" hidden>
     <div class="hero hero-magenta">
-      <div class="hero-title">智能体会话</div>
+      <div class="hero-head">
+        <div class="hero-title">智能体会话</div>
+        <!-- 模型状态灯：绿=可用，红=有问题 -->
+        <span class="led" id="modelLed" role="img" aria-label="模型状态"></span>
+      </div>
       <div class="hero-net">
-        <div class="hero-row"><span class="hero-k">状态</span><span class="hero-v" id="sessionState">--</span></div>
-        <div class="hero-row"><span class="hero-k">模型</span><span class="hero-v" id="chatKeyState">--</span></div>
+        <div class="hero-row"><span class="hero-k">模型</span><span class="hero-v" id="chatModel">--</span></div>
       </div>
     </div>
 
@@ -112,11 +115,13 @@
   <!-- 3 任务 -->
   <section class="view" data-view="task" hidden>
     <div class="hero hero-coral">
-      <div class="hero-title">暂无任务</div>
+      <div class="hero-title" id="taskHeroTitle">暂无任务</div>
+      <div class="hero-net" id="taskHeroNote">在会话里跟智能体说，它会替你记下</div>
     </div>
 
-    <button class="btn btn-primary" id="newTaskBtn" disabled>新建任务</button>
-    <p class="note">任务功能待接入。</p>
+    <div class="task-list" id="taskList"></div>
+
+    <p class="note">任务在会话里创建：跟智能体说「半小时后把灯关掉」就行。</p>
   </section>
 
   <!-- 设置 -->
@@ -213,7 +218,7 @@
 </nav>
 
 <script src="/netscan.js?v=2"></script>
-<script src="/app.js?v=14"></script>
-<script src="/chat.js?v=1"></script>
+<script src="/app.js?v=15"></script>
+<script src="/chat.js?v=3"></script>
 </body>
 </html>

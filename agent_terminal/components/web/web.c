@@ -10,10 +10,12 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "agent.h"
 #include "app.h"
 #include "bsp.h"
+#include "cJSON.h"
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -22,6 +24,7 @@
 #include "relay.h"
 #include "sdkconfig.h"
 #include "sensor.h"
+#include "taskmgr.h"
 
 static const char *TAG = "web";
 
@@ -50,6 +53,9 @@ extern const char chat_css_start[] asm("_binary_chat_css_start");
 extern const char chat_css_end[] asm("_binary_chat_css_end");
 
 /* ---------------------------------------------------------------- 工具 */
+
+/* 提前声明：status_get 在它定义之前就要用 */
+static size_t json_escape_into(const char *s, char *out, size_t cap);
 
 static int hex_val(char c)
 {
@@ -195,15 +201,25 @@ static esp_err_t status_get(httpd_req_t *req)
         snprintf(temp, sizeof(temp), "null");
     }
 
-    char json[400];
+    /* 模型健康状态：会话页那个圆灯读它。
+       跟着 /api/status 走（页面本来就 2 秒轮询一次），不用另开请求。 */
+    bool llm_ok = false;
+    char llm_reason[96] = "";
+    llm_health_get(&llm_ok, llm_reason, sizeof(llm_reason));
+    char llm_reason_json[192];
+    json_escape_into(llm_reason, llm_reason_json, sizeof(llm_reason_json));
+
+    char json[640];
     snprintf(json, sizeof(json),
              "{\"sta\":%s,\"ip\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"temp\":%s,"
              "\"relay1\":%d,\"relay2\":%d,\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\","
-             "\"ap_on\":%s,\"state\":\"%s\",\"bl\":%u,\"bl_max\":%u}",
+             "\"ap_on\":%s,\"state\":\"%s\",\"bl\":%u,\"bl_max\":%u,"
+             "\"llm_ok\":%s,\"llm_reason\":\"%s\"}",
              sta ? "true" : "false", ip, ssid, rssi, temp, relay_get(RELAY_1) ? 1 : 0,
              relay_get(RELAY_2) ? 1 : 0, CONFIG_AGENT_AP_SSID, CONFIG_AGENT_AP_IP,
              net_ap_enabled() ? "true" : "false", app_state_name(app_state()),
-             bsp_backlight_get_duty(), BSP_BACKLIGHT_DUTY_MAX);
+             bsp_backlight_get_duty(), BSP_BACKLIGHT_DUTY_MAX,
+             llm_ok ? "true" : "false", llm_reason_json);
 
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
@@ -449,6 +465,204 @@ static esp_err_t relay_post(httpd_req_t *req)
         return ESP_FAIL;
     }
 
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+/* ---------------------------------------------------------------- 任务 */
+
+/** 把 epoch 秒格式化成「11-27 22:00」（本地时区）。 */
+static void format_due(int64_t epoch, char *out, size_t len)
+{
+    out[0] = '\0';
+    if (epoch <= 0) {
+        return;
+    }
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    if (localtime_r(&t, &tmv) == NULL) {
+        return;
+    }
+    strftime(out, len, "%m-%d %H:%M", &tmv);
+}
+
+/**
+ * 任务列表 —— **按需求组**输出。
+ *
+ * 一个用户需求 = 一张卡片。组里的几条规则（分支）作为卡片里的行。
+ *
+ * 一次只搬一条任务：httpd 的任务栈只有 6144 字节，
+ * 一次搬完所有任务会直接爆栈。所以逐条取。
+ */
+static esp_err_t tasks_get(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "组装失败");
+        return ESP_FAIL;
+    }
+    cJSON *arr = cJSON_AddArrayToObject(root, "tasks");
+    int groups = task_group_count();
+    cJSON_AddNumberToObject(root, "count", groups);
+    cJSON_AddNumberToObject(root, "rule_count", task_count());
+    cJSON_AddBoolToObject(root, "time_valid", net_time_valid());
+
+    for (int g = 0; g < groups; g++) {
+        task_group_t grp;
+        if (task_group_at(g, &grp) != ESP_OK) {
+            continue;
+        }
+        cJSON *item = cJSON_CreateObject();
+        cJSON_AddNumberToObject(item, "id", grp.group_id);
+        /* seq = 任务栏里的序号（第几号），给人看的；id 是内部组号 */
+        cJSON_AddNumberToObject(item, "seq", g + 1);
+        cJSON_AddStringToObject(item, "title", grp.title);
+        cJSON_AddStringToObject(item, "source", grp.source);
+
+        /* 类型徽章：组里出现过哪几种类型 */
+        cJSON *types = cJSON_AddArrayToObject(item, "types");
+        for (int ty = 0; ty < TASK_TYPE_COUNT; ty++) {
+            if (grp.type_mask & (1u << ty)) {
+                cJSON_AddItemToArray(types, cJSON_CreateString(task_type_name((uint8_t)ty)));
+            }
+        }
+
+        /* 组状态：只要有一条还没完就是「待执行」，全暂停才是「已暂停」 */
+        const char *state = "待执行";
+        if (grp.state_mask & (1u << TASK_ST_RUNNING)) {
+            state = "运行中";
+        } else if ((grp.state_mask & (1u << TASK_ST_PENDING)) == 0) {
+            state = (grp.state_mask & (1u << TASK_ST_PAUSED)) ? "已暂停" : "已完成";
+        }
+        cJSON_AddStringToObject(item, "state", state);
+
+        /* 组里的每条规则一行 */
+        cJSON *rules = cJSON_AddArrayToObject(item, "rules");
+        /* 一次性还是循环：组里只要有一条循环规则，整条需求就算循环 */
+        bool all_once = true;
+        for (int r = 0; r < grp.task_count; r++) {
+            task_t t;
+            if (task_get(grp.task_ids[r], &t) != ESP_OK) {
+                continue;
+            }
+            if (!task_is_once(&t)) {
+                all_once = false;
+            }
+            cJSON *rule = cJSON_CreateObject();
+            cJSON_AddNumberToObject(rule, "id", t.id);
+            cJSON_AddStringToObject(rule, "type", task_type_name(t.type));
+            cJSON_AddStringToObject(rule, "state", task_state_name(t.state));
+            /* 流程的动作在 steps 里，顶层 action 是空的 —— 别报成「开关继电器」 */
+            bool is_flow = (t.type == TASK_TYPE_FLOW);
+            cJSON_AddStringToObject(rule, "act", is_flow ? "流程" : task_act_name(t.action.act));
+            cJSON_AddStringToObject(rule, "act_kind", is_flow ? "flow" : task_act_kind(t.action.act));
+            cJSON_AddNumberToObject(rule, "ch", t.action.relay_ch);
+            cJSON_AddBoolToObject(rule, "on", t.action.relay_on);
+            cJSON_AddNumberToObject(rule, "duty", t.action.duty);
+            cJSON_AddNumberToObject(rule, "temp", t.cond_temp);
+            cJSON_AddBoolToObject(rule, "above", t.cond_above != 0);
+            cJSON_AddNumberToObject(rule, "hold_min", t.cond_hold_sec / 60);
+            cJSON_AddNumberToObject(rule, "period_min", t.period_sec / 60);
+            cJSON_AddNumberToObject(rule, "steps", t.step_count);
+            char due[24] = "";
+            if (t.type == TASK_TYPE_TIMER || t.type == TASK_TYPE_FLOW) {
+                format_due(t.due_at, due, sizeof(due));
+            }
+            cJSON_AddStringToObject(rule, "due", due);
+
+            /* 一句话规则：给人看的 */
+            char one[176]; /* 流程的步骤摘要比较长，别截断了 */
+            task_describe_one(&t, one, sizeof(one));
+            cJSON_AddStringToObject(rule, "desc", one);
+
+            cJSON_AddItemToArray(rules, rule);
+        }
+        /* 这条需求是一次性的（做完卡片就消失）还是循环的（一直留着） */
+        cJSON_AddBoolToObject(item, "once", all_once && grp.task_count > 0);
+        cJSON_AddItemToArray(arr, item);
+    }
+
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (json == NULL) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "组装失败");
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t ret = httpd_resp_sendstr(req, json);
+    free(json);
+    return ret;
+}
+
+/** 从请求体里取任务编号。 */
+static bool task_id_from_body(httpd_req_t *req, uint32_t *out_id)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "请求体无效");
+        return false;
+    }
+    char id_s[16];
+    if (!form_get(body, "id", id_s, sizeof(id_s))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "缺少 id");
+        return false;
+    }
+    uint32_t id = (uint32_t)strtoul(id_s, NULL, 10);
+    if (id == 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "id 不合法");
+        return false;
+    }
+    *out_id = id;
+    return true;
+}
+
+/**
+ * 删掉一条需求。
+ *
+ * 删的是**整个组** —— 用户在任务栏里看到的是一条需求，
+ * 点删除就该整条消失，不能只删掉其中一半。
+ */
+static esp_err_t task_delete_post(httpd_req_t *req)
+{
+    uint32_t id = 0;
+    if (!task_id_from_body(req, &id)) {
+        return ESP_FAIL;
+    }
+    if (task_delete_group(id) != ESP_OK) {
+        httpd_resp_set_status(req, "404 Not Found");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"没有这条任务\"}");
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+/** 暂停 / 恢复一条需求（整组）。 */
+static esp_err_t task_pause_post(httpd_req_t *req)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "请求体无效");
+        return ESP_FAIL;
+    }
+    char id_s[16];
+    char paused_s[8];
+    if (!form_get(body, "id", id_s, sizeof(id_s))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "缺少 id");
+        return ESP_FAIL;
+    }
+    form_get(body, "paused", paused_s, sizeof(paused_s));
+    uint32_t id = (uint32_t)strtoul(id_s, NULL, 10);
+    if (id == 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "id 不合法");
+        return ESP_FAIL;
+    }
+    bool paused = (paused_s[0] == '1');
+    if (task_set_group_paused(id, paused) != ESP_OK) {
+        httpd_resp_set_status(req, "404 Not Found");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"这条任务没法暂停\"}");
+    }
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
@@ -718,6 +932,9 @@ static const httpd_uri_t s_routes[] = {
     {.uri = "/wifi/disconnect", .method = HTTP_POST, .handler = wifi_disconnect_post},
     {.uri = "/api/relay", .method = HTTP_POST, .handler = relay_post},
     {.uri = "/api/backlight", .method = HTTP_POST, .handler = backlight_post},
+    {.uri = "/api/tasks", .method = HTTP_GET, .handler = tasks_get},
+    {.uri = "/api/task/delete", .method = HTTP_POST, .handler = task_delete_post},
+    {.uri = "/api/task/pause", .method = HTTP_POST, .handler = task_pause_post},
     {.uri = "/*", .method = HTTP_GET, .handler = captive_redirect},
     {.uri = "/*", .method = HTTP_HEAD, .handler = captive_redirect},
 };

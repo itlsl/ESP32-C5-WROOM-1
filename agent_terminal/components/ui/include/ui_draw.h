@@ -23,8 +23,11 @@ typedef struct {
     bool relay_on[2];     /*!< 两路继电器通断 */
 } ui_state_t;
 
-/** 分区合成一次刷多少行（40 行 = 28,800 字节）。 */
-#define UI_DRAW_BAND_ROWS 40
+/** 分区合成一次刷多少行（10 行 = 7,200 字节）。
+ *
+ * 这块带缓冲是静态内存，每大一点都是给堆腾的余量 —— TLS 握手要一整块
+ * 连续内存做 RSA-4096 验签，静态区越大堆越碎（见 llm 组件的踩坑记录）。 */
+#define UI_DRAW_BAND_ROWS 10
 
 /**
  * @brief 把仪表盘的第 y0 行起、rows 行合成进一块带缓冲。

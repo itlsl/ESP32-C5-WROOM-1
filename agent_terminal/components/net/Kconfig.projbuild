@@ -43,4 +43,18 @@ menu "Agent Terminal"
         help
             小智 AI 风格的后端 WebSocket 端点。
 
+    config AGENT_TIME_URL
+        string "校时用的 HTTP 地址（取响应里的 Date 头）"
+        default "http://www.baidu.com/"
+        help
+            联网后请求一次这个地址，从响应头的 Date 字段取服务器时间。
+
+            不用 SNTP 是因为它常驻要占 24KB 堆（UDP socket + 收包线程），
+            而堆一紧 mbedTLS 的握手就握不上（它要 16.7KB 连续堆），
+            表现是「连不上模型服务」—— 网络其实好好的。
+            HTTP 请求发完就释放，常驻开销接近 0。
+
+            换个能返回 Date 头的 http:// 地址即可；企业网络挡了百度
+            就改成自己内网能访问的地址。
+
 endmenu

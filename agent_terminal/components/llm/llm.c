@@ -2,9 +2,13 @@
  * @file llm.c
  * @brief MiniMax 文本模型客户端实现。
  *
- * 走 MiniMax 国内站的**标准文本接口**（端点与模型名可用 NVS 覆盖，Kconfig 是默认值）：
- *   POST https://api.minimax.cn/v1/text/chatcompletion_v2
+ * 走 MiniMax 国内站的 **OpenAI 兼容接口**（端点与模型名可用 NVS 覆盖，Kconfig 是默认值）：
+ *   POST https://api.minimax.cn/v1/chat/completions
  *   Authorization: Bearer <API Key>
+ *
+ * 为什么不用 /v1/text/chatcompletion_v2：那是 MiniMax 的原生接口，**不认 OpenAI 风格的
+ * tools 字段**，带工具调用时直接被服务端拒掉（错误码 2013「模型名或参数不合法」）。
+ * 要用工具调用（控制硬件、建任务）就必须走 /v1/chat/completions。
  *
  * 流式返回是 SSE：每行 "data: {json}"，其中 choices[0].delta.content 是增量文本，
  * 以 "data: [DONE]" 收尾。解析在 llm_sse.c。
@@ -15,20 +19,25 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "cJSON.h"
 #include "esp_check.h"
 #include "esp_http_client.h"
+#include "esp_heap_caps.h"
+#include "mbedtls/x509_crt.h"
+
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "llm";
 
-/* 信任锚：叶证书的直接签发者（DNSPod DV TLS RSA CA 2025），有效期到 2035-01-07。
+/* 信任锚：叶证书的**直接签发者**（DNSPod DV TLS RSA CA 2025）。
  *
- * 为什么不直接用 IDF 的证书包（esp_crt_bundle_attach）：
+ * 为什么不用 IDF 的证书包（esp_crt_bundle_attach）：
  *   api.minimax.cn 的服务端证书链是**交叉签名**的 —— 链上的
  *   `DigiCert Global Root G2` 那张是被 `DigiCert Global Root CA` 交叉签的，
  *   而证书包里的 G2 是自签副本：公钥相同、签名者不同。
@@ -36,17 +45,23 @@ static const char *TAG = "llm";
  *   "Certificate matched but signature verification failed"，握手直接失败
  *   （PC 上 openssl 验同一条链是通的，说明链本身没问题）。
  *
- *   钉住叶证书的直接签发者，就只需要验 leaf 的 sha256WithRSA 签名，
- *   不碰交叉签名那一级。
+ * 只钉直接签发者这一张：mbedTLS 验到**信任锚**就收尾，不会再往根上追，
+ * 所以链上那张交叉签名的 G2 用不上（钉它只是白占一份 PSA 公钥和内存）。
  *
- *   代价：MiniMax 换了这张中间 CA 就得更新本文件（有效期到 2035 年，轮换概率低）。
+ * 代价：MiniMax 换了这张中间 CA 就得更新本文件（有效期到 2035 年，轮换概率低）。
  */
 extern const char minimax_ca_pem_start[] asm("_binary_minimax_ca_pem_start");
 extern const char minimax_ca_pem_end[] asm("_binary_minimax_ca_pem_end");
+extern const char deepseek_ca_pem_start[] asm("_binary_deepseek_ca_pem_start");
+extern const char deepseek_ca_pem_end[] asm("_binary_deepseek_ca_pem_end");
 
 /* esp_http_client 用 strlen() 取长度，所以 PEM 必须自己补 NUL 结尾
- * （EMBED_FILES 嵌进来的数据不带结尾的 NUL）。 */
-static char s_ca_pem[4096];
+ * （EMBED_FILES 嵌进来的数据不带结尾的 NUL）。
+ *
+ * 大小按实际字节定：PEM 一共 1984 字节，2048 够用。
+ * 这块是静态内存，每省 1 字节都是给堆腾的 —— 握手时要一整块连续内存
+ * 做 RSA-4096 验签（见 ca_selfcheck 的说明），静态区越大堆越碎。 */
+static char s_ca_pem[2048];
 
 #define NVS_NAMESPACE "agent_llm"
 #define NVS_KEY_API_KEY "api_key"
@@ -58,11 +73,27 @@ static char s_ca_pem[4096];
 #define MODEL_MAX 64
 
 /** Kconfig 兜底：万一编译期的配置是空的（老固件遗留过空模型名），至少有默认值。 */
-#define LLM_DEFAULT_URL "https://api.minimax.cn/v1/text/chatcompletion_v2"
+#define LLM_DEFAULT_URL "https://api.minimax.cn/v1/chat/completions"
+
+/** 老版本存进 NVS 的端点：MiniMax 原生接口，不认 OpenAI 风格的 tools 字段。 */
+#define LLM_LEGACY_URL "https://api.minimax.cn/v1/text/chatcompletion_v2"
 #define LLM_DEFAULT_MODEL "MiniMax-M3.1-Flash"
 
 /** 一次从 socket 搬多少字节。 */
 #define READ_CHUNK 1024
+
+/**
+ * @brief 请求体缓冲：直接在堆上按需分配，不再占用 16KB 静态内存。
+ *
+ * 原来这块是 16KB 的静态数组（固定上限 + 转拷贝）。现在改成堆上分配：
+ * 静态区每一字节都是从堆里抠出来的，而 TLS 握手要一整块**连续**内存
+ * 做 RSA-4096 验签（服务端中间 CA 是 4096 位，C5 的硬件加速只到 3072 位，
+ * 要落回软件模幂），静态区越大堆就越碎，握手就越容易申请不到。
+ *
+ * 请求体大小本来就随对话变化（system 提示 + 工具定义 + 历史 + 工具结果），
+ * 堆上按需分配正好：多少要多少，没有固定上限，也不会浪费。
+ */
+#define BODY_BUF_MAX 16384   /**< 请求体上限：超了明确报错，但不再对应一块静态内存 */
 
 /** 读错误响应体时的上限。 */
 #define ERR_BODY_MAX 256
@@ -113,6 +144,53 @@ static void describe_error(long code, const char *raw, char *out, size_t out_len
     }
 }
 
+/* ---------------------------------------------------------------- 模型健康状态 */
+
+/* 网页上那个圆灯读的就是这个：模型**现在**能不能用。
+   ok=true 表示配置齐全且最近一次调用没出错；ok=false 时 reason 是原因。
+   只存在内存里，重启后按「配没配 Key」重新判定。 */
+static bool s_health_ok;
+static char s_health_reason[96];
+
+/** 没配 Key 时的原因文案。 */
+#define HEALTH_NO_KEY "还没配置 API Key"
+
+/** 记一次健康状态。reason 传 NULL 或空串表示没问题。 */
+static void health_set(bool ok, const char *reason)
+{
+    s_health_ok = ok;
+    snprintf(s_health_reason, sizeof(s_health_reason), "%s", (reason != NULL) ? reason : "");
+}
+
+/**
+ * 测试结束后更新状态灯。
+ *
+ * same_as_stored 为 false 时什么都不做 —— 测的是一套还没保存的配置，
+ * 跟设备现在用的不是一回事，不该影响灯。
+ * err_msg 非空表示这次测失败了。
+ */
+static void health_after_test(bool same_as_stored, const char *err_msg)
+{
+    if (!same_as_stored) {
+        return;
+    }
+    if (err_msg == NULL || err_msg[0] == '\0') {
+        health_set(true, NULL);
+    } else {
+        health_set(false, err_msg);
+    }
+}
+
+void llm_health_get(bool *ok, char *reason, size_t len)
+{
+    if (ok != NULL) {
+        *ok = s_health_ok;
+    }
+    if (reason != NULL && len > 0) {
+        snprintf(reason, len, "%s", s_health_reason);
+    }
+}
+
 /* ---------------------------------------------------------------- Key 存取 */
 
 bool llm_has_key(void)
@@ -157,6 +235,8 @@ esp_err_t llm_set_key(const char *key)
     nvs_close(h);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "API Key 已保存到 NVS");
+        /* 配置齐了，状态灯先转绿 —— 真能不能用由下一次调用来验证 */
+        health_set(true, NULL);
     }
     return err;
 }
@@ -173,6 +253,10 @@ esp_err_t llm_clear_key(void)
         err = nvs_commit(h);
     }
     nvs_close(h);
+    if (err == ESP_OK) {
+        /* Key 都没了，肯定用不了 */
+        health_set(false, HEALTH_NO_KEY);
+    }
     return err;
 }
 
@@ -249,6 +333,14 @@ esp_err_t llm_get_endpoint(char *url, size_t url_len, char *model, size_t model_
         if (nvs_get_str_opt(NVS_KEY_ENDPOINT, url, url_len) == ESP_OK &&
             is_plain_value(url)) {
             url[url_len - 1] = '\0';
+            /* NVS 里存的是老端点就自动换成 OpenAI 兼容端点 ——
+               原生接口带工具调用会被服务端拒（2013），用户自己看不出是哪里的问题。 */
+            if (strcmp(url, LLM_LEGACY_URL) == 0) {
+                snprintf(url, url_len, "%s",
+                         CONFIG_AGENT_LLM_URL[0] != '\0' ? CONFIG_AGENT_LLM_URL : LLM_DEFAULT_URL);
+                nvs_set_str_opt(NVS_KEY_ENDPOINT, url, true);
+                ESP_LOGW(TAG, "端点已升级为 OpenAI 兼容接口：%s", url);
+            }
         } else {
             snprintf(url, url_len, "%s",
                      CONFIG_AGENT_LLM_URL[0] != '\0' ? CONFIG_AGENT_LLM_URL : LLM_DEFAULT_URL);
@@ -266,16 +358,67 @@ esp_err_t llm_get_endpoint(char *url, size_t url_len, char *model, size_t model_
     return ESP_OK;
 }
 
-esp_err_t llm_init(void)
+/**
+ * 按端点挑对应的信任锚，装进 s_ca_pem。
+ *
+ * **每个端点只装一张**：mbedTLS 会把证书里的公钥导入 **PSA 密钥库**，
+ * 而那个密钥库是动态扩容、不释放的 —— 多钉一张信任锚，就多一份
+ * PSA 公钥常驻堆里。而堆一紧，`mbedtls_ssl_setup()` 要的 12KB
+ * **连续**内存就分配不出来，握手直接失败（页面显示「连不上模型服务」，
+ * 其实网络好好的）。所以按端点选，别一股脑全塞进去。
+ */
+static esp_err_t load_ca_for_endpoint(const char *url)
 {
-    size_t len = (size_t)(minimax_ca_pem_end - minimax_ca_pem_start);
+    const char *start = minimax_ca_pem_start;
+    const char *end = minimax_ca_pem_end;
+    if (url != NULL && strstr(url, "deepseek") != NULL) {
+        start = deepseek_ca_pem_start;
+        end = deepseek_ca_pem_end;
+    }
+    size_t len = (size_t)(end - start);
     if (len == 0 || len >= sizeof(s_ca_pem)) {
         ESP_LOGE(TAG, "信任锚证书长度异常：%u 字节", (unsigned)len);
         return ESP_ERR_INVALID_SIZE;
     }
-    memcpy(s_ca_pem, minimax_ca_pem_start, len);
+    memcpy(s_ca_pem, start, len);
     s_ca_pem[len] = '\0';
+    return ESP_OK;
+}
 
+/**
+ * @brief 启动时把钉的信任锚解析一遍（自检）。
+ *
+ * 顺带有个副作用很重要：mbedTLS 把证书里的公钥导入 **PSA 密钥库**，
+ * 而 PSA 的易失密钥槽是**第一次导入时一整块连续内存**（十几个槽 × 槽结构体大小）。
+ * 这块内存在进程内**只分配一次**（只有进程退出时才整体释放），
+ * 所以「第一次导入发生在什么时候」很关键：开机时堆还空，申请得到；
+ * 等到握手时堆已经被 TLS 收/发缓冲切碎，就申请不到了 —— 报 `-141`
+ * （PSA 内存不足），签名校验随之失败，握手报 `-0x2700`（证书验不过）。
+ * 所以开机就把锚解析一遍，让 PSA 那块内存提前落位。
+ *
+ * mbedTLS 4.x 的 PEM 解析要求长度**含末尾的 '\0'**。
+ */
+static void ca_selfcheck(void)
+{
+    mbedtls_x509_crt crt;
+    mbedtls_x509_crt_init(&crt);
+    ESP_LOGI(TAG, "解析信任锚前：堆 %u，最大连续块 %u",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(0));
+    int ret = mbedtls_x509_crt_parse(&crt, (const unsigned char *)s_ca_pem, strlen(s_ca_pem) + 1);
+    ESP_LOGI(TAG, "解析信任锚后：堆 %u，最大连续块 %u",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(0));
+    if (ret == 0) {
+        ESP_LOGI(TAG, "信任锚 %u 字节（PEM），解析正常", (unsigned)strlen(s_ca_pem));
+    } else {
+        ESP_LOGE(TAG, "信任锚 %u 字节（PEM），解析失败：%d", (unsigned)strlen(s_ca_pem), ret);
+    }
+    mbedtls_x509_crt_free(&crt);
+}
+
+esp_err_t llm_init(void)
+{
     esp_err_t err = nvs_flash_init();
     if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
         ESP_LOGW(TAG, "NVS 初始化返回 %s（多半是别的组件已经初始化过）", esp_err_to_name(err));
@@ -285,15 +428,111 @@ esp_err_t llm_init(void)
     char url[ENDPOINT_MAX];
     char model[MODEL_MAX];
     llm_get_endpoint(url, sizeof(url), model, sizeof(model));
+    /* 装一次当前端点的信任锚，顺带自检它能不能解析 */
+    if (load_ca_for_endpoint(url) == ESP_OK) {
+        ca_selfcheck();
+    }
+
     ESP_LOGI(TAG, "模型客户端就绪：%s / %s", url, model);
+    /* 状态灯的初始状态：配了 Key 先算可用，没配就是红的 */
+    bool has_key = llm_has_key();
+    health_set(has_key, has_key ? NULL : HEALTH_NO_KEY);
     return ESP_OK;
 }
 
 /* ---------------------------------------------------------------- 请求体 */
 
 /** 组 JSON 请求体。调用者负责 free() 返回的串。 */
+/** 把一段文本安全地塞进 JSON 字符串里（引号、反斜杠、控制字符要转义）。 */
+static void json_escape(const char *in, char *out, size_t out_len)
+{
+    size_t o = 0;
+    for (size_t i = 0; in != NULL && in[i] != '\0' && o + 8 < out_len; i++) {
+        unsigned char c = (unsigned char)in[i];
+        switch (c) {
+        case '"':
+            out[o++] = '\\';
+            out[o++] = '"';
+            break;
+        case '\\':
+            out[o++] = '\\';
+            out[o++] = '\\';
+            break;
+        case '\n':
+            out[o++] = '\\';
+            out[o++] = 'n';
+            break;
+        case '\r':
+            out[o++] = '\\';
+            out[o++] = 'r';
+            break;
+        case '\t':
+            out[o++] = '\\';
+            out[o++] = 't';
+            break;
+        default:
+            if (c < 0x20) {
+                o += (size_t)snprintf(out + o, out_len - o, "\\u%04x", c);
+            } else {
+                out[o++] = (char)c;
+            }
+            break;
+        }
+    }
+    out[o] = '\0';
+}
+
+/**
+ * @brief 把工具定义拼成一段原始 JSON。
+ *
+ * 不用 cJSON 建这些节点：schema 里有几百个节点，每个几十字节，
+ * 都是堆。堆一碎，mbedTLS 握手要的 12KB 连续块就申请不到，
+ * 表现为「连不上模型服务」—— 网络其实好好的。
+ */
+static char *build_tools_json(const llm_tool_def_t *tools, size_t count)
+{
+    if (tools == NULL || count == 0) {
+        return NULL;
+    }
+    size_t cap = 128;
+    for (size_t i = 0; i < count; i++) {
+        cap += strlen(tools[i].name) * 6 + strlen(tools[i].description) * 6 +
+               strlen(tools[i].parameters) + 64;
+    }
+    char *buf = malloc(cap);
+    if (buf == NULL) {
+        return NULL;
+    }
+    size_t o = 0;
+    o += (size_t)snprintf(buf + o, cap - o, "[");
+    for (size_t i = 0; i < count; i++) {
+        char name[64];
+        char desc[512];
+        json_escape(tools[i].name, name, sizeof(name));
+        json_escape(tools[i].description, desc, sizeof(desc));
+        o += (size_t)snprintf(buf + o, cap - o,
+                              "%s{\"type\":\"function\",\"function\":{\"name\":\"%s\","
+                              "\"description\":\"%s\",\"parameters\":%s}}",
+                              (i ? "," : ""), name, desc, tools[i].parameters);
+    }
+    o += (size_t)snprintf(buf + o, cap - o, "]");
+
+    /* 自检：工具 schema 是手写的 JSON，多打一个括号整个请求就会被服务端拒
+       （错误信息只说「index N 处语法错」，很难看出是哪张 schema）。这里先自己
+       验一遍，不合法就把工具整体丢掉 —— 至少还能正常聊天。 */
+    cJSON *check = cJSON_Parse(buf);
+    if (check == NULL) {
+        ESP_LOGE(TAG, "工具定义拼出来的 JSON 不合法，本次不带工具");
+        free(buf);
+        return NULL;
+    }
+    cJSON_Delete(check);
+    return buf;
+}
+
 static char *build_body(const llm_message_t *messages, size_t count, const char *model,
-                        int max_tokens)
+                        int max_tokens, const llm_tool_def_t *tools, size_t tool_count,
+                        const llm_tool_result_t *results, size_t result_count)
 {
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
@@ -304,13 +543,54 @@ static char *build_body(const llm_message_t *messages, size_t count, const char 
      * max_completion_tokens 卡一下上限，免得模型写太长把设备的回复缓冲撑爆。 */
     cJSON_AddNumberToObject(root, "max_completion_tokens", max_tokens);
 
+    /* 工具定义：模型靠它知道有哪些工具可用、参数长什么样。
+       整段手拼成原始 JSON 再塞进去 —— 用 cJSON 建这些节点要占好几 KB 堆，
+       而堆一碎，mbedTLS 的握手就拿不到它要的 12KB 连续块。 */
+    char *tools_json = build_tools_json(tools, tool_count);
+    if (tools_json != NULL) {
+        cJSON_AddRawToObject(root, "tools", tools_json);
+        free(tools_json);
+    }
+
     cJSON *arr = cJSON_AddArrayToObject(root, "messages");
     for (size_t i = 0; i < count; i++) {
         cJSON *m = cJSON_CreateObject();
         cJSON_AddStringToObject(m, "role", messages[i].role);
-        cJSON_AddStringToObject(m, "content", messages[i].content);
+        cJSON_AddStringToObject(m, "content",
+                                messages[i].content != NULL ? messages[i].content : "");
         cJSON_AddItemToArray(arr, m);
     }
+
+    /* 工具执行结果：组装成 assistant(tool_calls) + tool(结果) 追加在末尾。
+       模型是靠这一对消息知道「刚才那个工具到底做了什么」的。 */
+    if (results != NULL && result_count > 0) {
+        cJSON *assistant = cJSON_CreateObject();
+        cJSON_AddStringToObject(assistant, "role", "assistant");
+        cJSON_AddStringToObject(assistant, "content", "");
+        cJSON *tca = cJSON_AddArrayToObject(assistant, "tool_calls");
+        for (size_t i = 0; i < result_count; i++) {
+            cJSON *t = cJSON_CreateObject();
+            cJSON_AddStringToObject(t, "id", results[i].id != NULL ? results[i].id : "");
+            cJSON_AddStringToObject(t, "type", "function");
+            cJSON *fn = cJSON_AddObjectToObject(t, "function");
+            cJSON_AddStringToObject(fn, "name", results[i].name != NULL ? results[i].name : "");
+            cJSON_AddStringToObject(fn, "arguments",
+                                    results[i].arguments != NULL ? results[i].arguments : "");
+            cJSON_AddItemToArray(tca, t);
+        }
+        cJSON_AddItemToArray(arr, assistant);
+
+        for (size_t i = 0; i < result_count; i++) {
+            cJSON *m = cJSON_CreateObject();
+            cJSON_AddStringToObject(m, "role", "tool");
+            cJSON_AddStringToObject(m, "tool_call_id",
+                                    results[i].id != NULL ? results[i].id : "");
+            cJSON_AddStringToObject(m, "content",
+                                    results[i].result != NULL ? results[i].result : "");
+            cJSON_AddItemToArray(arr, m);
+        }
+    }
+
     cJSON_AddBoolToObject(root, "stream", true);
 
     char *body = cJSON_PrintUnformatted(root);
@@ -320,6 +600,21 @@ static char *build_body(const llm_message_t *messages, size_t count, const char 
 
 /* ---------------------------------------------------------------- 对话 */
 
+/** 一次流式响应的总时限（毫秒）。 */
+#define STREAM_MAX_MS 25000
+
+/**
+ * 调试：把收到的工具分片原文打出来。
+ *
+ * MiniMax 的流式格式和 OpenAI 的不完全一样 —— 看不清原文就没法正确解析。
+ * 用 LOGD：默认日志级别是 INFO，这行平时不刷屏，排查时再打开。
+ */
+static void on_tool_raw(const char *raw, void *ctx)
+{
+    (void)ctx;
+    ESP_LOGD(TAG, "工具分片原文：%s", raw);
+}
+
 /**
  * @brief 发一次请求并流式收结果。
  *
@@ -328,7 +623,10 @@ static char *build_body(const llm_message_t *messages, size_t count, const char 
  */
 static esp_err_t chat_stream_with(const char *key, const char *url, const char *model,
                                    const llm_message_t *messages, size_t count,
+                                   const llm_tool_def_t *tools, size_t tool_count,
+                                   const llm_tool_result_t *results, size_t result_count,
                                    llm_delta_cb_t on_delta, void *ctx,
+                                   llm_tool_cb_t on_tool, void *tool_ctx,
                                    char *err_msg, size_t err_len,
                                    int max_tokens, int timeout_ms)
 {
@@ -343,30 +641,67 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
         set_err(err_msg, err_len, "还没配置 API Key，去「设置 → 模型配置」里填一个");
         return ESP_ERR_INVALID_STATE;
     }
+    /* ★ 设备时间没校准 → 服务器证书会被判定为「尚未生效」→ 握手必败。
+       提前说清楚，别报「连不上模型服务」那种把人带偏的错。 */
+    time_t now = time(NULL);
+    if (now < 1735689600) { /* 2025-01-01 之前 = 明显没校过时 */
+        set_err(err_msg, err_len, "设备时间没校准（还没联网对过时），服务器证书验不过");
+        return ESP_ERR_INVALID_STATE;
+    }
+    ESP_LOGI(TAG, "设备时间 %lld", (long long)now);
 
-    char *body = build_body(messages, count, model, max_tokens);
+    /* 信任锚按端点选：每个端点一张，多带一张就多占一份堆（见 load_ca_for_endpoint） */
+    if (load_ca_for_endpoint(url) != ESP_OK) {
+        set_err(err_msg, err_len, "信任锚证书装不下");
+        return ESP_FAIL;
+    }
+
+    char *body = build_body(messages, count, model, max_tokens,
+                            tools, tool_count, results, result_count);
     if (body == NULL) {
         set_err(err_msg, err_len, "请求体组装失败");
         return ESP_ERR_NO_MEM;
     }
     size_t body_len = strlen(body);
+    ESP_LOGI(TAG, "请求体 %u 字节", (unsigned)body_len);
+    /* 堆碎片诊断：TLS 握手要**连续**的一大块（mbedTLS 上下文约 9KB +
+       PSA 密钥导入），总量够但切碎了照样分配不出来。
+       「连不上模型服务」十有八九是这里。 */
+    ESP_LOGI(TAG, "堆 %u 字节，最大连续块 %u 字节",
+             (unsigned)heap_caps_get_free_size(0),
+             (unsigned)heap_caps_get_largest_free_block(0));
+    /* 装不下就别发 —— 发了也是残缺的 body，服务端会一直等，
+       表现成「模型服务没回话」，比直接报错难查得多。 */
+    if (body_len >= BODY_BUF_MAX) {
+        free(body);
+        set_err(err_msg, err_len, "请求体太大，发送缓冲装不下");
+        return ESP_ERR_INVALID_SIZE;
+    }
+    /* body 就留在堆上，握手完再释放：静态区省下 16KB，
+       换回来的连续内存比请求体本身占的那点大得多（见上面 BODY_BUF_MAX 的说明）。 */
 
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_POST,
         .timeout_ms = timeout_ms,
         /* 校验服务端证书：只认钉住的那张中间 CA（见文件头注释），
-           不做「跳过校验」那种自欺欺人的配置。 */
+           不做「跳过校验」那种自欺欺人的配置。
+           PEM 直接给 .cert_pem 即可：IDF 的 set_cert_data 会把长度 +1
+           （含末尾 '\0'），正好符合 mbedTLS 4.x 判定 PEM 格式的要求。 */
         .cert_pem = s_ca_pem,
         .buffer_size = READ_CHUNK * 2,
+        /* 发送缓冲要装得下整个请求体 —— 请求体装不下时服务端会等一个残缺的
+           body，表现为「模型服务没回话」（网络和服务器都好好的，是本地的锅）。
+           三个任务工具加进来后请求体到 3.4KB 上下，4KB 够用。
+           缓冲每大 1KB 都是堆 —— 堆一碎，握手就拿不到 12KB 连续块。 */
         .buffer_size_tx = 2048,
         .keep_alive_enable = false,
         .disable_auto_redirect = true,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == NULL) {
-        free(body);
         set_err(err_msg, err_len, "HTTP 客户端起不来");
+        free(body);
         return ESP_FAIL;
     }
 
@@ -378,7 +713,8 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
 
     esp_err_t ret = ESP_OK;
     llm_sse_t parser;
-    llm_sse_init(&parser, on_delta, ctx);
+    llm_sse_init_tools(&parser, on_delta, ctx, on_tool, tool_ctx);
+    llm_sse_set_tool_raw_cb(&parser, on_tool_raw, NULL);
 
     /* open 的 write_len 就是请求体长度：它会带出正确的 Content-Length 头。
        请求体要自己 write 出去 —— fetch_headers 只读响应头，不会替我们发体。 */
@@ -422,9 +758,16 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
     /* 流式读：收到一段就吐一段 */
     char buf[READ_CHUNK];
     int r;
+    int64_t deadline = esp_timer_get_time() / 1000 + STREAM_MAX_MS;
     while ((r = esp_http_client_read(client, buf, sizeof(buf))) > 0) {
         llm_sse_feed(&parser, buf, (size_t)r);
         if (parser.done) {
+            break;
+        }
+        /* 总时限：模型有时会陷入「同一个工具反复生成」的循环，流永远不结束。
+           没有这个上限，socket 超时之前一个工具也执行不了。 */
+        if (esp_timer_get_time() / 1000 > deadline) {
+            ESP_LOGW(TAG, "流式响应超过 %d 毫秒还没结束，强行收尾", STREAM_MAX_MS);
             break;
         }
     }
@@ -440,9 +783,10 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
         describe_error(parser.status_code, parser.err, msg, sizeof(msg));
         set_err(err_msg, err_len, msg);
         ret = ESP_FAIL;
-    } else if (!parser.got_delta) {
+    } else if (!parser.got_delta && parser.tool_count == 0) {
         /* 一个字都没收到：这是「静默失败」，必须报错，
-           否则页面上只会显示一个空气泡，用户以为是模型没话说。 */
+           否则页面上只会显示一个空气泡，用户以为是模型没话说。
+           （模型只回工具调用、不回正文时 tool_count > 0，不算失败。） */
         set_err(err_msg, err_len, "模型服务没有返回任何内容");
         ret = ESP_FAIL;
     }
@@ -451,6 +795,9 @@ out:
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     free(body);
+    /* 每次请求都要 9KB 连续堆做 TLS 握手 —— 连着几次请求会把堆搞碎。
+       打印出来才看得见是哪一轮开始不够的。 */
+    ESP_LOGI(TAG, "本次请求结束，剩余堆 %u 字节", (unsigned)esp_get_free_heap_size());
     return ret;
 }
 
@@ -458,17 +805,39 @@ esp_err_t llm_chat_stream(const llm_message_t *messages, size_t count,
                           llm_delta_cb_t on_delta, void *ctx,
                           char *err_msg, size_t err_len)
 {
+    /* 不带工具、不带工具结果 —— 就是一个普通的问答 */
+    return llm_chat_stream_tools(messages, count, NULL, 0, NULL, 0,
+                                  on_delta, ctx, NULL, NULL, err_msg, err_len);
+}
+
+esp_err_t llm_chat_stream_tools(const llm_message_t *messages, size_t count,
+                                 const llm_tool_def_t *tools, size_t tool_count,
+                                 const llm_tool_result_t *results, size_t result_count,
+                                 llm_delta_cb_t on_delta, void *ctx,
+                                 llm_tool_cb_t on_tool, void *tool_ctx,
+                                 char *err_msg, size_t err_len)
+{
     char key[160];
     if (llm_get_key(key, sizeof(key)) != ESP_OK) {
         set_err(err_msg, err_len, "还没配置 API Key，去「设置 → 模型配置」里填一个");
+        health_set(false, HEALTH_NO_KEY);
         return ESP_ERR_INVALID_STATE;
     }
     char url[ENDPOINT_MAX];
     char model[MODEL_MAX];
     llm_get_endpoint(url, sizeof(url), model, sizeof(model));
 
-    return chat_stream_with(key, url, model, messages, count, on_delta, ctx,
-                            err_msg, err_len, 2048, CONFIG_AGENT_LLM_TIMEOUT_MS);
+    esp_err_t ret = chat_stream_with(key, url, model, messages, count,
+                                     tools, tool_count, results, result_count,
+                                     on_delta, ctx, on_tool, tool_ctx,
+                                     err_msg, err_len, 2048, CONFIG_AGENT_LLM_TIMEOUT_MS);
+    /* 状态灯跟着最近一次调用走：这次通了就绿，这次报错就红并记下原因 */
+    if (ret == ESP_OK) {
+        health_set(true, NULL);
+    } else {
+        health_set(false, (err_msg != NULL && err_msg[0] != '\0') ? err_msg : "模型调用失败");
+    }
+    return ret;
 }
 
 /* ---------------------------------------------------------------- 连通性测试 */
@@ -517,6 +886,7 @@ esp_err_t llm_test(const char *key, const char *url, const char *model,
     if (key == NULL || key[0] == '\0') {
         if (llm_get_key(key_buf, sizeof(key_buf)) != ESP_OK) {
             set_err(err_msg, err_len, "还没配置 API Key");
+            health_set(false, HEALTH_NO_KEY);
             return ESP_ERR_INVALID_STATE;
         }
         key = key_buf;
@@ -524,12 +894,25 @@ esp_err_t llm_test(const char *key, const char *url, const char *model,
 
     char url_buf[ENDPOINT_MAX];
     char model_buf[MODEL_MAX];
+    llm_get_endpoint(url_buf, sizeof(url_buf), model_buf, sizeof(model_buf));
+
+    /* 记下「测的是不是设备里存的那套」——
+       只有是的时候才该动状态灯：拿一把还没保存的新 Key 来试，
+       不该把已保存配置的灯带红。 */
+    bool same_as_stored = (key == key_buf);
+    if (!same_as_stored) {
+        char stored[160];
+        same_as_stored = (llm_get_key(stored, sizeof(stored)) == ESP_OK) &&
+                         (strcmp(stored, key) == 0);
+    }
+    same_as_stored = same_as_stored &&
+                     (url == NULL || url[0] == '\0' || strcmp(url, url_buf) == 0) &&
+                     (model == NULL || model[0] == '\0' || strcmp(model, model_buf) == 0);
+
     if (url == NULL || url[0] == '\0') {
-        llm_get_endpoint(url_buf, sizeof(url_buf), model_buf, sizeof(model_buf));
         url = url_buf;
     }
     if (model == NULL || model[0] == '\0') {
-        llm_get_endpoint(url_buf, sizeof(url_buf), model_buf, sizeof(model_buf));
         model = model_buf;
     }
 
@@ -537,17 +920,22 @@ esp_err_t llm_test(const char *key, const char *url, const char *model,
     char buf[256] = "";
     collect_ctx_t c = { buf, 0, sizeof(buf) };
 
-    esp_err_t err = chat_stream_with(key, url, model, &msg, 1, on_collect, &c,
+    esp_err_t err = chat_stream_with(key, url, model, &msg, 1,
+                                      NULL, 0, NULL, 0,
+                                      on_collect, &c, NULL, NULL,
                                       err_msg, err_len, TEST_MAX_TOKENS, TEST_TIMEOUT_MS);
     if (err != ESP_OK) {
+        health_after_test(same_as_stored, err_msg);
         return err;
     }
     if (buf[0] == '\0') {
         set_err(err_msg, err_len, "模型连上了，但没回话");
+        health_after_test(same_as_stored, err_msg);
         return ESP_FAIL;
     }
     if (reply != NULL && reply_len > 0) {
         snprintf(reply, reply_len, "%s", buf);
     }
+    health_after_test(same_as_stored, NULL);
     return ESP_OK;
 }

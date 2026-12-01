@@ -2,7 +2,7 @@ menu "MiniMax 模型"
 
     config AGENT_LLM_URL
         string "模型接口地址"
-        default "https://api.minimax.cn/v1/text/chatcompletion_v2"
+        default "https://api.minimax.cn/v1/chat/completions"
         help
             MiniMax 国内站的**标准文本接口**（官方文档 platform.minimax.cn/docs/api-reference/text-post）。
             注意域名是 api.minimax.cn，不是 api.minimaxi.com —— 后者是另一套站点。
@@ -22,9 +22,13 @@ menu "MiniMax 模型"
 
     config AGENT_LLM_TIMEOUT_MS
         int "请求超时（毫秒）"
-        default 30000
+        default 45000
         help
             一次请求从建连到读完回复的最长时间。
             模型慢的时候要留够，否则半路断开。
+
+            注意：MiniMax 服务端的网关 60 秒会掐断挂住的请求，所以这个值
+            不用超过 60000 —— 超了也等不到结果，只是干等得更久。
+            45 秒 + 失败重试一次，比 90 秒干等实际得多。
 
 endmenu

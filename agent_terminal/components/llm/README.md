@@ -1,19 +1,21 @@
 # llm
 
-MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议，不管问什么。**
-（端点可改，所以同一个固件也能对接 DeepSeek 等 OpenAI 兼容的服务。）
+文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议，不管问什么。**
+（端点可改，所以同一个固件能对接 MiniMax / DeepSeek / GLM / Kimi / 豆包 / 千问
+等 OpenAI 兼容的服务。）
 
 ## 职责
 
-- 校验服务端证书后发 HTTPS 请求到 MiniMax 国内站的 **OpenAI 兼容接口**
-  `POST https://api.minimax.cn/v1/chat/completions`。
+- 校验服务端证书后发 HTTPS 请求到 **OpenAI 兼容接口**
+  `POST <端点>/chat/completions`。
+  固件默认端点是 MiniMax 国内站的 `https://api.minimax.cn/v1/chat/completions`。
   **不要用 `/v1/text/chatcompletion_v2`** —— 那是 MiniMax 的原生接口，
   **不认 OpenAI 风格的 `tools` 字段**，带工具调用时直接被服务端拒
   （错误码 2013「模型名或参数不合法」）。NVS 里存着老端点的话会自动升级。
-  信任锚是**钉死**的中间 CA（`certs/minimax_ca.pem` = DNSPod 那张），
+  信任锚是**钉死**的中间 CA（叶证书的直接签发者），
   不用 IDF 证书包 —— 原因见下面的踩坑记录。
-  **每个端点一张 CA**（DeepSeek 用 `certs/deepseek_ca.pem` = TrustAsia），
-  按端点选、只装一张 —— 多钉一张就多一份 PSA 公钥常驻堆里。
+  **每个端点一张 CA**，按端点选、只装一张 —— 多钉一张就多一份 PSA 公钥常驻堆里。
+  支持的厂家与对应锚见下面的「信任锚」表。
 - 组请求体（`cJSON`）：`model` + `messages` + `stream:true` + `max_completion_tokens`。
   **不传 temperature**：官方文档说 M3 / M3.1-Flash 固定用 1，传了也不生效。
 - **带工具的对话**（`llm_chat_stream_tools`）：请求里多一个 `tools` 数组，
@@ -33,6 +35,20 @@ MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议
   网页上那个圆灯读的就是它。成功就绿，失败就红并记下原因。
   「不保存先试一下」用的是还没存进去的新配置，**不会**把已保存配置的状态带红。
 
+## 信任锚
+
+按**端点的主机名**选锚（`load_ca_for_endpoint`）—— 用户在网页上可以自己填端点，
+只有域名对得上才换锚，认不出来的就用 MiniMax 那张（多半验不过）。
+
+| 厂家 | 端点主机名 | 信任锚文件 | 中间 CA |
+|---|---|---|---|
+| MiniMax | `api.minimax.cn` / `api.minimax.io` | `certs/minimax_ca.pem` | DNSPod DV TLS RSA CA 2025 |
+| DeepSeek | `api.deepseek.com` | `certs/deepseek_ca.pem` | TrustAsia DV TLS RSA CA 2025 |
+| 智谱 GLM | `open.bigmodel.cn` | `certs/wotrus_dv_ca.pem` | WoTrus RSA DV SSL CA 2 |
+| Kimi | `api.moonshot.cn` | `certs/digicert_rapidssl_ca.pem` | RapidSSL TLS RSA CA G1 |
+| 豆包（火山方舟） | `ark.*.volces.com` | `certs/digicert_rapidssl_ca.pem` | 同上（Kimi 与豆包是同一张） |
+| 千问 | `dashscope.aliyuncs.com` | `certs/globalsign_gcc_r46_ca.pem` | GlobalSign GCC R46 OV TLS CA 2025 |
+
 ## 文件
 
 | 文件 | 内容 |
@@ -41,12 +57,23 @@ MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议
 | `llm_sse.c` / `llm_sse.h` | **纯逻辑**的 SSE 解析（只有 cJSON 一个依赖，可在主机上编译做单元测试） |
 | `certs/minimax_ca.pem` | MiniMax 的信任锚：`DNSPod DV TLS RSA CA 2025`（叶证书的直接签发者，2035-01-07 到期） |
 | `certs/deepseek_ca.pem` | DeepSeek 的信任锚：`TrustAsia DV TLS RSA CA 2025`（同上） |
+| `certs/wotrus_dv_ca.pem` | 智谱 GLM 的信任锚：`WoTrus RSA DV SSL CA 2`（2035-08-19 到期） |
+| `certs/digicert_rapidssl_ca.pem` | Kimi 与豆包的信任锚：`RapidSSL TLS RSA CA G1`（2027-11-02 到期） |
+| `certs/globalsign_gcc_r46_ca.pem` | 千问的信任锚：`GlobalSign GCC R46 OV TLS CA 2025`（2029-06-23 到期） |
+| `certs/fetch_certs.sh` | 一把抓齐上面这些中间 CA（见下） |
 | `test/` | 主机端单元测试（见下） |
 
-> `certs/` 目录被 `.gitignore` 排除（证书文件不入库），**换机器/重新 clone 后要从
-> 证书颁发机构那里重新取这两张中间 CA**，否则编译不过（CMake 找不到 EMBED_FILES）。
-> 本机的那份是用 `openssl s_client -showcerts` 从服务端抓链后
-> `openssl x509` 拆出来的。
+> `certs/*.pem` 命中根目录 `.gitignore` 的 `*.pem` 规则（任何形态的证书/私钥都不该进仓库），
+> 但 **`minimax_ca.pem` / `deepseek_ca.pem` 这两张是已入库的**（`*.pem` 规则对已跟踪文件无效）。
+> 新增的锚默认被排除，**要 `git add -f` 才能入库** —— 否则别人 clone 下来编译不过
+> （CMake 找不到 EMBED_FILES）。中间 CA 是公开证书，不是私钥。
+>
+> 抓法：`bash components/llm/certs/fetch_certs.sh` —— 从各服务端的证书链里取
+> **第二张**（叶证书的直接签发者）存下来，脚本末尾会打印各张的到期时间。
+>
+> ⚠️ **中间 CA 会轮换**：DNSPod / TrustAsia 这类每年换一张。只钉一张的话，
+> 到期后全线连不上（症状是「网络好好的但连不上模型服务」），
+> 届时的修法就是重跑一次这个脚本、重新编译烧录。
 
 ## 对外接口
 
@@ -160,6 +187,19 @@ components/llm/test/run_host_test.sh
 - **域名别写错：`api.minimax.cn`，不是 `api.minimaxi.com`。**
   官方文档（platform.minimax.cn/docs/api-reference/text-post）用的都是前者。
   两个域名都接受同一个 Key，但证书链完全不同 —— 换域名必须重钉信任锚。
+- **★ 六张信任锚的密钥长度不一样，验签的堆开销差很多（2026-12 加厂家时实测）。**
+  中间 CA 的公钥越短，验签越省堆：
+
+  | 锚 | 公钥长度 | 验签路径 |
+  |---|---|---|
+  | DNSPod（MiniMax）、TrustAsia（DeepSeek） | **4096 位** | 落回**软件**模幂 → 要一整块 ~11KB 连续堆（见下面那条） |
+  | WoTrus（GLM） | 3072 位 | C5 的 RSA 加速器刚好吃下，不用软件模幂 |
+  | RapidSSL（Kimi / 豆包）、GlobalSign（千问） | 2048 位 | 同上 |
+
+  所以换到 GLM / Kimi / 豆包 / 千问 之后，握手对连续堆的要求**比 MiniMax / DeepSeek 松**。
+  但反过来说：这几家的锚不占那 11KB，不等于可以多钉几张 —— PSA 公钥是**常驻**的，
+  **每换一次厂家就多一份常驻堆**（旧的那份释放不掉），换得多了照样把堆吃紧。
+  症状和下面那条一样：「网络好好的但连不上模型服务」。
 - **`choices` 是数组，不是对象。** 响应里是 `"choices":[{...}]`，
   用 `cJSON_GetObjectItem(choices, "delta")` 取不到东西（数组没有 key）——
   表现是**每一次回复都是空的**，而且错误路径完全不经过这里，只在真机上测不出来。

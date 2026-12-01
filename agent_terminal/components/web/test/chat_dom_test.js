@@ -56,11 +56,13 @@ class El {
 const ids = {};
 ['chatLog', 'chatEmpty', 'chatSend', 'chatInput', 'chatForm', 'chatModel',
  'llmKeyState', 'llmEndpointInput', 'llmModelInput', 'llmKeyInput', 'llmKeyMsg',
- 'llmKeyToggle', 'llmKeySave', 'llmKeyClear', 'settingsModel', 'llmTestBtn'].forEach((id) => {
+ 'llmKeyToggle', 'llmKeySave', 'llmKeyClear', 'settingsModel', 'llmTestBtn',
+ 'llmProviderSelect', 'llmProviderHint'].forEach((id) => {
   ids[id] = new El('div');
 });
 ids.chatLog = new El('div');
 ids.chatInput.type = 'text';
+ids.llmProviderSelect = new El('select');
 
 const document = {
   getElementById: (id) => ids[id] || null,
@@ -149,6 +151,55 @@ vm.runInContext(src, sandbox, { filename: 'chat.js' });
   console.log('模型名：');
   CHECK(ids.chatModel.textContent === 'MiniMax-M3.1-Flash',
         '会话页要显示当前模型名，实际「' + ids.chatModel.textContent + '」');
+
+  console.log('模型厂家下拉：');
+  CHECK(ids.llmProviderSelect.value === 'minimax',
+        '设备里存的是 MiniMax 端点，下拉应选中 minimax，实际「' + ids.llmProviderSelect.value + '」');
+
+  /* 选一家 → 端点和模型名自动填 */
+  ids.llmProviderSelect.value = 'glm';
+  ids.llmProviderSelect.listeners['change'][0]();
+  CHECK(ids.llmEndpointInput.value === 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
+        '选 GLM 应填上 GLM 的端点，实际「' + ids.llmEndpointInput.value + '」');
+  CHECK(ids.llmModelInput.value === 'glm-5.3',
+        '选 GLM 应填上 GLM 的模型名，实际「' + ids.llmModelInput.value + '」');
+
+  ids.llmProviderSelect.value = 'qwen';
+  ids.llmProviderSelect.listeners['change'][0]();
+  CHECK(ids.llmEndpointInput.value === 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
+        '选千问应填上千问的端点，实际「' + ids.llmEndpointInput.value + '」');
+  CHECK(ids.llmModelInput.value === 'qwen3.8-flash',
+        '选千问应填上千问的模型名，实际「' + ids.llmModelInput.value + '」');
+
+  /* 手改端点 → 下拉跟着变；改成认不出的地址 → 落到「自定义」 */
+  ids.llmEndpointInput.value = 'https://api.deepseek.com/chat/completions';
+  ids.llmEndpointInput.listeners['input'][0]();
+  CHECK(ids.llmProviderSelect.value === 'deepseek',
+        '端点改成 DeepSeek 后下拉应切到 deepseek，实际「' + ids.llmProviderSelect.value + '」');
+
+  ids.llmEndpointInput.value = 'https://my-own-server.example.com/v1/chat/completions';
+  ids.llmEndpointInput.listeners['input'][0]();
+  CHECK(ids.llmProviderSelect.value === 'custom',
+        '认不出的端点应落到「自定义」，实际「' + ids.llmProviderSelect.value + '」');
+
+  /* 选「自定义」不该抹掉已经填好的内容 */
+  ids.llmProviderSelect.value = 'custom';
+  ids.llmProviderSelect.listeners['change'][0]();
+  CHECK(ids.llmEndpointInput.value === 'https://my-own-server.example.com/v1/chat/completions',
+        '选「自定义」不该动接口地址，实际「' + ids.llmEndpointInput.value + '」');
+
+  /* 提示行：豆包要提醒填接入点 ID，自定义要提醒只有六家钉了锚 */
+  ids.llmProviderSelect.value = 'doubao';
+  ids.llmProviderSelect.listeners['change'][0]();
+  CHECK(ids.llmProviderHint.textContent.indexOf('ep-') >= 0,
+        '选豆包应提示填接入点 ID，实际「' + ids.llmProviderHint.textContent + '」');
+  CHECK(ids.llmModelInput.value === 'doubao-seed-2-1-pro-260915',
+        '选豆包应填上豆包的模型名，实际「' + ids.llmModelInput.value + '」');
+
+  ids.llmProviderSelect.value = 'custom';
+  ids.llmProviderSelect.listeners['change'][0]();
+  CHECK(ids.llmProviderHint.textContent.indexOf('信任锚') >= 0,
+        '选「自定义」应提示信任锚的限制，实际「' + ids.llmProviderHint.textContent + '」');
 
   console.log('提问：');
   ids.chatInput.value = '现在设备温度多少度';

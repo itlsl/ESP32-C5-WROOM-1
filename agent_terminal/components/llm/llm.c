@@ -49,19 +49,33 @@ static const char *TAG = "llm";
  * 所以链上那张交叉签名的 G2 用不上（钉它只是白占一份 PSA 公钥和内存）。
  *
  * 代价：MiniMax 换了这张中间 CA 就得更新本文件（有效期到 2035 年，轮换概率低）。
+ *
+ * 现在支持 6 家厂家，每家钉**一张**叶证书的直接签发者（见 load_ca_for_endpoint）：
+ *   MiniMax（国内站 .cn / 国际站 .io）→ certs/minimax_ca.pem      DNSPod DV TLS RSA CA 2025
+ *   DeepSeek                          → certs/deepseek_ca.pem     TrustAsia DV TLS RSA CA 2025
+ *   智谱 GLM（open.bigmodel.cn）      → certs/wotrus_dv_ca.pem    WoTrus RSA DV SSL CA 2
+ *   Kimi（api.moonshot.cn）           → certs/digicert_rapidssl_ca.pem  RapidSSL TLS RSA CA G1
+ *   豆包（火山方舟 ark.*.volces.com） → certs/digicert_rapidssl_ca.pem  同上（同一张，省一份堆）
+ *   千问（dashscope.aliyuncs.com）    → certs/globalsign_gcc_r46_ca.pem GlobalSign GCC R46 OV TLS CA 2025
  */
 extern const char minimax_ca_pem_start[] asm("_binary_minimax_ca_pem_start");
 extern const char minimax_ca_pem_end[] asm("_binary_minimax_ca_pem_end");
 extern const char deepseek_ca_pem_start[] asm("_binary_deepseek_ca_pem_start");
 extern const char deepseek_ca_pem_end[] asm("_binary_deepseek_ca_pem_end");
+extern const char wotrus_ca_pem_start[] asm("_binary_wotrus_dv_ca_pem_start");
+extern const char wotrus_ca_pem_end[] asm("_binary_wotrus_dv_ca_pem_end");
+extern const char rapidssl_ca_pem_start[] asm("_binary_digicert_rapidssl_ca_pem_start");
+extern const char rapidssl_ca_pem_end[] asm("_binary_digicert_rapidssl_ca_pem_end");
+extern const char globalsign_ca_pem_start[] asm("_binary_globalsign_gcc_r46_ca_pem_start");
+extern const char globalsign_ca_pem_end[] asm("_binary_globalsign_gcc_r46_ca_pem_end");
 
 /* esp_http_client 用 strlen() 取长度，所以 PEM 必须自己补 NUL 结尾
  * （EMBED_FILES 嵌进来的数据不带结尾的 NUL）。
  *
- * 大小按实际字节定：PEM 一共 1984 字节，2048 够用。
+ * 大小按实际字节定：最大的一张是 wotrus（2527 字节），2560 够用。
  * 这块是静态内存，每省 1 字节都是给堆腾的 —— 握手时要一整块连续内存
  * 做 RSA-4096 验签（见 ca_selfcheck 的说明），静态区越大堆越碎。 */
-static char s_ca_pem[2048];
+static char s_ca_pem[2560];
 
 #define NVS_NAMESPACE "agent_llm"
 #define NVS_KEY_API_KEY "api_key"
@@ -366,14 +380,32 @@ esp_err_t llm_get_endpoint(char *url, size_t url_len, char *model, size_t model_
  * PSA 公钥常驻堆里。而堆一紧，`mbedtls_ssl_setup()` 要的 12KB
  * **连续**内存就分配不出来，握手直接失败（页面显示「连不上模型服务」，
  * 其实网络好好的）。所以按端点选，别一股脑全塞进去。
+ *
+ * 认的是**主机名**，不是厂商名 —— 用户在网页上可以自己填端点，
+ * 只有域名对得上才换锚；认不出来就用 MiniMax 那张（多半会验不过，
+ * 这属于「自定义端点」的情况：没有对应信任锚，握手必然失败）。
  */
 static esp_err_t load_ca_for_endpoint(const char *url)
 {
     const char *start = minimax_ca_pem_start;
     const char *end = minimax_ca_pem_end;
-    if (url != NULL && strstr(url, "deepseek") != NULL) {
-        start = deepseek_ca_pem_start;
-        end = deepseek_ca_pem_end;
+    if (url != NULL) {
+        if (strstr(url, "deepseek") != NULL) {
+            start = deepseek_ca_pem_start;
+            end = deepseek_ca_pem_end;
+        } else if (strstr(url, "bigmodel.cn") != NULL) {
+            /* 智谱 GLM */
+            start = wotrus_ca_pem_start;
+            end = wotrus_ca_pem_end;
+        } else if (strstr(url, "moonshot.cn") != NULL || strstr(url, "volces.com") != NULL) {
+            /* Kimi 与豆包（火山方舟）用的是同一张 RapidSSL 中间 CA */
+            start = rapidssl_ca_pem_start;
+            end = rapidssl_ca_pem_end;
+        } else if (strstr(url, "aliyuncs.com") != NULL) {
+            /* 千问 DashScope */
+            start = globalsign_ca_pem_start;
+            end = globalsign_ca_pem_end;
+        }
     }
     size_t len = (size_t)(end - start);
     if (len == 0 || len >= sizeof(s_ca_pem)) {

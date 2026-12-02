@@ -696,20 +696,24 @@ static void test_group_seq(void)
     req.group_id = g3;
     CHECK(task_add(&req, NULL) == ESP_OK, "第三条应该能建");
 
-    CHECK(task_group_seq_of(g1) == 1, "第一个组是第 1 号");
-    CHECK(task_group_seq_of(g2) == 2, "第二个组是第 2 号");
-    CHECK(task_group_seq_of(g3) == 3, "第三个组是第 3 号");
+    /* **新任务排在最前面** —— 最后建的那条是第 1 号 */
+    CHECK(task_group_seq_of(g3) == 1, "最后建的那个是第 1 号，实际 %d",
+          task_group_seq_of(g3));
+    CHECK(task_group_seq_of(g2) == 2, "中间建的那个是第 2 号");
+    CHECK(task_group_seq_of(g1) == 3, "最先建的那个排最后，是第 3 号");
     CHECK(task_group_seq_of(9999) == 0, "不存在的组没有序号");
 
     uint32_t gid = 0;
     CHECK(task_group_id_at(2, &gid) == ESP_OK, "应该能按序号取到组");
-    CHECK(gid == g2, "第 2 号对应第二个组");
+    CHECK(gid == g2, "第 2 号对应中间建的那个");
     CHECK(task_group_id_at(9, &gid) == ESP_ERR_NOT_FOUND, "越界的序号该找不到");
     CHECK(task_group_id_at(0, &gid) == ESP_ERR_INVALID_ARG, "序号从 1 开始");
 
     /* 删掉中间一个，后面的序号往前挪（位置序号） */
-    CHECK(task_delete_group(g2) == ESP_OK, "删掉第二个组");
-    CHECK(task_group_seq_of(g3) == 2, "删掉中间一个后，后面的补到第 2 号");
+    CHECK(task_delete_group(g2) == ESP_OK, "删掉第 2 号");
+    CHECK(task_group_seq_of(g3) == 1, "第 1 号不该动");
+    CHECK(task_group_seq_of(g1) == 2, "删掉中间一个后，后面的补到第 2 号，实际 %d",
+          task_group_seq_of(g1));
 
     clear_all();
 }
@@ -765,6 +769,78 @@ static void test_clear_all(void)
     clear_all();
 }
 
+/**
+ * 任务栏队列：卡片、规则、序号三者的关系。
+ *
+ * 这是队列重构的核心约定：
+ *   - 队列里一张卡 = 任务栏上一条需求，卡片挂着它下面的规则；
+ *   - 序号 = 队列里的位置（删掉中间一张，后面的补上来）；
+ *   - 卡片底下的规则删光了，卡片自己消失。
+ */
+static void test_queue(void)
+{
+    printf("任务栏队列：卡片、规则、序号三者的关系\n");
+    clear_all();
+
+    /* 建三个需求，各一条规则 */
+    uint32_t g[3];
+    const char *names[3] = {"喝水", "休息", "运动"};
+    for (int i = 0; i < 3; i++) {
+        g[i] = task_group_alloc();
+        task_req_t r = base_timer();
+        r.group_id = g[i];
+        snprintf(r.title, sizeof(r.title), "%s提醒", names[i]);
+        CHECK(task_add(&r, NULL) == ESP_OK, "第 %d 个需求应该能建", i + 1);
+    }
+
+    /* 队列里三张卡，**新任务排在最前面** → 顺序是倒的 */
+    CHECK(task_queue_count() == 3, "队列里应该有三张卡，实际 %d", task_queue_count());
+    for (int i = 0; i < 3; i++) {
+        task_card_t card;
+        CHECK(task_queue_at(i, &card) == ESP_OK, "应该能取到第 %d 张卡", i + 1);
+        /* 第 i 张卡对应第 (2-i) 个建的需求：最后建的排最前 */
+        CHECK(card.group_id == g[2 - i], "第 %d 张卡的组号不对", i + 1);
+        CHECK(card.task_count == 1, "第 %d 张卡应该挂着一条规则", i + 1);
+        char want[32];
+        snprintf(want, sizeof(want), "%s提醒", names[2 - i]);
+        CHECK(strcmp(card.title, want) == 0, "第 %d 张卡标题不对：%s", i + 1, card.title);
+    }
+    CHECK(task_group_seq_of(g[2]) == 1, "最后建的那个是第 1 号");
+
+    /* 删掉中间那个 → 后面往前挪，序号重排 */
+    CHECK(task_delete_group(g[1]) == ESP_OK, "删中间那个应该成功");
+    CHECK(task_queue_count() == 2, "应该剩两张卡，实际 %d", task_queue_count());
+    CHECK(task_group_seq_of(g[2]) == 1, "第 1 号不该动");
+    CHECK(task_group_seq_of(g[0]) == 2, "后面那个应该补到第 2 号，实际 %d",
+          task_group_seq_of(g[0]));
+    CHECK(task_count() == 2, "底层应该剩两条规则，实际 %d", task_count());
+
+    /* 卡片底下的规则删光了 → 卡片自己消失 */
+    task_card_t card;
+    CHECK(task_queue_at(0, &card) == ESP_OK, "应该还能取到第 1 张卡");
+    uint32_t rid = card.task_ids[0];
+    CHECK(task_delete(rid) == ESP_OK, "删规则应该成功");
+    CHECK(task_queue_count() == 1, "规则删光后卡片应该跟着消失，实际 %d",
+          task_queue_count());
+    /* 另一个需求的规则还在（只剩它那一条） */
+    CHECK(task_count() == 1, "底层应该剩一条规则，实际 %d", task_count());
+
+    /* 队列满了：直接塞卡片要被拒 */
+    clear_all();
+    task_card_t c;
+    memset(&c, 0, sizeof(c));
+    for (int i = 0; i < TASK_GROUP_MAX; i++) {
+        c.group_id = (uint32_t)(100 + i);
+        CHECK(task_queue_push(&c) == ESP_OK, "第 %d 张卡应该能进队列", i + 1);
+    }
+    c.group_id = 999;
+    CHECK(task_queue_push(&c) == ESP_ERR_NO_MEM, "队列满了应该拒绝新卡片");
+    CHECK(task_queue_count() == TASK_GROUP_MAX, "队列长度不该变，实际 %d",
+          task_queue_count());
+
+    clear_all();
+}
+
 int main(void)
 {
     task_set_now_cb(fake_now);
@@ -790,6 +866,7 @@ int main(void)
     test_done_purged_on_load();
     test_group_seq();
     test_clear_all();
+    test_queue();
 
     if (g_failures == 0) {
         printf("\n全部通过\n");

@@ -30,6 +30,18 @@ static uint32_t s_next_id = 1;
  */
 static uint32_t s_next_group = 1;
 
+/**
+ * 任务栏队列 —— 最多 TASK_GROUP_MAX 张卡片。
+ *
+ * **队列就是任务栏本身**：新需求从队尾进来，删掉中间一张后面的往前挪，
+ * 满了就拒绝新建。卡片只存「结构」（挂哪几条规则、标题、来源），
+ * 类型和状态现算（规则暂停了，卡片就显示暂停）。
+ */
+static task_card_t s_queue[TASK_GROUP_MAX];
+
+/** 队列里现在有几张卡片。 */
+static int s_queue_count;
+
 /** 墙钟时间源。没注册就等于「设备还不知道现在几点」。 */
 static task_now_cb_t s_now_cb;
 
@@ -76,35 +88,44 @@ static void copy_text(char *dst, size_t dst_len, const char *src)
     dst[n] = '\0';
 }
 
+/* ---------------------------------------------------------------- 队列 */
+
 /**
- * @brief 表里一共几个需求组，按组首次出现的顺序列出组号。
- *
- * 不重复 —— 同一个组只算一次。
- *
- * 上限给 TASK_MAX（不是 TASK_GROUP_MAX）：组数最多等于任务数，
- * 收窄了会让多出来的组既不显示也删不掉 —— 用户在任务栏里看不到它，
- * 却还占着位置。
+ * @brief 队列里找组号，返回它的位置；找不到返回 -1。
  */
-static int collect_groups(uint32_t *ids, int max)
+static int queue_find(uint32_t group_id)
 {
-    int n = 0;
-    for (int i = 0; i < s_count && n < max; i++) {
-        bool seen = false;
-        for (int j = 0; j < n; j++) {
-            if (ids[j] == s_tasks[i].group_id) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) {
-            ids[n++] = s_tasks[i].group_id;
+    for (int i = 0; i < s_queue_count; i++) {
+        if (s_queue[i].group_id == group_id) {
+            return i;
         }
     }
-    return n;
+    return -1;
 }
 
-/** 某个组里现在有几条任务。 */
-static int group_count(uint32_t gid)
+/**
+ * @brief 把队列里第 index 张卡片抽掉，后面的往前挪一格。
+ *
+ * 往前挪 = 任务栏的编号重排（删掉第 2 条，第 3 条就变成第 2 条）。
+ */
+static void queue_remove_at(int index)
+{
+    if (index < 0 || index >= s_queue_count) {
+        return;
+    }
+    memmove(&s_queue[index], &s_queue[index + 1],
+            (size_t)(s_queue_count - index - 1) * sizeof(task_card_t));
+    s_queue_count--;
+    memset(&s_queue[s_queue_count], 0, sizeof(task_card_t));
+}
+
+/**
+ * @brief 某个组底下现在还有几条规则（规则表里数）。
+ *
+ * 卡片和规则是两张表：卡片记「这个需求挂哪几条规则」，规则表记规则本身。
+ * 规则被单独删掉时（一次性任务做完），靠这个判断卡片是不是空了。
+ */
+static int group_rule_count(uint32_t gid)
 {
     int n = 0;
     for (int i = 0; i < s_count; i++) {
@@ -113,6 +134,55 @@ static int group_count(uint32_t gid)
         }
     }
     return n;
+}
+
+/* ---------------------------------------------------------------- 队列接口 */
+
+int task_queue_count(void)
+{
+    return s_queue_count;
+}
+
+esp_err_t task_queue_at(int index, task_card_t *out)
+{
+    if (out == NULL || index < 0 || index >= s_queue_count) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out = s_queue[index];
+    return ESP_OK;
+}
+
+esp_err_t task_queue_push(const task_card_t *card)
+{
+    if (card == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_queue_count >= TASK_GROUP_MAX) {
+        return ESP_ERR_NO_MEM; /* 队列满了 —— 拒绝新建，不挤掉老的 */
+    }
+    /* **新任务排在最前面**（第 1 号）—— 像聊天里新消息置顶。
+       队列里已有的卡片整体往后挪一格。 */
+    memmove(&s_queue[1], &s_queue[0], (size_t)s_queue_count * sizeof(task_card_t));
+    s_queue[0] = *card;
+    s_queue_count++;
+    return ESP_OK;
+}
+
+esp_err_t task_queue_remove(int index)
+{
+    if (index < 0 || index >= s_queue_count) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    queue_remove_at(index);
+    return ESP_OK;
+}
+
+uint32_t task_queue_group_id(int index)
+{
+    if (index < 0 || index >= s_queue_count) {
+        return 0;
+    }
+    return s_queue[index].group_id;
 }
 
 /** 现在几点（epoch 秒）。没有墙钟时返回 -1。 */
@@ -501,14 +571,14 @@ int task_describe(char *out, size_t len)
     out[0] = '\0';
     size_t o = 0;
 
-    uint32_t ids[TASK_MAX];
-    int groups = collect_groups(ids, TASK_MAX);
+    /* 按队列顺序输出 —— 队列第几张卡片就是任务栏的第几号 */
+    for (int g = 0; g < s_queue_count; g++) {
+        const task_card_t *card = &s_queue[g];
 
-    for (int g = 0; g < groups; g++) {
-        /* 组内第一条：拿它当需求的门面（标题、类型、状态） */
+        /* 卡片底下挂的第一条规则拿来做「门面」（类型、状态） */
         const task_t *first = NULL;
         for (int i = 0; i < s_count; i++) {
-            if (s_tasks[i].group_id == ids[g]) {
+            if (s_tasks[i].group_id == card->group_id) {
                 first = &s_tasks[i];
                 break;
             }
@@ -520,7 +590,7 @@ int task_describe(char *out, size_t len)
         char line[224];
         /* 编号给的是**位置序号**（1 起）—— 模型和用户看的都是任务栏里的第几张卡 */
         int k = snprintf(line, sizeof(line), "%d. %s｜%s｜%s", g + 1,
-                         task_type_name(first->type), first->title,
+                         task_type_name(first->type), card->title,
                          task_state_name(first->state));
         if (k < 0) {
             continue;
@@ -533,10 +603,10 @@ int task_describe(char *out, size_t len)
         out[o++] = '\n';
         out[o] = '\0';
 
-        /* 组里的每一条规则一行，模型才知道这个需求由什么构成 */
+        /* 卡片底下的每一条规则一行，模型才知道这个需求由什么构成 */
         for (int i = 0; i < s_count; i++) {
             const task_t *t = &s_tasks[i];
-            if (t->group_id != ids[g]) {
+            if (t->group_id != card->group_id) {
                 continue;
             }
             char one[176]; /* 流程的步骤摘要比较长，别截断了 */
@@ -551,7 +621,7 @@ int task_describe(char *out, size_t len)
             out[o] = '\0';
         }
     }
-    return groups;
+    return s_queue_count;
 }
 
 /**
@@ -583,8 +653,9 @@ static void reclaim(void)
  */
 static void reclaim_group(void)
 {
-    for (int i = 0; i < s_count; i++) {
-        uint32_t gid = s_tasks[i].group_id;
+    /* 找一张「整条需求都办完了」的卡片，把它连规则一起撤掉，腾出队列格子 */
+    for (int i = 0; i < s_queue_count; i++) {
+        uint32_t gid = s_queue[i].group_id;
         bool all_done = true;
         for (int j = 0; j < s_count; j++) {
             if (s_tasks[j].group_id == gid && s_tasks[j].state != TASK_ST_DONE) {
@@ -595,18 +666,7 @@ static void reclaim_group(void)
         if (!all_done) {
             continue;
         }
-        /* 整组删掉 */
-        for (int j = 0; j < s_count;) {
-            if (s_tasks[j].group_id == gid) {
-                uint32_t dead = s_tasks[j].id;
-                memmove(&s_tasks[j], &s_tasks[j + 1],
-                        (size_t)(s_count - j - 1) * sizeof(task_t));
-                s_count--;
-                task_store_remove(dead);
-                continue;
-            }
-            j++;
-        }
+        task_delete_group(gid);
         return;
     }
 }
@@ -687,23 +747,37 @@ esp_err_t task_add(task_req_t *req, uint32_t *out_id)
         req->group_id = task_group_alloc();
     }
 
-    /* 这个组已经有多少条规则了？超了就拒 */
-    int in_group = group_count(req->group_id);
-    if (in_group >= TASK_RULES_PER_GROUP_MAX) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    /* 新组会占掉一个需求栏位置。满了先看看有没有办完的老需求能走 */
-    if (in_group == 0 && task_group_count() >= TASK_GROUP_MAX) {
-        reclaim_group();
-        if (task_group_count() >= TASK_GROUP_MAX) {
-            return ESP_ERR_NO_MEM;
+    /* 这条需求在队列里的位置。没有 = 新需求，要占一个队列格子 */
+    int idx = queue_find(req->group_id);
+    if (idx < 0) {
+        /* 队列满了先看看有没有办完的老需求能走 */
+        if (s_queue_count >= TASK_GROUP_MAX) {
+            reclaim_group();
+            if (s_queue_count >= TASK_GROUP_MAX) {
+                return ESP_ERR_NO_MEM;
+            }
         }
+        task_card_t card;
+        memset(&card, 0, sizeof(card));
+        card.group_id = req->group_id;
+        copy_text(card.title, sizeof(card.title), req->title);
+        copy_text(card.source, sizeof(card.source), req->source);
+        esp_err_t err = task_queue_push(&card);
+        if (err != ESP_OK) {
+            return err;
+        }
+        idx = 0; /* 新任务插在队头 —— 就是它 */
+    } else if (s_queue[idx].task_count >= TASK_RULES_PER_GROUP_MAX) {
+        return ESP_ERR_NO_MEM; /* 一条需求最多 3 条规则 */
     }
 
     if (s_count >= TASK_MAX) {
         reclaim();
         if (s_count >= TASK_MAX) {
+            /* 规则表也满了。刚才给新需求占的队列格子还没挂上规则，还回去 */
+            if (s_queue[idx].task_count == 0) {
+                queue_remove_at(idx);
+            }
             return ESP_ERR_NO_MEM; /* 表满且没有可回收的已完成任务 */
         }
     }
@@ -711,6 +785,11 @@ esp_err_t task_add(task_req_t *req, uint32_t *out_id)
     task_t *slot = &s_tasks[s_count];
     fill_task(slot, req, now);
     s_count++;
+
+    /* 把新规则挂到卡片上 */
+    if (s_queue[idx].task_count < TASK_RULES_PER_GROUP_MAX) {
+        s_queue[idx].task_ids[s_queue[idx].task_count++] = slot->id;
+    }
 
     task_store_save(slot);
     if (out_id != NULL) {
@@ -725,10 +804,18 @@ esp_err_t task_delete(uint32_t id)
         if (s_tasks[i].id != id) {
             continue;
         }
+        uint32_t gid = s_tasks[i].group_id;
         memmove(&s_tasks[i], &s_tasks[i + 1],
                 (size_t)(s_count - i - 1) * sizeof(task_t));
         s_count--;
         task_store_remove(id);
+        /* 这条需求底下没规则了 → 卡片也撤掉（任务栏少一张卡） */
+        if (group_rule_count(gid) == 0) {
+            int idx = queue_find(gid);
+            if (idx >= 0) {
+                queue_remove_at(idx);
+            }
+        }
         return ESP_OK;
     }
     return ESP_ERR_NOT_FOUND;
@@ -765,26 +852,17 @@ uint32_t task_group_alloc(void)
 }
 
 /**
- * @brief 表里一共几个组。
- *
- * 按组首次出现的顺序数，不重复。
+ * @brief 队列里一共几张卡片（= 任务栏里有几条需求）。
  */
 int task_group_count(void)
 {
-    uint32_t ids[TASK_MAX];
-    return collect_groups(ids, TASK_MAX);
+    return s_queue_count;
 }
 
 int task_group_seq_of(uint32_t group_id)
 {
-    uint32_t ids[TASK_MAX];
-    int n = collect_groups(ids, TASK_MAX);
-    for (int i = 0; i < n; i++) {
-        if (ids[i] == group_id) {
-            return i + 1;
-        }
-    }
-    return 0;
+    int idx = queue_find(group_id);
+    return (idx < 0) ? 0 : idx + 1;
 }
 
 esp_err_t task_group_id_at(int seq, uint32_t *out_gid)
@@ -792,12 +870,10 @@ esp_err_t task_group_id_at(int seq, uint32_t *out_gid)
     if (out_gid == NULL || seq < 1) {
         return ESP_ERR_INVALID_ARG;
     }
-    uint32_t ids[TASK_MAX];
-    int n = collect_groups(ids, TASK_MAX);
-    if (seq > n) {
+    if (seq > s_queue_count) {
         return ESP_ERR_NOT_FOUND;
     }
-    *out_gid = ids[seq - 1];
+    *out_gid = s_queue[seq - 1].group_id;
     return ESP_OK;
 }
 
@@ -806,31 +882,28 @@ esp_err_t task_group_at(int index, task_group_t *out)
     if (out == NULL || index < 0) {
         return ESP_ERR_INVALID_ARG;
     }
-    /* 上限给 TASK_MAX —— 组数可能超过 TASK_GROUP_MAX（老数据迁移时
-       每条任务自成一组），收窄了会让多出来的组既不显示也删不掉 */
-    uint32_t ids[TASK_MAX];
-    int n = collect_groups(ids, TASK_MAX);
-    if (index >= n) {
+    if (index >= s_queue_count) {
         return ESP_ERR_NOT_FOUND;
     }
-    uint32_t gid = ids[index];
+    const task_card_t *card = &s_queue[index];
 
     memset(out, 0, sizeof(*out));
-    out->group_id = gid;
+    out->group_id = card->group_id;
+    out->task_count = card->task_count;
+    memcpy(out->task_ids, card->task_ids, sizeof(out->task_ids));
+    memcpy(out->title, card->title, sizeof(out->title));
+    memcpy(out->source, card->source, sizeof(out->source));
 
-    for (int i = 0; i < s_count; i++) {
-        if (s_tasks[i].group_id != gid) {
-            continue;
-        }
-        if (out->task_count < TASK_RULES_PER_GROUP_MAX) {
-            out->task_ids[out->task_count++] = s_tasks[i].id;
-        }
-        out->type_mask |= (uint8_t)(1u << s_tasks[i].type);
-        out->state_mask |= (uint8_t)(1u << s_tasks[i].state);
-        /* 标题和来源取组内第一条 —— 那一���是模型最先写下的，通常就是需求本身 */
-        if (out->title[0] == '\0') {
-            copy_text(out->title, sizeof(out->title), s_tasks[i].title);
-            copy_text(out->source, sizeof(out->source), s_tasks[i].source);
+    /* 类型和状态**现算**：规则被暂停了，卡片就该显示「已暂停」，
+       卡片里不存这两样，免得两处对不上。 */
+    for (int i = 0; i < card->task_count; i++) {
+        for (int j = 0; j < s_count; j++) {
+            if (s_tasks[j].id != card->task_ids[i]) {
+                continue;
+            }
+            out->type_mask |= (uint8_t)(1u << s_tasks[j].type);
+            out->state_mask |= (uint8_t)(1u << s_tasks[j].state);
+            break;
         }
     }
     return ESP_OK;
@@ -838,20 +911,21 @@ esp_err_t task_group_at(int index, task_group_t *out)
 
 esp_err_t task_delete_group(uint32_t group_id)
 {
-    bool found = false;
-    for (int i = 0; i < s_count;) {
-        if (s_tasks[i].group_id == group_id) {
-            uint32_t dead = s_tasks[i].id;
-            memmove(&s_tasks[i], &s_tasks[i + 1],
-                    (size_t)(s_count - i - 1) * sizeof(task_t));
-            s_count--;
-            task_store_remove(dead);
-            found = true;
-            continue; /* 删完不前进，接着看同一条 */
-        }
-        i++;
+    int idx = queue_find(group_id);
+    if (idx < 0) {
+        return ESP_ERR_NOT_FOUND;
     }
-    return found ? ESP_OK : ESP_ERR_NOT_FOUND;
+    /* 先把卡片摘下来，再删它挂着的规则 —— 反过来的话，
+       task_delete() 里「组空了就把卡片抽掉」会跟这里重复动作。 */
+    uint32_t ids[TASK_RULES_PER_GROUP_MAX];
+    int n = s_queue[idx].task_count;
+    memcpy(ids, s_queue[idx].task_ids, sizeof(ids));
+    queue_remove_at(idx);
+
+    for (int i = 0; i < n; i++) {
+        task_delete(ids[i]);
+    }
+    return ESP_OK;
 }
 
 /**
@@ -864,7 +938,7 @@ esp_err_t task_delete_group(uint32_t group_id)
  */
 void task_clear_all(int *out_groups, int *out_rules)
 {
-    int groups = task_group_count();
+    int groups = s_queue_count;
     int rules = s_count;
 
     for (int i = s_count - 1; i >= 0; i--) {
@@ -874,6 +948,8 @@ void task_clear_all(int *out_groups, int *out_rules)
         s_count--;
         task_store_remove(dead);
     }
+    s_queue_count = 0;
+    memset(s_queue, 0, sizeof(s_queue));
 
     /* 组号不复用（s_next_group 不动）—— 复用会让日志里的组号对不上 */
     if (out_groups != NULL) {
@@ -884,26 +960,33 @@ void task_clear_all(int *out_groups, int *out_rules)
     }
 }
 
-esp_err_t task_set_group_paused(uint32_t group_id, bool paused){
-    bool found = false;
-    for (int i = 0; i < s_count; i++) {
-        if (s_tasks[i].group_id != group_id) {
-            continue;
-        }
-        /* 流程任务跑到一半不能暂停 —— 它正站在某一步的中间 */
-        if (s_tasks[i].state == TASK_ST_RUNNING) {
-            return ESP_ERR_INVALID_STATE;
-        }
-        s_tasks[i].state = paused ? TASK_ST_PAUSED : TASK_ST_PENDING;
-        /* 同 task_set_paused()：恢复时重新武装条件任务 */
-        if (!paused) {
-            s_tasks[i].cond_since = 0;
-            s_tasks[i].cond_fired = 0;
-        }
-        task_commit(s_tasks[i].id);
-        found = true;
+esp_err_t task_set_group_paused(uint32_t group_id, bool paused)
+{
+    int idx = queue_find(group_id);
+    if (idx < 0) {
+        return ESP_ERR_NOT_FOUND;
     }
-    return found ? ESP_OK : ESP_ERR_NOT_FOUND;
+    for (int i = 0; i < s_queue[idx].task_count; i++) {
+        uint32_t rid = s_queue[idx].task_ids[i];
+        for (int j = 0; j < s_count; j++) {
+            if (s_tasks[j].id != rid) {
+                continue;
+            }
+            /* 流程任务跑到一半不能暂停 —— 它正站在某一步的中间 */
+            if (s_tasks[j].state == TASK_ST_RUNNING) {
+                return ESP_ERR_INVALID_STATE;
+            }
+            s_tasks[j].state = paused ? TASK_ST_PAUSED : TASK_ST_PENDING;
+            /* 同 task_set_paused()：恢复时重新武装条件任务 */
+            if (!paused) {
+                s_tasks[j].cond_since = 0;
+                s_tasks[j].cond_fired = 0;
+            }
+            task_commit(rid);
+            break;
+        }
+    }
+    return ESP_OK;
 }
 
 void task_commit(uint32_t id)
@@ -931,43 +1014,64 @@ task_t *task_table(int *max)
  * 超过任务栏能装的条数。多出来的那些用户在任务栏里看不到、也删不掉，
  * 只能扔掉最旧的。
  */
+/**
+ * @brief 表里一共几个需求组（按首次出现的顺序）。
+ *
+ * 只在「迁移老数据」时用 —— 正常运行时组就是队列，不用扫表。
+ */
+static int count_groups_in_table(void)
+{
+    int n = 0;
+    for (int i = 0; i < s_count; i++) {
+        bool seen = false;
+        for (int j = 0; j < i; j++) {
+            if (s_tasks[j].group_id == s_tasks[i].group_id) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            n++;
+        }
+    }
+    return n;
+}
+
 static void drop_overflow_groups(void)
 {
-    uint32_t ids[TASK_MAX];
-    int64_t newest[TASK_MAX];
-    int n = collect_groups(ids, TASK_MAX);
+    int n = count_groups_in_table();
     if (n <= TASK_GROUP_MAX) {
         return;
     }
 
-    /* 每个组里最新的创建时刻 —— 用它判断谁更老 */
-    for (int i = 0; i < n; i++) {
-        newest[i] = 0;
-        for (int j = 0; j < s_count; j++) {
-            if (s_tasks[j].group_id == ids[i] && s_tasks[j].created_at > newest[i]) {
-                newest[i] = s_tasks[j].created_at;
-            }
-        }
-    }
-
-    /* 反复删掉「最旧且还没处理」的组，直到剩下 TASK_GROUP_MAX 个 */
+    /* 反复删掉「最旧」的那一组（连它的规则），直到剩下 TASK_GROUP_MAX 个 */
     for (int k = n - TASK_GROUP_MAX; k > 0; k--) {
-        int oldest = -1;
-        for (int i = 0; i < n; i++) {
-            if (ids[i] == 0) {
-                continue; /* 已删 */
+        uint32_t oldest_gid = 0;
+        int64_t oldest = 0;
+        bool found = false;
+        for (int i = 0; i < s_count; i++) {
+            /* 只看每组的第一条 —— 同一个组挑一条就够了 */
+            bool seen = false;
+            for (int j = 0; j < i; j++) {
+                if (s_tasks[j].group_id == s_tasks[i].group_id) {
+                    seen = true;
+                    break;
+                }
             }
-            if (oldest < 0 || newest[i] < newest[oldest]) {
-                oldest = i;
+            if (seen) {
+                continue;
+            }
+            if (!found || s_tasks[i].created_at < oldest) {
+                oldest = s_tasks[i].created_at;
+                oldest_gid = s_tasks[i].group_id;
+                found = true;
             }
         }
-        if (oldest < 0) {
+        if (!found) {
             break;
         }
-        uint32_t gid = ids[oldest];
-        ids[oldest] = 0; /* 组号 0 不合法，拿它当「已处理」标记 */
         for (int j = 0; j < s_count;) {
-            if (s_tasks[j].group_id == gid) {
+            if (s_tasks[j].group_id == oldest_gid) {
                 uint32_t dead = s_tasks[j].id;
                 memmove(&s_tasks[j], &s_tasks[j + 1],
                         (size_t)(s_count - j - 1) * sizeof(task_t));
@@ -976,6 +1080,38 @@ static void drop_overflow_groups(void)
                 continue;
             }
             j++;
+        }
+    }
+}
+
+/**
+ * @brief 从规则表重建任务栏队列（老数据迁移用）。
+ *
+ * 老版本 NVS 里只有规则、没有队列记录 —— 开机时按 group_id 把规则归堆。
+ *
+ * 规则表按编号升序（编号单调递增 = 创建顺序），而**新任务排在队列最前面**，
+ * 所以这里正着扫、每遇到一个新组就插到队头 —— 扫到最后，
+ * 队列里就是「最新的需求在最前面」，跟重启前一样。
+ */
+static void rebuild_queue_from_rules(void)
+{
+    s_queue_count = 0;
+    for (int i = 0; i < s_count; i++) {
+        int idx = queue_find(s_tasks[i].group_id);
+        if (idx < 0) {
+            if (s_queue_count >= TASK_GROUP_MAX) {
+                break; /* 装不下了 —— 超量的老需求在 drop_overflow_groups 里已经丢掉了 */
+            }
+            task_card_t card;
+            memset(&card, 0, sizeof(card));
+            card.group_id = s_tasks[i].group_id;
+            copy_text(card.title, sizeof(card.title), s_tasks[i].title);
+            copy_text(card.source, sizeof(card.source), s_tasks[i].source);
+            task_queue_push(&card);
+            idx = 0; /* 插到队头的就是它 */
+        }
+        if (s_queue[idx].task_count < TASK_RULES_PER_GROUP_MAX) {
+            s_queue[idx].task_ids[s_queue[idx].task_count++] = s_tasks[i].id;
         }
     }
 }
@@ -1028,6 +1164,8 @@ void task_loaded(int count)
     }
     sort_by_id();
     drop_overflow_groups();
+    /* 规则归堆 → 任务栏队列（老数据迁移：NVS 里只有规则，没有队列记录） */
+    rebuild_queue_from_rules();
 
     /* 清掉「已完成」的僵尸记录 —— 一次性任务做完当场就删了，表里不该再有
        已完成的老数据（老版本固件留下的）。留着只是占任务栏的位置。 */

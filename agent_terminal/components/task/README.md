@@ -42,6 +42,36 @@ int      task_group_count(void);
 esp_err_t task_group_at(int index, task_group_t *out);
 ```
 
+### 任务栏就是一个队列
+
+**队列里有 `TASK_GROUP_MAX`（5）张卡片，队列本身就是任务栏。**
+
+| 队列操作 | 什么时候发生 |
+|---|---|
+| **插到队头（第 1 号）** | 新建一条需求 —— **最新的排在最前面**，像聊天里新消息置顶 |
+| **抽掉一张，后面的往前挪一格** | 删掉一条需求（任务栏的编号因此重排） |
+| **整个倒空** | `task_clear_all()`（用户说「把任务都删了」） |
+| **塞不进去就拒绝** | 队列满了（`CONFIG_TASK_GROUP_MAX`）—— 不悄悄挤掉老的 |
+
+底层是**两张表**：
+
+- **卡片表**（`task_card_t s_queue[5]`）：记「这个需求挂哪几条规则、标题、来源」。
+- **规则表**（`task_t s_tasks[15]`）：记规则本身（什么时候做、做什么）。
+
+卡片只存**结构**，类型和状态**现算现取**（规则被暂停了，卡片就显示「已暂停」，
+不存两份免得对不上）。
+
+```c
+int      task_queue_count(void);
+esp_err_t task_queue_at(int index, task_card_t *out);
+esp_err_t task_queue_push(const task_card_t *card);  /* 队尾进；满了返回 NO_MEM */
+esp_err_t task_queue_remove(int index);              /* 抽掉一张，后面的往前挪 */
+uint32_t task_queue_group_id(int index);
+```
+
+**两张表要一起动**：规则删光了，卡片也得撤（否则用户在任务栏里看得见、
+却删不掉）。`task_delete()` 负责这件事 —— 删完规则发现组空了就把卡片抽掉。
+
 **组标题取组内第一条任务的标题** —— 模型给同一句话建的几条任务起同一个名字，
 卡片上就显示那个名字。
 
@@ -64,7 +94,7 @@ esp_err_t task_group_at(int index, task_group_t *out);
 
 1. 从任务表删掉（连带 NVS 里的记录一起删）
 2. 往会话里通知一句「已完成，已从任务栏移除」
-3. 需求组里的规则全删光 → 卡片随之消失（组本来就是从表里派生的）
+3. 需求组里的规则全删光 → 卡片随之消失（卡片表和规则表一起清）
 
 **位置是这么腾出来的**：任务栏满了的时候，本来会拒绝新建。现在一次性任务
 做完就自己走了，位置自然空出来。
@@ -96,7 +126,8 @@ esp_err_t task_group_at(int index, task_group_t *out);
 
 ### 对外的编号：任务栏里的位置序号
 
-**用户和模型看到的编号都是 1~5 的位置序号** —— 任务栏从上往下第几张卡片。
+**用户和模型看到的编号都是 1~5 的位置序号** —— 任务栏从上往下第几张卡片，
+也就是**队列里的第几张**（`task_queue_at(index)`，index 从 0 起）。
 
 内部另有一个自增的**组号**（流水号，删了不复用），只当存储标识用，不对外露。
 两套编号之间隔着转换层：
@@ -164,6 +195,11 @@ uint32_t task_group_alloc(void);
 esp_err_t task_delete_group(uint32_t group_id);
 esp_err_t task_set_group_paused(uint32_t group_id, bool paused);
 void task_clear_all(int *out_groups, int *out_rules); /* 清空整个任务栏 */
+int      task_queue_count(void);
+esp_err_t task_queue_at(int index, task_card_t *out);
+esp_err_t task_queue_push(const task_card_t *card);
+esp_err_t task_queue_remove(int index);
+uint32_t task_queue_group_id(int index);
 int      task_group_count(void);
 int      task_group_seq_of(uint32_t group_id);
 esp_err_t task_group_id_at(int seq, uint32_t *out_gid);
@@ -220,6 +256,15 @@ void task_set_now_cb(task_now_cb_t cb);          /* 注入墙钟（net 层校时
 
 - **头文件叫 `taskmgr.h` 不叫 `task.h`** —— `task.h` 会和 FreeRTOS 的
   `freertos/task.h` 撞车。
+- **★ 队列没有单独存盘，重启时从规则表重建**（`rebuild_queue_from_rules()`）。
+  这么做的前提是：**新任务插在队头，而规则表按编号升序（编号 = 创建顺序）**。
+  所以重建时**正着扫规则表、每遇到一个新组就插到队头** ——
+  扫到最后，「最新的需求」自然排在最前面，跟重启前一样。
+  删任务不会改变剩下需求的相对先后（删的是整张卡，不是插队），
+  所以重建出来的队列和重启前一模一样 —— 不用为队列多花一份存储，
+  也不会出现「卡片表和规则表对不上」这种烂摊子。
+  ⚠️ 要是以后允许「把某张卡挪到别的位置」这种操作，就**不能**再靠重建了，
+  那时候得给队列单独存一份。
 - **`task_check()` 的参数不是 `const`** —— 背光亮度的钳制结果要**就地写回**，
   这样调用方存下来的就是钳过的值，不会出现「判定时钳了、存的是原值」。
 - **标题/来源的长度按字节算，中文一个字 3 字节**。原来 24 字节只放得下 8 个汉字，

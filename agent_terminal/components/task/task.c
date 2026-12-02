@@ -479,7 +479,16 @@ static void describe_flow(const task_t *t, char *buf, size_t len)
                      (double)s->cond_temp);
         }
         if (s->wait_sec > 0) {
-            snprintf(wait, sizeof(wait), "（先等%d秒）", (int)s->wait_sec);
+            /* 秒换算成分钟更好读（300 秒 → 5 分钟） */
+            int m = s->wait_sec / 60;
+            int sec = s->wait_sec % 60;
+            if (m > 0 && sec == 0) {
+                snprintf(wait, sizeof(wait), "（先等 %d 分钟）", m);
+            } else if (m > 0) {
+                snprintf(wait, sizeof(wait), "（先等 %d 分 %d 秒）", m, sec);
+            } else {
+                snprintf(wait, sizeof(wait), "（先等 %d 秒）", sec);
+            }
         }
         n = snprintf(buf + o, len - o, "%s%s%s%s", (i > 0) ? " → " : "", cond, act, wait);
         if (n < 0 || o + (size_t)n >= len) {
@@ -553,6 +562,273 @@ bool task_is_once(const task_t *t)
         return false;
     }
 }
+
+/* ---------------------------------------------------------------- 人话版 */
+
+/**
+ * @brief 「什么时候做」—— 给人看的说法。
+ *
+ * 跟 `describe_when()` 的区别：一次性定时任务说「30分钟后」而不是
+ * 干巴巴的「只做一次」 —— 用户看到的是「还有多久」。
+ */
+static void describe_when_user(const task_t *t, char *buf, size_t len)
+{
+    if (t->type == TASK_TYPE_TIMER && t->period_sec <= 0) {
+        int64_t now = task_now();
+        if (now >= 0 && t->due_at > now) {
+            int64_t mins = (t->due_at - now + 59) / 60;
+            if (mins < 1) {
+                mins = 1;
+            }
+            snprintf(buf, len, "%d分钟后", (int)mins);
+            return;
+        }
+    }
+    describe_when(t, buf, len);
+}
+
+/**
+ * @brief 流程的每一步，一行一步（给人看的）。
+ *
+ * `describe_flow()` 把所有步骤串成一行（「继电器1通电 → 继电器1断开 → …」），
+ * 用户扫一眼看不出第几步做什么。这里一行一步，网页上渲染出来就是编号列表。
+ */
+static void describe_flow_steps(const task_t *t, char *out, size_t len)
+{
+    if (out == NULL || len == 0) {
+        return;
+    }
+    out[0] = '\0';
+    size_t o = 0;
+
+    for (int i = 0; i < t->step_count && o < len; i++) {
+        const task_step_t *s = &t->steps[i];
+        char act[40];
+        char cond[48] = "";
+        char wait[40] = "";
+
+        describe_action(&s->act, act, sizeof(act));
+        if (s->has_cond) {
+            snprintf(cond, sizeof(cond), "温度%s%.0f℃时，",
+                     s->cond_above ? "高于" : "低于", (double)s->cond_temp);
+        }
+        if (s->wait_sec > 0) {
+            /* 秒换成分钟更好读（300 秒 → 5 分钟） */
+            int m = s->wait_sec / 60;
+            int sec = s->wait_sec % 60;
+            if (m > 0 && sec == 0) {
+                snprintf(wait, sizeof(wait), "（先等 %d 分钟）", m);
+            } else if (m > 0) {
+                snprintf(wait, sizeof(wait), "（先等 %d 分 %d 秒）", m, sec);
+            } else {
+                snprintf(wait, sizeof(wait), "（先等 %d 秒）", sec);
+            }
+        }
+
+        /* 缩进 3 空格：markdown 里这是上面那个列表项的续行，
+           渲染出来不会变成另一个列表 */
+        int n = snprintf(out + o, len - o, "   %d. %s%s%s", i + 1, cond, act, wait);
+        if (n < 0 || o + (size_t)n + 2 > len) {
+            break;
+        }
+        o += (size_t)n;
+        out[o++] = '\n';
+        out[o] = '\0';
+    }
+}
+
+/**
+ * @brief 一条需求说成人话（给人看的）。
+ *
+ * 格式（网页和会话里直接能用，markdown 列表渲染得整整齐齐）：
+ * ```
+ * 「今晚11点关闭继电器」（定时 · 待执行）
+ *    每天一次 → 到点把两路继电器全部断开
+ * ```
+ * 流程任务会列出每一步。
+ *
+ * @param index 需求在队列里的位置（0 起）
+ * @param out   输出
+ * @param len   缓冲长度
+ */
+/**
+ * @brief 一张卡片的各个部分 —— 拼给人看的文字时用。
+ *
+ * 拆成部件而不是拼成一整串再拆回来：
+ * 「」这种引号是**多字节**的，`strchr` 按单字节找不到，拆回来必然乱码。
+ */
+typedef struct {
+    char title[TASK_TITLE_MAX];  /**< 需求名 */
+    char types[32];              /**< 类型（组里混着几种就都写：「定时+条件」） */
+    const char *state;           /**< 状态（现算，规则暂停了就是「已暂停」） */
+    char body[320];              /**< 下面做什么（每条规则一行 / 流程一步步） */
+    char line[320];              /**< 紧凑单行：「什么时候 · 做什么」 */
+    bool is_flow;                /**< 是不是流程任务（流程要一步一步列） */
+} card_parts_t;
+
+/**
+ * @brief 把一张卡片拆成部件。
+ */
+static void card_parts(int index, card_parts_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (index < 0 || index >= s_queue_count) {
+        return;
+    }
+    const task_card_t *card = &s_queue[index];
+
+    /* 类型和状态现算 —— 卡片里不存，免得两处对不上 */
+    uint8_t type_mask = 0;
+    uint8_t state_mask = 0;
+    for (int i = 0; i < card->task_count; i++) {
+        for (int j = 0; j < s_count; j++) {
+            if (s_tasks[j].id != card->task_ids[i]) {
+                continue;
+            }
+            type_mask |= (uint8_t)(1u << s_tasks[j].type);
+            state_mask |= (uint8_t)(1u << s_tasks[j].state);
+            break;
+        }
+    }
+    for (int ty = 0; ty < TASK_TYPE_COUNT; ty++) {
+        if (!(type_mask & (1u << ty))) {
+            continue;
+        }
+        if (out->types[0] != '\0') {
+            strncat(out->types, "+", sizeof(out->types) - strlen(out->types) - 1);
+        }
+        strncat(out->types, task_type_name((uint8_t)ty),
+                sizeof(out->types) - strlen(out->types) - 1);
+    }
+    out->state = "待执行";
+    if (state_mask & (1u << TASK_ST_RUNNING)) {
+        out->state = "运行中";
+    } else if ((state_mask & (1u << TASK_ST_PENDING)) == 0) {
+        out->state = (state_mask & (1u << TASK_ST_PAUSED)) ? "已暂停" : "已完成";
+    }
+
+    copy_text(out->title, sizeof(out->title), card->title);
+
+    /* 下面做什么：每条规则一行；流程任务按步骤一行一行 */
+    size_t o = 0;
+    /* 紧凑单行：所有规则用「 · 」串起来 */
+    size_t lo = 0;
+    for (int i = 0; i < card->task_count && o < sizeof(out->body); i++) {
+        for (int j = 0; j < s_count; j++) {
+            if (s_tasks[j].id != card->task_ids[i]) {
+                continue;
+            }
+            const task_t *t = &s_tasks[j];
+            int n;
+            if (t->type == TASK_TYPE_FLOW) {
+                out->is_flow = true;
+                char steps[256];
+                describe_flow_steps(t, steps, sizeof(steps));
+                n = snprintf(out->body + o, sizeof(out->body) - o, "共 %d 步：\n%s",
+                             (int)t->step_count, steps);
+                /* 单行版：步骤用 → 串起来（describe_flow 已经带了「共N步：」） */
+                char flat[256];
+                describe_flow(t, flat, sizeof(flat));
+                n = snprintf(out->line + lo, sizeof(out->line) - lo, "%s", flat);
+            } else {
+                char act[40];
+                char when[48];
+                describe_action(&t->action, act, sizeof(act));
+                describe_when_user(t, when, sizeof(when));
+                n = snprintf(out->body + o, sizeof(out->body) - o, "   %s → %s", when, act);
+                n = snprintf(out->line + lo, sizeof(out->line) - lo, "%s · %s", when, act);
+            }
+            if (n < 0 || o + (size_t)n + 2 > sizeof(out->body)) {
+                return;
+            }
+            o += (size_t)n;
+            if (lo + (size_t)n + 2 > sizeof(out->line)) {
+                break;
+            }
+            lo += (size_t)n;
+            break;
+        }
+    }
+}
+
+/**
+ * @brief 一条需求说成人话（给用户看）。
+ *
+ * ```
+ * 「今晚11点关闭继电器」（定时 · 待执行）
+ *    每天一次 → 到点把两路继电器全部断开
+ * ```
+ * 流程任务会一步一步列出来。
+ *
+ * @param index 需求在队列里的位置（0 起）
+ * @param out   输出
+ * @param len   缓冲长度
+ */
+void task_describe_user_one(int index, char *out, size_t len)
+{
+    if (out == NULL || len == 0) {
+        return;
+    }
+    out[0] = '\0';
+    card_parts_t p;
+    card_parts(index, &p);
+    if (p.title[0] == '\0') {
+        return;
+    }
+    if (p.is_flow) {
+        /* 流程任务：一步一步列出来 */
+        snprintf(out, len, "「%s」（%s · %s）%s", p.title, p.types, p.state, p.body);
+    } else {
+        snprintf(out, len, "「%s」（%s · %s）· %s", p.title, p.types, p.state, p.line);
+    }
+}
+
+/**
+ * @brief 整个任务栏说成人话（给用户看的清单）。
+ *
+ * ```
+ * 1. **今晚11点关闭继电器**（定时 · 待执行）
+ *    每天一次 → 到点把两路继电器全部断开
+ * 2. **喝水提醒**（定时 · 待执行）
+ *    30分钟后 → 只提醒你
+ * ```
+ *
+ * @param out 输出
+ * @param len 缓冲长度
+ * @return 任务条数
+ */
+int task_describe_user(char *out, size_t len)
+{
+    if (out == NULL || len == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    size_t o = 0;
+
+    for (int i = 0; i < s_queue_count; i++) {
+        card_parts_t p;
+        card_parts(i, &p);
+        if (p.title[0] == '\0') {
+            continue;
+        }
+        /* 紧凑单行：序号 + 标题 · 什么时候 · 做什么
+           （状态不是「待执行」时才补在后面 —— 平时不占地方，异常才显眼） */
+        int n;
+        if (strcmp(p.state, "待执行") == 0) {
+            n = snprintf(out + o, len - o, "%d. %s · %s\n", i + 1, p.title, p.line);
+        } else {
+            n = snprintf(out + o, len - o, "%d. %s · %s（%s）\n", i + 1, p.title, p.line,
+                         p.state);
+        }
+        if (n < 0 || o + (size_t)n + 2 > len) {
+            break;
+        }
+        o += (size_t)n;
+        out[o] = '\0';
+    }
+    return s_queue_count;
+}
+
 
 /**
  * @brief 把任务表写成一串文字（给模型看）。

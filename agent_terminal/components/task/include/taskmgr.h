@@ -283,6 +283,38 @@ void task_clear_all(int *out_groups, int *out_rules);
 void task_describe_one(const task_t *t, char *out, size_t len);
 
 /**
+ * @brief 整个任务栏说成人话 —— 给**用户**看的那份清单。
+ *
+ * 和 `task_describe()` 的区别：那份是给模型看的（机器味），
+ * 这份是给人看的（markdown 列表，网页上渲染出来整整齐齐）：
+ * ```
+ * 1. **今晚11点关闭继电器**（定时 · 待执行）
+ *    每天一次 → 到点把两路继电器全部断开
+ * ```
+ *
+ * @param out 输出
+ * @param len 缓冲长度
+ * @return 任务条数
+ */
+int task_describe_user(char *out, size_t len);
+
+/**
+ * @brief 一条需求说成人话（给用户看）。
+ *
+ * 流程任务会一步一步列出来：
+ * ```
+ * 「夜间通风」（流程 · 待执行）共 3 步：
+ *    1. 继电器 1 通电
+ *    2. 继电器 1 断开（先等 5 分钟）
+ * ```
+ *
+ * @param index 需求在队列里的位置（0 起）
+ * @param out   输出
+ * @param len   缓冲长度
+ */
+void task_describe_user_one(int index, char *out, size_t len);
+
+/**
  * @brief 这条任务是不是「做完即走」的一次性任务。
  *
  * 一次性任务执行完就从任务表里删掉（卡片随之消失，不占任务栏位置）；

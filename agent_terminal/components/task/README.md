@@ -124,8 +124,35 @@ uint32_t task_queue_group_id(int index);
 「每天几点」的流程走完一遍会重排到明天同一时刻（`daily_hour`/`daily_min`
 记在任务里，`period_sec = 86400`），所以它算**循环**任务，常驻任务栏。
 
-### 对外的编号：任务栏里的位置序号
+### 两套描述：给模型看的 vs 给用户看的
 
+| 函数 | 给谁看 | 样子 |
+|---|---|---|
+| `task_describe()` | 模型 | `1. 定时｜喝水提醒｜待执行` —— 机器味，字段用分隔符隔开 |
+| `task_describe_user()` | **用户** | 紧凑单行，扫一眼就知道有哪些 |
+
+```
+1. 喝水提醒 · 30分钟后 · 只提醒
+2. 夜间通风 · 共3步：继电器1通电 → 继电器1断开（先等 5 分钟）→ …
+```
+
+**给用户的那份格式由本组件定死，模型只负责照抄** —— 这样用户每次看到的
+答案都长得一样，不会一会儿一段话、一会儿一个列表。
+
+单条详情（`task_describe_user_one()`）会带上类型和状态；**流程任务一步一步列**
+（用户问「这条具体怎么做的」时用）：
+
+```
+「夜间通风」（流程 · 待执行）共 3 步：
+   1. 继电器 1 通电
+   2. 继电器 1 断开（先等 5 分钟）
+   3. 温度高于 30℃ 时，继电器 2 通电
+```
+
+状态不是「待执行」时，清单那一行会在末尾补上（如 `（已暂停）`）——
+平时不占地方，异常才显眼。
+
+### 对外的编号：任务栏里的位置序号
 **用户和模型看到的编号都是 1~5 的位置序号** —— 任务栏从上往下第几张卡片，
 也就是**队列里的第几张**（`task_queue_at(index)`，index 从 0 起）。
 
@@ -210,6 +237,8 @@ esp_err_t task_get_at(int index, task_t *out);   /* 一次只搬一条 */
 int      task_list(task_t *out, int max);
 int      task_describe(char *out, size_t len);   /* 给模型看的文字清单（按组） */
 void     task_describe_one(const task_t *t, char *out, size_t len);
+int      task_describe_user(char *out, size_t len);      /* 给用户看的清单（markdown） */
+void     task_describe_user_one(int index, char *out, size_t len); /* 给用户看的单条 */
 bool     task_is_once(const task_t *t);   /* 一次性（做完即走）还是循环 */
 const char *task_type_name(uint8_t type);
 const char *task_state_name(uint8_t state);

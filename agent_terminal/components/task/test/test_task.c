@@ -48,14 +48,12 @@ static task_req_t base_timer(void)
     return r;
 }
 
-/** 清空任务表。 */
+/** 清空任务表（规则和卡片一起清）。 */
 static void clear_all(void)
 {
-    while (task_count() > 0) {
-        task_t one;
-        task_list(&one, 1);
-        task_delete(one.id);
-    }
+    /* 用 task_clear_all() 而不是逐条 task_delete()：
+       手工塞进队列的卡片没有对应规则，逐条删规则清不掉它们。 */
+    task_clear_all(NULL, NULL);
 }
 
 /* ---------------------------------------------------------------- 定时任务 */
@@ -267,7 +265,7 @@ static void test_flow_summary(void)
     task_describe_one(&t, buf, sizeof(buf));
     CHECK(strstr(buf, "共3步") != NULL, "应该说有几步：%s", buf);
     CHECK(strstr(buf, "继电器1通电") != NULL, "第一步该说清做什么：%s", buf);
-    CHECK(strstr(buf, "300") != NULL, "等待时间该写出来：%s", buf);
+    CHECK(strstr(buf, "5 分钟") != NULL, "等待时间该写出来（换算成分钟）：%s", buf);
     CHECK(strstr(buf, "高于30") != NULL, "条件该写出来：%s", buf);
     CHECK(strstr(buf, "未知动作") == NULL, "流程不该出现「未知动作」：%s", buf);
 }
@@ -841,6 +839,68 @@ static void test_queue(void)
     clear_all();
 }
 
+/**
+ * 人话版清单：给用户看的格式。
+ *
+ * 这是「用户在会话里一眼扫出答案」的地基 —— 格式由设备端定死，
+ * 模型照抄就不会飘。
+ */
+static void test_describe_user(void)
+{
+    printf("人话版清单：给用户看的格式\n");
+    clear_all();
+
+    uint32_t g1 = task_group_alloc();
+    task_req_t r = base_timer();
+    r.group_id = g1;
+    snprintf(r.title, sizeof(r.title), "喝水提醒");
+    r.delay_minutes = 30;
+    CHECK(task_add(&r, NULL) == ESP_OK, "应该能建");
+
+    char buf[512];
+    int n = task_describe_user(buf, sizeof(buf));
+    CHECK(n == 1, "应该有 1 条任务，实际 %d", n);
+    /* 紧凑单行：序号 + 标题 · 什么时候 · 做什么 */
+    CHECK(strstr(buf, "1. 喝水提醒 · ") != NULL, "清单格式不对：%s", buf);
+    CHECK(strstr(buf, "30分钟后") != NULL, "应该说还有多久：%s", buf);
+    CHECK(strstr(buf, "继电器") != NULL, "应该带做什么：%s", buf);
+    CHECK(strstr(buf, "**") == NULL, "紧凑单行不要加粗：%s", buf);
+
+    /* 单条详情 */
+    char one[384];
+    task_describe_user_one(0, one, sizeof(one));
+    CHECK(strstr(one, "「喝水提醒」") != NULL, "单条标题不对：%s", one);
+    CHECK(strstr(one, "继电器") != NULL, "单条应该带动作：%s", one);
+
+    /* 流程任务要一步一步列出来 */
+    uint32_t g2 = task_group_alloc();
+    task_req_t f;
+    memset(&f, 0, sizeof(f));
+    f.type = TASK_TYPE_FLOW;
+    f.group_id = g2;
+    snprintf(f.title, sizeof(f.title), "夜间通风");
+    f.daily_hour = -1;
+    f.daily_min = -1;
+    f.step_count = 2;
+    f.steps[0].act.act = TASK_ACT_RELAY;
+    f.steps[0].act.relay_ch = 1;
+    f.steps[0].act.relay_on = true;
+    f.steps[1].act.act = TASK_ACT_RELAY;
+    f.steps[1].act.relay_ch = 1;
+    f.steps[1].act.relay_on = false;
+    f.steps[1].wait_sec = 300;
+    CHECK(task_add(&f, NULL) == ESP_OK, "流程应该能建");
+
+    /* 新任务插在队头 —— 刚建的流程任务是第 0 个 */
+    task_describe_user_one(0, one, sizeof(one));
+    CHECK(strstr(one, "共 2 步") != NULL, "应该说明几步：%s", one);
+    CHECK(strstr(one, "1. ") != NULL, "应该列出第 1 步：%s", one);
+    CHECK(strstr(one, "2. ") != NULL, "应该列出第 2 步：%s", one);
+    CHECK(strstr(one, "5 分钟") != NULL, "等待时间应该换算成分钟：%s", one);
+
+    clear_all();
+}
+
 int main(void)
 {
     task_set_now_cb(fake_now);
@@ -867,6 +927,7 @@ int main(void)
     test_group_seq();
     test_clear_all();
     test_queue();
+    test_describe_user();
 
     if (g_failures == 0) {
         printf("\n全部通过\n");

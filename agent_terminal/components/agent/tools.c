@@ -116,13 +116,6 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
             "\"above\":{\"type\":\"boolean\"}},\"required\":[\"act\"]}}},"
             "\"required\":[\"title\",\"steps\"]}",
     },
-    [TOOL_LIST_TASKS] = {
-        .name = "list_tasks",
-        .description =
-            "列出设备当前记着的所有任务，按任务栏里的序号编号。"
-            "用户问「我有哪些定时任务」时调用。",
-        .parameters = "{\"type\":\"object\",\"properties\":{}}",
-    },
     [TOOL_DELETE_TASK] = {
         .name = "delete_task",
         .description =
@@ -680,9 +673,6 @@ void tool_check(const char *name, const char *args_json, tool_check_t *out)
         }
         break;
     }
-    case TOOL_LIST_TASKS:
-        out->accepted = true;
-        break;
     case TOOL_CLEAR_TASKS:
         /* 不需要参数 */
         out->accepted = true;

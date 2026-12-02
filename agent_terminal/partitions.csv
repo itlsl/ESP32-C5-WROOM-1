@@ -1,9 +1,21 @@
 # ESP-IDF Partition Table
 # Name,   Type, SubType, Offset,   Size,     Flags
 #
-# 4MB Flash 全量利用：nvs 24KB + phy_init 4KB + app ~1.9MB + storage ~2.1MB
-# 0x1F0000 + 0x210000 = 0x400000 = 4MB
-nvs,      data, nvs,     0x9000,   0x6000,
-phy_init, data, phy,     0xf000,   0x1000,
-factory,  app,  factory, 0x10000,  0x1E0000,
-storage,  data, spiffs,  0x1F0000, 0x210000,
+# 4MB Flash 全量利用：nvs 88KB + phy_init 4KB + app 3.875MB
+# 0x9000 + 0x16000 = 0x1F000，+ 0x1000 = 0x20000，+ 0x3E0000 = 0x400000 = 4MB
+#
+# 原来这里还有两处调整（2026-12-02）：
+# ① 删掉 2MB 的 storage(spiffs) —— 全项目没有任何文件系统挂载、
+#    没有任何代码按名字找它，设备存数据（WiFi 密码、任务栏、模型 Key）
+#    全走 NVS。那 2MB 是白占的，而 app 只剩 10% 空间。
+# ② nvs 从 24KB 扩到 88KB —— 任务栏每条任务占一个 NVS 格子
+#    （JSON 最长 512 字节），15 条任务满载就吃掉 6KB 多，余量太紧。
+#    IDF 明确鼓励「要存很多东西就把 NVS 分区调大」，没有上限。
+#
+# ⚠️ nvs 必须留在 0x9000（老数据的所在地，WiFi 密码、模型 Key 都在那儿，
+#    挪走就得全部重配）。所以 phy_init 只能往后挪到 0x1F000 ——
+#    代价是原来的射频校准数据作废一次，设备会自动重新校准。
+#    app 起始也必须跟着挪到 0x20000（app 分区要 64KB 对齐）。
+nvs,      data, nvs,     0x9000,   0x16000,
+phy_init, data, phy,     0x1F000,  0x1000,
+factory,  app,  factory, 0x20000,  0x3E0000,

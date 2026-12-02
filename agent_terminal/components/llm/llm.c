@@ -750,21 +750,27 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
 
     /* open 的 write_len 就是请求体长度：它会带出正确的 Content-Length 头。
        请求体要自己 write 出去 —— fetch_headers 只读响应头，不会替我们发体。 */
+    int64_t t_open = esp_timer_get_time();
     if (esp_http_client_open(client, (int)body_len) != ESP_OK) {
         ret = ESP_FAIL;
         set_err(err_msg, err_len, "连不上模型服务（检查设备能不能上外网）");
         goto out;
     }
+    /* 打点：连接 + TLS 握手花了多久（回答慢的时候，握手是大头还是模型是大头，
+       一看这个数就知道） */
+    ESP_LOGI(TAG, "连接+TLS握手 %lld ms", (long long)((esp_timer_get_time() - t_open) / 1000));
     if (esp_http_client_write(client, body, (int)body_len) != (int)body_len) {
         ret = ESP_FAIL;
         set_err(err_msg, err_len, "请求体没发完");
         goto out;
     }
+    int64_t t_head = esp_timer_get_time();
     if (esp_http_client_fetch_headers(client) < 0) {
         ret = ESP_FAIL;
         set_err(err_msg, err_len, "模型服务没回话");
         goto out;
     }
+    ESP_LOGI(TAG, "等模型首个响应头 %lld ms", (long long)((esp_timer_get_time() - t_head) / 1000));
 
     int status = esp_http_client_get_status_code(client);
     if (status != 200) {

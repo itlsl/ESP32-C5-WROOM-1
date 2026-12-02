@@ -854,8 +854,37 @@ esp_err_t task_delete_group(uint32_t group_id)
     return found ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
-esp_err_t task_set_group_paused(uint32_t group_id, bool paused)
+/**
+ * @brief 清空整个任务栏。
+ *
+ * 挨个删会有「序号漂移」的坑 —— 删掉第 1 条，后面几条的编号就往前挪，
+ * 手里攥着的「第 4 号」已经指错人。所以「全删」必须是一步到位的事。
+ *
+ * 规则从后往前删：删一条后面的往前挪一位，从后往前才不会漏掉紧挨着的那条。
+ */
+void task_clear_all(int *out_groups, int *out_rules)
 {
+    int groups = task_group_count();
+    int rules = s_count;
+
+    for (int i = s_count - 1; i >= 0; i--) {
+        uint32_t dead = s_tasks[i].id;
+        memmove(&s_tasks[i], &s_tasks[i + 1],
+                (size_t)(s_count - i - 1) * sizeof(task_t));
+        s_count--;
+        task_store_remove(dead);
+    }
+
+    /* 组号不复用（s_next_group 不动）—— 复用会让日志里的组号对不上 */
+    if (out_groups != NULL) {
+        *out_groups = groups;
+    }
+    if (out_rules != NULL) {
+        *out_rules = rules;
+    }
+}
+
+esp_err_t task_set_group_paused(uint32_t group_id, bool paused){
     bool found = false;
     for (int i = 0; i < s_count; i++) {
         if (s_tasks[i].group_id != group_id) {

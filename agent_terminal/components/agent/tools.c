@@ -127,10 +127,19 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
         .name = "delete_task",
         .description =
             "删掉一条任务（整个需求，含它下面的所有分支）。"
-            "id 用 list_tasks 给的序号（任务栏里的第几号）。用户要求删除时调用。",
+            "id 用任务栏清单里的序号（第几号）。用户要求删除某一条时调用。",
         .parameters =
             "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},"
             "\"required\":[\"id\"]}",
+    },
+    [TOOL_CLEAR_TASKS] = {
+        .name = "clear_tasks",
+        .description =
+            "清空整个任务栏，把所有任务全部删掉。"
+            "用户说「把任务都删了」「全部清空」「任务栏清一下」时调用这个 —— "
+            "不要一条条调 delete_task：一次对话最多只能发 4 个工具调用，"
+            "而且删掉前面几条后后面的编号会往前挪，逐条删会删漏。",
+        .parameters = "{\"type\":\"object\",\"properties\":{}}",
     },
 };
 
@@ -465,15 +474,35 @@ static bool parse_steps(cJSON *args, task_req_t *req, char *reason, size_t len)
 static bool get_int(cJSON *obj, const char *key, int32_t *out)
 {
     cJSON *v = cJSON_GetObjectItem(obj, key);
-    if (!cJSON_IsNumber(v)) {
-        return false;
+    if (cJSON_IsNumber(v)) {
+        double d = v->valuedouble;
+        if (d != d) {
+            return false; /* NaN */
+        }
+        *out = (int32_t)d;
+        return true;
     }
-    double d = v->valuedouble;
-    if (d != d) {
-        return false; /* NaN */
+    /* 字符串也认 —— 模型经常把 id 写成 "2"（带引号）。
+       之前这里只认数字，模型一写成字符串就被判「参数不合法」，
+       用户看到的就是「删不掉」。 */
+    if (cJSON_IsString(v) && v->valuestring != NULL) {
+        char *end = NULL;
+        /* 用 strtoll 而不是 strtol：RV32 上 long 只有 32 位，
+           范围检查会变成恒假（-Werror=type-limits 直接编译失败） */
+        long long ll = strtoll(v->valuestring, &end, 10);
+        if (end == v->valuestring) {
+            return false; /* 一个数字都没解析出来 */
+        }
+        if (end != NULL && *end != '\0') {
+            return false; /* 后面还跟着别的东西 */
+        }
+        if (ll > 2147483647LL || ll < -2147483648LL) {
+            return false; /* 超出 int32 范围 */
+        }
+        *out = (int32_t)ll;
+        return true;
     }
-    *out = (int32_t)d;
-    return true;
+    return false;
 }
 
 /* ---------------------------------------------------------------- 判定 */
@@ -652,6 +681,10 @@ void tool_check(const char *name, const char *args_json, tool_check_t *out)
         break;
     }
     case TOOL_LIST_TASKS:
+        out->accepted = true;
+        break;
+    case TOOL_CLEAR_TASKS:
+        /* 不需要参数 */
         out->accepted = true;
         break;
     case TOOL_DELETE_TASK: {

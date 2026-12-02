@@ -141,6 +141,15 @@ esp_err_t task_group_id_at(int seq, uint32_t *out_gid);  /* 序号 → 组号 */
 **继电器通道 0 = 全部两路**。用户说「把继电器关了」没说是哪一路时，
 默认两路都动（`RELAY_CH_ALL`）。给了 1 或 2 就是单路，给了 3 照样拒绝。
 
+### 「全部删掉」是一步到位的事
+
+`task_clear_all()` 把整个任务栏一次倒空 —— 需求和规则全删，NVS 里的记录也删。
+
+**为什么不能挨个删**：任务栏的编号是**位置**（第几号），删掉前面几条，
+后面的编号就往前挪一位。挨个删的话，模型手里那个「第 4 号」在删到一半时
+已经指错人了 —— 表现为「删了 3 条，第 4 条报『没有第 4 号』，剩下 2 条没删掉」。
+再加上一轮对话最多只能发 4 个工具调用，5 条根本删不完。
+
 **没有墙钟就建不了定时任务**：算不出到期时刻就别建。条件任务不需要墙钟。
 
 ## 对外接口
@@ -154,6 +163,7 @@ esp_err_t task_set_paused(uint32_t id, bool paused);
 uint32_t task_group_alloc(void);
 esp_err_t task_delete_group(uint32_t group_id);
 esp_err_t task_set_group_paused(uint32_t group_id, bool paused);
+void task_clear_all(int *out_groups, int *out_rules); /* 清空整个任务栏 */
 int      task_group_count(void);
 int      task_group_seq_of(uint32_t group_id);
 esp_err_t task_group_id_at(int seq, uint32_t *out_gid);

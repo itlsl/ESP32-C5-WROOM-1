@@ -57,13 +57,20 @@ static const char *TAG = "agent";
 #define QUESTION_MAX 512
 
 /**
- * system 提示（设备状态）的字节上限。
+ * system 提示（设备状态 + 任务栏清单）的字节上限。
  *
  * ⚠️ 超出就会被 snprintf 截断，**丢的是尾部的 device_state 段** ——
  * 模型就看不到真实读数了（它会改去调 read_status 工具，绕一圈）。
  * 加 task_rules 那些字之前先量一下，别让这里变成隐形的天花板。
+ *
+ * 2026-12-02 从 2048 提到 4096：多了 <task_list> 段（任务栏清单）之后
+ * 2048 不够用 —— 一被截断，**丢的正是任务清单**，模型又得靠 list_tasks
+ * 去猜第几号是哪条（而 list_tasks 会把唯一那轮工具机会用掉）。
+ *
+ * ⚠️ 这块缓冲是**静态的**（见下面 s_system），4KB 从内部 RAM 里扣 ——
+ * 堆会少 4KB。别再往上调了，TLS 握手要 16.7KB 连续堆。
  */
-#define SYSTEM_MAX 2048
+#define SYSTEM_MAX 4096
 
 /** 会话任务栈：里面跑着 TLS 握手，比别的任务宽。
  *  （加了工具调用后 llm_sse_t 变大了 —— 它在 chat_stream_with 的栈上，
@@ -140,7 +147,17 @@ static llm_tool_def_t s_tool_defs[TOOL_COUNT];
 #define TOOL_ACC_ARGS_MAX 512   /* 与 llm_sse 的 LLM_SSE_TOOL_ARGS_MAX 对齐：
                                        建任务的参数本来就长（kind/title/act/ch/on/delay_min），
                                        流程任务的 steps 数组更长（6 步能到 400 多字节） */
-#define TOOL_ACC_RESULT_MAX 96
+/**
+ * 工具结果回填给模型时的字节上限。
+ *
+ * 96 太小了：list_tasks 的结果（任务栏清单）有好几百字节，一截断，
+ * 模型看到的就是半截清单 —— 连「第 2 条是啥」都读不全。
+ * 提到 256：5 条需求 × 2 行差不多填满。
+ *
+ * ⚠️ 别再往上调了：这块是静态 BSS（8 × 256 = 2KB），直接从内部 RAM 里扣，
+ * 而 mbedTLS 握手要 **16.7KB 连续**堆 —— 堆一紧握手就失败。
+ */
+#define TOOL_ACC_RESULT_MAX 256
 
 static struct {
     char id[TOOL_ACC_MAX][TOOL_ACC_ID_MAX];
@@ -175,6 +192,18 @@ static uint32_t s_turn_group;
  * 2KB 局部数组叠上去容易把它挤爆。
  */
 static char s_task_desc[1024];
+
+/**
+ * system 提示的缓冲（设备状态 + 任务栏清单）。
+ *
+ * **必须是静态的，不能放栈上。**
+ * 会话任务的栈是 16KB，里面要跑 TLS 握手（mbedTLS 握手要 11KB 连续**堆**，
+ * 但调用链上的栈帧也吃栈）。system 提示原来放在栈上（2KB）就已经贴着边，
+ * 2026-12-02 把它加到 4KB（要塞任务栏清单）→ 直接
+ * `Guru Meditation Error: Core 0 panic'ed (Stack protection fault)`，
+ * 设备一重启，会话里的提问全丢、回复是空的。
+ */
+static char s_system[SYSTEM_MAX];
 
 /** 一轮里模型请求的工具及其执行结果。 */
 typedef struct {
@@ -247,6 +276,18 @@ static void build_system_prompt(char *out, size_t len)
     uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
     uint32_t heap_kb = esp_get_free_heap_size() / 1024;
 
+    /* 任务栏清单：模型每次提问都能直接看到「第几号是啥」。
+       *
+       * 为什么必须放进 system 提示 —— 以前清单只在 list_tasks 的工具结果里，
+       * 而**一次对话只有一轮能调工具**：模型为了知道「第 2 条是啥」先调了
+       * list_tasks，等到想动手时工具机会已经用完，只能干看着。
+       * （实测：说「把第 2 条删掉」，设备回了一句半截清单，压根没删。）
+       */
+    int task_num = task_describe(s_task_desc, sizeof(s_task_desc));
+    if (task_num <= 0) {
+        snprintf(s_task_desc, sizeof(s_task_desc), "（任务栏是空的）");
+    }
+
     snprintf(out, len,
              "你是 ESP32-C5 智能体终端的内置助手，通过网页与用户对话。\n"
              "可以回答设备状态的问题，也可以调用工具替用户操作设备"
@@ -265,8 +306,18 @@ static void build_system_prompt(char *out, size_t len)
              "只做一次的任务（单次定时、流程）做完会自己从任务栏消失；"
              "重复定时和条件任务一直留着。\n"
              "有先后顺序的一串动作用 create_flow（一步接一步，每步带 wait 秒数）。\n"
+             "删任务用 delete_task，id 就是下面任务栏清单里的序号。\n"
+             "用户说「把任务都删了」「全部清空」时用 clear_tasks 一次清空，"
+             "别一条条删 —— 一次对话只能发 4 个工具调用，逐条删会删漏。\n"
              "</task_rules>\n\n"
-             "</task_rules>\n\n"
+             "<task_list>\n"
+             "当前任务栏有 %d 条需求，编号（1 起）就是下面的序号：\n"
+             "%s\n"
+             "用户问「我有哪些任务」时，直接照这清单回答，别再调 list_tasks。\n"
+             "用户要删某条时，按序号直接调 delete_task —— "
+             "**不要先调 list_tasks**：一次对话只有一轮能调工具，"
+             "先列清单就没机会动手了。\n"
+             "</task_list>\n\n"
              "<device_state>\n"
              "- 环境温度：%s\n"
              "- 继电器 1：%s\n"
@@ -277,6 +328,8 @@ static void build_system_prompt(char *out, size_t len)
              "- 剩余可用内存：%u KB\n"
              "- 已运行：%u 小时 %u 分\n"
              "</device_state>\n",
+             task_num,
+             s_task_desc,
              temp_buf,
              relay_get(RELAY_1) ? "开" : "关",
              relay_get(RELAY_2) ? "开" : "关",
@@ -442,6 +495,19 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
             snprintf(out, len, "失败：没有第 %u 号任务", (unsigned)ck->task_id);
         } else {
             snprintf(out, len, "失败：删除任务出错（%s）", esp_err_to_name(err));
+        }
+        break;
+    }
+    case TOOL_CLEAR_TASKS: {
+        /* 一次把整个任务栏倒空 —— 挨个删会碰上序号漂移（删掉前面几条，
+           后面几号的编号就指错人了），而且一轮最多只能发 4 个工具调用。 */
+        int groups = 0;
+        int rules = 0;
+        task_clear_all(&groups, &rules);
+        if (groups == 0) {
+            snprintf(out, len, "任务栏本来就是空的，没有东西可删");
+        } else {
+            snprintf(out, len, "任务栏已清空（%d 条需求、%d 条规则全部删掉）", groups, rules);
         }
         break;
     }
@@ -657,17 +723,16 @@ static void chat_task(void *arg)
         }
 
         char question[QUESTION_MAX];
-        char system[SYSTEM_MAX];
         llm_message_t messages[HISTORY_MAX + 2];
         size_t count = 0;
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
         snprintf(question, sizeof(question), "%s", s_question);
-        build_system_prompt(system, sizeof(system));
+        build_system_prompt(s_system, sizeof(s_system));
         xSemaphoreGive(s_lock);
 
         messages[count].role = "system";
-        messages[count].content = system;
+        messages[count].content = s_system;
         count++;
 
         /* 历史只在会话任务里改，读的时候不用再加锁 */

@@ -260,6 +260,17 @@ esp_err_t task_delete_group(uint32_t group_id);
 esp_err_t task_set_group_paused(uint32_t group_id, bool paused);
 
 /**
+ * @brief 清空整个任务栏：所有需求、所有规则全部删掉。
+ *
+ * 用户说「把任务都删了」「全部清空」时走这里 ——
+ * 挨个删既慢又会碰上序号漂移（删掉前面几条，后面几号的编号就指错人了）。
+ *
+ * @param out_groups 输出：删掉了几条需求（可传 NULL）
+ * @param out_rules  输出：删掉了几条规则（可传 NULL）
+ */
+void task_clear_all(int *out_groups, int *out_rules);
+
+/**
  * @brief 把一条任务描述成一句人话。
  *
  * 「温度低于 25℃ → 继电器全部通电」。网页的任务卡片和给模型看的清单都用它，

@@ -31,6 +31,7 @@ typedef enum {
     TOOL_CREATE_FLOW,   /**< 新建流程任务（一串有先后的动作） */
     TOOL_LIST_TASKS,    /**< 列出当前的任务 */
     TOOL_DELETE_TASK,   /**< 删掉一条任务 */
+    TOOL_CLEAR_TASKS,   /**< 清空整个任务栏 */
     TOOL_COUNT
 } tool_id_t;
 

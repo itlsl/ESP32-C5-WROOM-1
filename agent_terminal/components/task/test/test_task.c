@@ -714,6 +714,57 @@ static void test_group_seq(void)
     clear_all();
 }
 
+/**
+ * 清空任务栏：所有需求、所有规则一起倒掉。
+ *
+ * 这是「把任务都删了」那条命令的底座 —— 挨个删会碰上序号漂移，
+ * 所以必须一步到位。
+ */
+static void test_clear_all(void)
+{
+    printf("清空任务栏：一次把需求和规则全删掉\n");
+    clear_all();
+
+    /* 两个需求：一个 1 条规则，一个 2 条规则 */
+    uint32_t g1 = task_group_alloc();
+    task_req_t a = base_timer();
+    a.group_id = g1;
+    snprintf(a.title, sizeof(a.title), "喝水提醒");
+    CHECK(task_add(&a, NULL) == ESP_OK, "第一个需求应该能建");
+
+    uint32_t g2 = task_group_alloc();
+    task_req_t b = base_timer();
+    b.group_id = g2;
+    snprintf(b.title, sizeof(b.title), "温度自动控制");
+    CHECK(task_add(&b, NULL) == ESP_OK, "第二个需求应该能建");
+
+    task_req_t c = base_timer();
+    c.group_id = g2;
+    snprintf(c.title, sizeof(c.title), "温度自动控制");
+    CHECK(task_add(&c, NULL) == ESP_OK, "第二个需求的第二条规则应该能建");
+
+    CHECK(task_count() == 3, "底层应该有三条规则，实际 %d", task_count());
+    CHECK(task_group_count() == 2, "应该有两个需求，实际 %d", task_group_count());
+
+    int groups = -1;
+    int rules = -1;
+    task_clear_all(&groups, &rules);
+    CHECK(groups == 2, "应该报删掉两条需求，实际 %d", groups);
+    CHECK(rules == 3, "应该报删掉三条规则，实际 %d", rules);
+    CHECK(task_count() == 0, "规则应该清空，实际 %d", task_count());
+    CHECK(task_group_count() == 0, "需求应该清空，实际 %d", task_group_count());
+
+    /* 空的时候再清一次也不该出事 */
+    task_clear_all(&groups, &rules);
+    CHECK(groups == 0 && rules == 0, "再清一次应该是 0 条");
+
+    /* 清完还能继续建（组号不复用，但不影响新建） */
+    task_req_t d = base_timer();
+    CHECK(task_add(&d, NULL) == ESP_OK, "清空后应该还能建新任务");
+    CHECK(task_group_count() == 1, "应该有一个新需求");
+    clear_all();
+}
+
 int main(void)
 {
     task_set_now_cb(fake_now);
@@ -738,6 +789,7 @@ int main(void)
     test_is_once();
     test_done_purged_on_load();
     test_group_seq();
+    test_clear_all();
 
     if (g_failures == 0) {
         printf("\n全部通过\n");

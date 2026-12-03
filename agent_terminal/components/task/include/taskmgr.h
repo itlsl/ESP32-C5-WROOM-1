@@ -160,6 +160,15 @@ typedef struct {
     uint8_t cond_fired;    /**< 条件已触发过（边沿触发：条件持续满足不重复执行） */
     uint8_t daily_hour;    /**< 每天几点开始（流程任务用；0~23，0xFF = 不用） */
     uint8_t daily_min;     /**< 每天几分开始（流程任务用；0~59，0xFF = 不用） */
+    /**
+     * @brief 「只此一次」的任务推迟了几天（0 = 下一个该时刻，1 = 明天，2 = 后天）。
+     *
+     * 为什么非有它不可：「今晚9点」和「明晚9点」**时刻一样、日子不同**。
+     * 只靠 `daily_hour/min` 分不出来 —— 「下一个9点」在晚上8点建，就是今天9点，
+     * 用户说的却是明天9点，于是任务当天晚上就执行了（实测踩过）。
+     * 存下来才能在改任务时原样带回去。
+     */
+    uint8_t day_offset;
 
     task_action_t action;  /**< 定时/条件任务要做的动作 */
     float cond_temp;       /**< 条件阈值（摄氏度） */
@@ -195,6 +204,25 @@ typedef struct {
     int32_t repeat_minutes; /**< 重复间隔（分钟）；0 = 只做一次 */
     int32_t daily_hour;     /**< 每天几点（0~23）；-1 = 不用 */
     int32_t daily_min;      /**< 每天几分（0~59）；-1 = 不用 */
+    /**
+     * @brief 「只此一次」—— 配合 daily 用：下一个 X 点执行**一次**，不重复。
+     *
+     * 为什么要有它：「今晚10点关灯」是**一次**，「每天10点关灯」是**天天**。
+     * 协议里原来只有 `daily`（每天几点），没有「某一天的几点、只此一次」
+     * 这个说法 —— 模型想表达「今晚」就只能给 `daily`，于是任务变成了
+     * 每天执行（用户只想今天关一次，结果天天关）。
+     *
+     * 语义 = 「**下一个** X 点」：现在 20:05 → 今天 22:00；
+     * 现在 23:00（今天已经过了）→ 明天 22:00。
+     */
+    uint8_t once;           /**< 1 = 只做这一次（只在配了 daily 时有意义） */
+    /**
+     * @brief 「只此一次」推迟几天：0 = 下一个该时刻，1 = 明天，2 = 后天。
+     *
+     * 「今晚9点」和「明晚9点」时刻一样、日子不同 —— 只靠 daily 分不出来，
+     * 得由模型说明是哪一天（见 task_t.day_offset）。
+     */
+    int32_t day_offset;     /**< 0~365；只在 once 时有意义 */
 
     float cond_temp;        /**< 条件阈值（摄氏度） */
     int32_t cond_hold_minutes; /**< 条件要连续满足多少分钟 */
@@ -239,6 +267,10 @@ typedef struct {
     uint8_t has_daily;   /**< 改「每天几点做」 */
     int32_t daily_hour;
     int32_t daily_min;
+    uint8_t has_once;    /**< 改「只此一次」（true = 只下一次，false = 每天都做） */
+    uint8_t once;
+    uint8_t has_days;    /**< 改「推迟几天」（1 = 明天，2 = 后天） */
+    int32_t day_offset;
     uint8_t has_temp;    /**< 改条件阈值（摄氏度） */
     float cond_temp;
     uint8_t has_above;   /**< 改条件方向（1=高于才做，0=低于才做） */
@@ -517,6 +549,39 @@ esp_err_t task_group_id_at(int seq, uint32_t *out_gid);
 
 /** 暂停 / 恢复一条任务。 */
 esp_err_t task_set_paused(uint32_t id, bool paused);
+
+/**
+ * @brief 到点执行的宽限（秒）：过了点这么多秒内还算「匹配上了」。
+ *
+ * 调度器每秒扫一次，正常只差 1 秒；断网重连可能差几十秒。
+ * 再宽就成「过线就做」了 —— 那正是 2026-12-03 之前的老毛病。
+ */
+#define TASK_DUE_GRACE_SEC 60
+
+/**
+ * @brief 到点核对：**年月日时分秒都对上了**才算到点。
+ *
+ * 除了「now >= due_at」，还要看**是不是同一天**、**迟了多久**：
+ * 只看前者的话，设备关机一夜再开机会把昨天该做的任务今天补做一遍。
+ *
+ * @param t        任务
+ * @param now      现在（epoch 秒；负数 = 还没校时）
+ * @param out_diff 输出：迟了多少秒（负数 = 还没到点）；可传 NULL
+ * @return true = 匹配上了，可以执行
+ */
+bool task_due_matched(const task_t *t, int64_t now, int64_t *out_diff);
+
+/**
+ * @brief 排下一次到期时刻。
+ *
+ * 「每天几点」按时刻精确排（不然从"现在"算会每天漂几秒）；
+ * 「每隔N分钟」按间隔排（相对间隔，漂移无所谓）。
+ *
+ * @param t   任务
+ * @param now 现在（epoch 秒）
+ * @return 下一次到期的 epoch 秒
+ */
+int64_t task_next_due(const task_t *t, int64_t now);
 
 /** 当前任务条数（含已完成与暂停的）。 */
 int task_count(void);

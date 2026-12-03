@@ -254,6 +254,31 @@ int64_t task_next_daily(int64_t now, int hour, int min)
     return next_daily(now, hour, min);
 }
 
+/**
+ * @brief 「只此一次」的时刻：今天几点几分 / 明天几点几分 / 后天几点几分。
+ *
+ * ⚠️ **「今晚9点」和「明晚9点」时刻一样、日子不同** —— 只看几点分不出来。
+ * `day_offset` 就是模型说明「是哪一天」用的：
+ *   - 0 → **下一个**该时刻（今天还没到就是今天，已经过了就是明天）；
+ *   - 1 → 明天该时刻（不管今天过没过）；
+ *   - N → 今天+N 天该时刻。
+ *
+ * 少了 day_offset 会怎样：晚上8点建「明天9点」，「下一个9点」= 今天9点 ——
+ * 任务当天晚上就执行了（2026-12-03 实测踩过）。
+ */
+static int64_t once_at(int64_t now, int hour, int min, int32_t day_offset)
+{
+    int64_t local = now + TASK_TZ_OFFSET_SEC;
+    int64_t day_start = (local / 86400) * 86400;
+    int64_t target = day_start + (int64_t)hour * 3600 + (int64_t)min * 60;
+    if (day_offset > 0) {
+        target += (int64_t)day_offset * 86400;
+    } else if (target <= local) {
+        target += 86400; /* 今天这个点已经过了，等明天 */
+    }
+    return target - TASK_TZ_OFFSET_SEC;
+}
+
 /* ---------------------------------------------------------------- 判定 */
 
 /**
@@ -320,6 +345,12 @@ esp_err_t task_check(task_req_t *req, char *reason, size_t reason_len)
         }
         if (has_keep && (has_delay || has_daily)) {
             say(reason, reason_len, "沿用原来的时间和给个新的时间只能选一个");
+            return ESP_ERR_INVALID_ARG;
+        }
+        /* 推迟几天：「只此一次」的任务才用得上（明天/后天）。
+           其它情况带着它就当没看见 —— 别为个没用的参数把用户的请求毙了。 */
+        if (req->day_offset < 0 || req->day_offset > 365) {
+            say(reason, reason_len, "推迟的天数最多 365 天");
             return ESP_ERR_INVALID_ARG;
         }
         if (!has_delay && !has_daily && !has_keep) {
@@ -1013,8 +1044,16 @@ static void fill_task(task_t *t, const task_req_t *req, int64_t now)
                改任务时要靠它反推「原来是每天几点」（否则只剩一个到期时刻） */
             t->daily_hour = (uint8_t)req->daily_hour;
             t->daily_min = (uint8_t)req->daily_min;
-            t->due_at = next_daily(now, req->daily_hour, req->daily_min);
-            t->period_sec = 86400;
+            if (req->once) {
+                /* 「只此一次」：下一个（或明天的）那个点做一次就完。
+                   day_offset 说明是哪一天 —— 少了它「明天9点」会变成「今天9点」。 */
+                t->day_offset = (uint8_t)(req->day_offset > 255 ? 255 : req->day_offset);
+                t->due_at = once_at(now, req->daily_hour, req->daily_min, req->day_offset);
+                t->period_sec = 0; /* 周期 0 = 一次性（task_is_once 看的就是它） */
+            } else {
+                t->due_at = next_daily(now, req->daily_hour, req->daily_min);
+                t->period_sec = 86400;
+            }
         } else if (req->keep_due_at > 0) {
             /* 改任务时用户没提时间 —— 原样保留原来的到期时刻，一个字都不动 */
             t->due_at = req->keep_due_at;
@@ -1324,6 +1363,11 @@ static void old_task_to_req(const task_t *old, task_req_t *req)
     if (old->daily_hour != 0xFF) {
         req->daily_hour = old->daily_hour;
         req->daily_min = old->daily_min;
+        /* ⚠️ 「只此一次」的任务周期是 0 —— 反推时必须把它带回来，
+           不然改一下别的字段，它就从「只今晚」变成「每天」了。 */
+        req->once = (old->period_sec <= 0) ? 1 : 0;
+        /* ⚠️ 推迟几天也得带回来 —— 不然「明天9点」改个标题就变成「今天9点」了 */
+        req->day_offset = old->day_offset;
     } else {
         req->keep_due_at = old->due_at;
     }
@@ -1395,6 +1439,12 @@ esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
         req.daily_min = mod->daily_min;
         req.delay_minutes = 0;
         req.keep_due_at = 0;
+    }
+    if (mod->has_once) {
+        req.once = mod->once;
+    }
+    if (mod->has_days) {
+        req.day_offset = mod->day_offset;
     }
     if (mod->has_repeat) {
         req.repeat_minutes = mod->repeat_minutes;
@@ -1765,6 +1815,70 @@ void task_loaded(int count)
     if (max_pos >= s_next_pos) {
         s_next_pos = max_pos + 1;
     }
+}
+
+/* ---------------------------------------------------------------- 到点核对 */
+
+/**
+ * @brief 到点核对：**年月日时分秒都对上了**才算到点。
+ *
+ * 三道核对：
+ *   ① 到点了没：now >= due_at；
+ *   ② 是不是同一天：现在的年月日 == due_at 的年月日（本地时区）；
+ *   ③ 迟了多久：now - due_at <= TASK_DUE_GRACE_SEC。
+ *
+ * ②③ 为什么不能省 —— 只看 ① 的话（老代码就是这么写的）：
+ *   - 设备关了机、断网了，第二天才开机 → **昨天**该关的灯今天补关一遍；
+ *   - 设备时间被校准往前跳 → 一下子冲过 due_at → 任务在错误的时间执行。
+ *   用户要的是「明天9点关灯」就在**明天**9点关，不是今天补一刀。
+ *
+ * ③ 的宽限：调度器每秒扫一次，正常只差 1 秒；断网重连可能差几十秒。
+ * 一分钟之内就算「匹配上了」—— 再宽就成「过线就做」了。
+ *
+ * @param t        任务
+ * @param now      现在（epoch 秒；负数 = 还没校时）
+ * @param out_diff 输出：迟了多少秒（负数 = 还没到点）；可传 NULL
+ * @return true = 匹配上了，可以执行
+ */
+bool task_due_matched(const task_t *t, int64_t now, int64_t *out_diff)
+{
+    if (out_diff != NULL) {
+        *out_diff = 0;
+    }
+    if (t == NULL || now < 0) {
+        return false; /* 还没校时 */
+    }
+    int64_t diff = now - t->due_at;
+    if (out_diff != NULL) {
+        *out_diff = diff;
+    }
+    if (diff < 0) {
+        return false; /* 还没到点 */
+    }
+    if (diff > TASK_DUE_GRACE_SEC) {
+        return false; /* 迟了太久 —— 不是「匹配」 */
+    }
+    /* 同一天吗？（本地时区） */
+    int64_t local_now = now + TASK_TZ_OFFSET_SEC;
+    int64_t local_due = t->due_at + TASK_TZ_OFFSET_SEC;
+    return (local_now / 86400) == (local_due / 86400);
+}
+
+/**
+ * @brief 排下一次到期时刻。
+ *
+ * 「每天几点」按时刻精确排（不然从"现在"算会每天漂几秒）；
+ * 「每隔N分钟」按间隔排（相对间隔，漂移无所谓）。
+ */
+int64_t task_next_due(const task_t *t, int64_t now)
+{
+    if (t == NULL) {
+        return 0;
+    }
+    if (t->daily_hour != 0xFF && t->period_sec > 0) {
+        return task_next_daily(now, t->daily_hour, t->daily_min);
+    }
+    return now + t->period_sec;
 }
 
 /* ---------------------------------------------------------------- 名字 */

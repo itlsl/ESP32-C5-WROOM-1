@@ -64,10 +64,18 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
         .description =
             "建一条任务，让设备在将来某个时刻做某件事。kind=timer 定时 / condition 条件触发。"
             "title 是任务名。act=relay 开关继电器 / backlight 调背光 / remind 只提醒。"
-            "timer 给 delay_min（多少分钟后）或 daily（每天几点如 22:00）；"
+            "timer 给 delay_min（多少分钟后）或 daily（几点如 22:00）；"
             "condition 给 temp 加 above 加 hold_min。"
             "ch 省略就是两路继电器都动。"
-            "单次 delay_min 做完会自动从任务栏消失；"
+            "★ daily 配 once=true = **只那一次**（今晚10点、明天早上8点）："
+            "下一个该时刻执行一次就完事，做完自动从任务栏消失。"
+            "daily 不带 once = **每天都做**（每天10点）。"
+            "只给 delay_min 的也是只做一次。"
+            "★ **「明天」「后天」要加 days**：daily 只能表示几点，分不出哪一天 —— "
+            "「明晚9点」和「今晚9点」时刻一样但日子不同。"
+            "明天给 days=1，后天 days=2；今晚（下一个该时刻）不给 days。"
+            "用户说的是一次性的具体时刻（今晚、明天、这次）就务必带 once=true，"
+            "别让它变成天天都做。"
             "给了 repeat_min 的重复任务和 condition 一直留着。"
             "一串有先后的动作用 create_flow。",
         .parameters =
@@ -82,6 +90,8 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
             "\"delay_min\":{\"type\":\"integer\"},"
             "\"repeat_min\":{\"type\":\"integer\"},"
             "\"daily\":{\"type\":\"string\"},"
+            "\"once\":{\"type\":\"boolean\"},"
+            "\"days\":{\"type\":\"integer\"},"
             "\"temp\":{\"type\":\"number\"},"
             "\"above\":{\"type\":\"boolean\"},"
             "\"hold_min\":{\"type\":\"integer\"}},"
@@ -126,6 +136,8 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
             "title 任务名、act=relay 开关继电器 / backlight 调背光 / remind 只提醒、"
             "ch 继电器编号（1 或 2，省略就是两路都动）、on 通断、duty 亮度 0~100、"
             "delay_min 多少分钟后、repeat_min 每隔多少分钟、daily 每天几点（如 22:00）、"
+            "once 只此一次（true = 只下一次，false = 每天都做）、"
+            "days 推迟几天（1 = 明天，2 = 后天；「明天几点」必须给），"
             "temp 温度阈值、above 高于才做（true）/低于才做（false）、"
             "hold_min 条件要持续几分钟、steps 流程步骤（流程任务用）。",
         .parameters =
@@ -141,6 +153,8 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
             "\"delay_min\":{\"type\":\"integer\"},"
             "\"repeat_min\":{\"type\":\"integer\"},"
             "\"daily\":{\"type\":\"string\"},"
+            "\"once\":{\"type\":\"boolean\"},"
+            "\"days\":{\"type\":\"integer\"},"
             "\"temp\":{\"type\":\"number\"},"
             "\"above\":{\"type\":\"boolean\"},"
             "\"hold_min\":{\"type\":\"integer\"},"
@@ -436,6 +450,37 @@ static bool parse_daily(cJSON *v, int32_t *hour, int32_t *min, char *reason, siz
 static bool get_int(cJSON *obj, const char *key, int32_t *out);
 
 /**
+ * @brief 取一个布尔参数（模型有时写 true/false，有时写 1/0）。
+ *
+ * @param out 输出
+ * @return true = 参数给了（out 有效）；false = 没给
+ */
+static bool get_bool(cJSON *obj, const char *key, bool *out)
+{
+    cJSON *v = cJSON_GetObjectItem(obj, key);
+    if (cJSON_IsBool(v)) {
+        *out = cJSON_IsTrue(v);
+        return true;
+    }
+    if (cJSON_IsNumber(v)) {
+        *out = (v->valuedouble != 0);
+        return true;
+    }
+    if (cJSON_IsString(v) && v->valuestring != NULL) {
+        const char *s = v->valuestring;
+        if (strcmp(s, "true") == 0 || strcmp(s, "1") == 0 || strcmp(s, "yes") == 0) {
+            *out = true;
+            return true;
+        }
+        if (strcmp(s, "false") == 0 || strcmp(s, "0") == 0 || strcmp(s, "no") == 0) {
+            *out = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * @brief 解析任务名（title）和用户原话（source）。
  */
 static bool parse_title_source(cJSON *args, task_req_t *req, char *reason, size_t len)
@@ -593,6 +638,20 @@ static bool parse_modify(cJSON *args, task_modify_t *m, char *reason, size_t len
         }
         m->has_daily = 1;
     }
+    /* 「只此一次」：true = 只下一次，false = 改成每天都做 */
+    {
+        bool once = false;
+        if (get_bool(args, "once", &once)) {
+            m->once = once ? 1 : 0;
+            m->has_once = 1;
+        }
+        /* 推迟几天：1 = 明天，2 = 后天 */
+        int32_t days = 0;
+        if (get_int(args, "days", &days)) {
+            m->day_offset = days;
+            m->has_days = 1;
+        }
+    }
 
     cJSON *temp = cJSON_GetObjectItem(args, "temp");
     if (cJSON_IsNumber(temp)) {
@@ -630,8 +689,9 @@ static bool parse_modify(cJSON *args, task_modify_t *m, char *reason, size_t len
 
     /* 一个字段都没给 —— 那还改什么 */
     if (!m->has_kind && !m->has_title && !m->has_source && !m->has_delay &&
-        !m->has_repeat && !m->has_daily && !m->has_temp && !m->has_above &&
-        !m->has_hold && !m->has_act && !m->has_steps) {
+        !m->has_repeat && !m->has_daily && !m->has_once && !m->has_days &&
+        !m->has_temp && !m->has_above && !m->has_hold && !m->has_act &&
+        !m->has_steps) {
         snprintf(reason, len, "没说改什么 —— 至少给一个要改的字段");
         return false;
     }
@@ -752,6 +812,18 @@ void tool_check(const char *name, const char *args_json, tool_check_t *out)
             if (daily != NULL && !cJSON_IsNull(daily)) {
                 ok = parse_daily(daily, &req->daily_hour, &req->daily_min, out->reason,
                                  sizeof(out->reason));
+            }
+            /* 「只此一次」：配了 daily 才算数（daily + once = 下一个该点做一次） */
+            if (ok) {
+                bool once = false;
+                if (get_bool(args, "once", &once)) {
+                    req->once = once ? 1 : 0;
+                }
+                /* 推迟几天：「明天几点」得给 days=1，不然会算成今天 */
+                int32_t days = 0;
+                if (get_int(args, "days", &days)) {
+                    req->day_offset = days;
+                }
             }
             cJSON *temp = cJSON_GetObjectItem(args, "temp");
             if (cJSON_IsNumber(temp)) {

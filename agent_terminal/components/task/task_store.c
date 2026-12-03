@@ -58,6 +58,7 @@ static char *task_to_json(const task_t *t)
     cJSON_AddNumberToObject(root, "cf", t->cond_fired);
     cJSON_AddNumberToObject(root, "dh", t->daily_hour);
     cJSON_AddNumberToObject(root, "dm", t->daily_min);
+    cJSON_AddNumberToObject(root, "dy", t->day_offset);
 
     if (t->step_count > 0) {
         cJSON *arr = cJSON_AddArrayToObject(root, "sp");
@@ -148,6 +149,12 @@ static bool task_from_json(const char *json, task_t *t)
     v = cJSON_GetObjectItem(root, "po");
     if (cJSON_IsNumber(v) && v->valuedouble > 0) {
         t->pos = (uint32_t)v->valuedouble;
+    }
+
+    /* 推迟几天：老记录没这个字段 → 0（「下一个该时刻」） */
+    v = cJSON_GetObjectItem(root, "dy");
+    if (cJSON_IsNumber(v) && v->valuedouble > 0) {
+        t->day_offset = (uint8_t)(v->valuedouble > 255 ? 255 : v->valuedouble);
     }
 
     v = cJSON_GetObjectItem(root, "ct");

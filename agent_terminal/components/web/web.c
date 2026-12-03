@@ -212,13 +212,17 @@ static esp_err_t status_get(httpd_req_t *req)
     json_escape_into(llm_reason, llm_reason_json, sizeof(llm_reason_json));
 
     /* 设备自己的时间（UTC+8，和任务到期时间用的是同一个时钟）。
-       任务页橙框右上角显示它 —— 还没对过时留空，别显示个 1970 年。 */
-    char clock[16] = "";
+       任务页橙框右上角显示它 —— 还没对过时留空，别显示个 1970 年。
+       带年月日：任务栏上要能看出「哪一天几点」，不然「明天9点」这类
+       任务没法跟「今天9点」区分开。 */
+    char clock[32] = "";
     int64_t now = net_time_now();
     if (now > 0) {
-        int64_t local = now + TASK_TZ_OFFSET_SEC;
-        snprintf(clock, sizeof(clock), "%02d:%02d:%02d",
-                 (int)((local / 3600) % 24), (int)((local / 60) % 60), (int)(local % 60));
+        time_t t = (time_t)(now + TASK_TZ_OFFSET_SEC);
+        struct tm tmv;
+        if (gmtime_r(&t, &tmv) != NULL) {
+            strftime(clock, sizeof(clock), "%Y-%m-%d %H:%M:%S", &tmv);
+        }
     }
 
     char json[640];

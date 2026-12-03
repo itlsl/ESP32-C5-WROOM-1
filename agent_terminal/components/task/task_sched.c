@@ -9,6 +9,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "bsp.h"
 #include "esp_log.h"
@@ -116,17 +117,75 @@ static bool gap_ok(const task_t *t, int64_t now)
     return (now - t->last_run_at) >= t->min_gap_sec;
 }
 
+/** 把 epoch 秒格式成本地时区的「年-月-日 时:分:秒」（日志里要看得见）。 */
+static void fmt_local(int64_t ts, char *out, size_t len)
+{
+    time_t t = (time_t)(ts + TASK_TZ_OFFSET_SEC);
+    struct tm tmv;
+    if (gmtime_r(&t, &tmv) != NULL) {
+        strftime(out, len, "%Y-%m-%d %H:%M:%S", &tmv);
+    } else {
+        snprintf(out, len, "（时间算不出来）");
+    }
+}
+
+/**
+ * @brief 错过了执行时刻：跳过这一次，并告诉用户。
+ *
+ * 宁可不做，也不要在一个错误的时间动硬件。
+ */
+static void miss_due(task_t *t, int64_t now)
+{
+    char target[24];
+    fmt_local(t->due_at, target, sizeof(target));
+    char now_buf[24];
+    fmt_local(now, now_buf, sizeof(now_buf));
+
+    char line[176];
+    snprintf(line, sizeof(line), "⚠️ 任务「%s」错过了执行时间（%s，现在 %s），没有执行",
+             t->title, target, now_buf);
+    ESP_LOGW(TAG, "%s", line);
+
+    if (task_is_once(t)) {
+        /* 一次性的：标记失败、留在任务栏里 —— 用户看得见它没成，
+           而不是「任务消失了，什么都没发生」 */
+        t->state = TASK_ST_FAILED;
+    } else if (t->period_sec > 0) {
+        /* 循环的：重新排下一次（错过这一次，不影响以后的） */
+        t->due_at = task_next_due(t, now);
+    } else {
+        t->state = TASK_ST_DONE;
+    }
+    task_commit(t->id);
+    task_notify(line);
+}
+
 /** 定时任务：到点做一次，或每隔一段时间做一次。 */
 static void tick_timer(task_t *t, int64_t now)
 {
     if (t->state != TASK_ST_PENDING) {
         return;
     }
-    if (now < 0 || t->due_at > now) {
+    int64_t diff = 0;
+    if (!task_due_matched(t, now, &diff)) {
+        if (now >= 0 && t->due_at <= now) {
+            /* 过了点但没对上 —— 错过了，不补做 */
+            miss_due(t, now);
+        }
         return; /* 还没校时，或者还没到点 */
     }
     if (!budget_left(t) || !gap_ok(t, now)) {
         return;
+    }
+
+    /* 核对结果打出来：用户能在日志里确认「确实是那个年月日时分秒执行的」 */
+    {
+        char target[24];
+        char now_buf[24];
+        fmt_local(t->due_at, target, sizeof(target));
+        fmt_local(now, now_buf, sizeof(now_buf));
+        ESP_LOGI(TAG, "任务「%s」到点核对：目标 %s，现在 %s（迟 %lld 秒）→ 执行", t->title,
+                 target, now_buf, (long long)diff);
     }
 
     run_action(&t->action, t->title);
@@ -139,8 +198,9 @@ static void tick_timer(task_t *t, int64_t now)
         return;
     }
     if (t->period_sec > 0) {
-        /* 从现在重新排下一次：设备卡住很久之后恢复，也只补一次，不会堆积 */
-        t->due_at = now + t->period_sec;
+        /* 排下一次：「每天几点」按时刻精确排（不然从"现在"算会每天漂几秒），
+           「每隔N分钟」按间隔排（相对间隔，漂移无所谓） */
+        t->due_at = task_next_due(t, now);
     } else {
         t->state = TASK_ST_DONE;
     }

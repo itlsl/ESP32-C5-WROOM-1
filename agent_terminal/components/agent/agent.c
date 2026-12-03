@@ -16,6 +16,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "app.h"
@@ -69,8 +70,16 @@ static const char *TAG = "agent";
  *
  * ⚠️ 这块缓冲是**静态的**（见下面 s_system），4KB 从内部 RAM 里扣 ——
  * 堆会少 4KB。别再往上调了，TLS 握手要 16.7KB 连续堆。
+ *
+ * 2026-12-03 从 4096 提到 5120：加了「一次性的时刻 vs 每天」的规矩和当前时间，
+ * 任务栏满 5 条时提示到了 3982 字节，只剩 114 字节余量 ——
+ * 任务名长一点（16 个汉字）就会被截断，**丢的正是尾部的 device_state**。
+ * 提的这 1KB 从内部 RAM 里扣：实测剩余堆 99KB、最大连续块 65KB，
+ * 握手要的 16.7KB 连续块还有 4 倍余量，扣掉 1KB 不影响。
+ * ⚠️ 每轮都会打印提示的实际长度（见 build_system_prompt 末尾）——
+ * **离上限不到 200 字节就要警觉**。
  */
-#define SYSTEM_MAX 4096
+#define SYSTEM_MAX 5120
 
 /** 会话任务栈：里面跑着 TLS 握手，比别的任务宽。
  *  （加了工具调用后 llm_sse_t 变大了 —— 它在 chat_stream_with 的栈上，
@@ -276,6 +285,19 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
     uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
     uint32_t heap_kb = esp_get_free_heap_size() / 1024;
 
+    /* 当前时间：模型靠它判断「今晚10点」是几点、算「多少分钟后」、
+       分清「今天」和「明天」。没校过时留空 —— 宁可没有，也不要给个假时间。 */
+    char clock_buf[24] = "";
+    int64_t now_ts = net_time_now();
+    if (now_ts > 0) {
+        /* 已经加过 8 小时，gmtime 出来的就是本地时间 */
+        time_t t = (time_t)(now_ts + TASK_TZ_OFFSET_SEC);
+        struct tm tmv;
+        if (gmtime_r(&t, &tmv) != NULL) {
+            strftime(clock_buf, sizeof(clock_buf), "%m-%d %H:%M", &tmv);
+        }
+    }
+
     /* 任务栏清单：模型每次提问都能直接看到「第几号是啥」。
        *
        * 为什么必须放进 system 提示 —— 以前清单只在 list_tasks 的工具结果里，
@@ -323,6 +345,12 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              "一条 above=false temp=25 开，一条 above=true temp=25 关。\n"
              "没说哪一路继电器就别填 ch（省略=两路都动）。"
              "建完用一句话告诉用户，别罗列每个分支。\n"
+             "★ **一次性的时刻 vs 每天**（最容易搞错）：\n"
+             "「今晚10点」「明天早上8点」这类**只做那一次**的："
+             "给 daily（如 \"22:00\"）**并加 once=true**；\n"
+             "「每天10点」天天做的：给 daily，**不要** once；「30分钟后」给 delay_min。\n"
+             "★ **「明天」「后天」还要加 days**：daily 只表示几点，分不出哪一天 —— "
+             "「明晚9点」和「今晚9点」时刻一样。明天给 days=1，后天 days=2，今晚不给。\n"
              "只做一次的任务（单次定时、流程）做完会自己从任务栏消失；"
              "重复定时和条件任务一直留着。\n"
              "有先后顺序的一串动作用 create_flow（一步接一步，每步带 wait 秒数）。\n"
@@ -354,6 +382,7 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              "（定时/条件任务没有步数，别给它加「共 N 步」）\n"
              "</answer_examples>\n\n"
              "<device_state>\n"
+             "- 现在：%s\n"
              "- 环境温度：%s\n"
              "- 继电器 1：%s\n"
              "- 继电器 2：%s\n"
@@ -366,6 +395,7 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              shown_note,
              task_num,
              s_task_desc,
+             clock_buf,
              temp_buf,
              relay_get(RELAY_1) ? "开" : "关",
              relay_get(RELAY_2) ? "开" : "关",
@@ -375,6 +405,11 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              (unsigned)heap_kb,
              (unsigned)(uptime_s / 3600),
              (unsigned)((uptime_s % 3600) / 60));
+
+    /* 盯住长度：SYSTEM_MAX 一到，snprintf 就开始截，**丢的是尾部的 device_state**
+       —— 模型看不见真实读数了（看着像模型变笨）。打印出来才看得见还剩多少。 */
+    ESP_LOGI(TAG, "system 提示 %u 字节（上限 %u）", (unsigned)strlen(out),
+             (unsigned)SYSTEM_MAX);
 }
 
 /* ---------------------------------------------------------------- 回调 */

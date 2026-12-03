@@ -524,6 +524,13 @@ static esp_err_t ap_enable(bool on)
         if (ap != NULL) {
             esp_netif_dhcps_start(ap);
         }
+
+        /* 热点回来了，强制门户的 DNS 也要跟着回来 */
+        captive_dns_start();
+    } else {
+        /* 热点关了，强制门户 DNS 就没用了 ——
+           不停的话白占 3KB 任务栈 + 一个 UDP socket，还每 100ms 醒一次。 */
+        captive_dns_stop();
     }
 
     ESP_LOGI(TAG, "配网热点已%s", on ? "开启" : "关闭");

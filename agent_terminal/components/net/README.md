@@ -83,6 +83,15 @@ esp_err_t net_send(const uint8_t *data, size_t len);  /* 传输层待接 */
   回答成热点 IP；HTTP 未注册路径 302 回首页，手机就会自动弹配网页。
   DNS socket **只绑热点的固定 IP**（不是 `INADDR_ANY`），热点关着的时候
   设备不会在局域网里替别人应答 DNS。
+- **★ 2026-12-03：热点一关，captive DNS 跟着停（省约 4KB + CPU）**
+  连上外网后热点会自动关（`ap_enable(false)` → 只留 STA），但 DNS 任务
+  以前还一直跑着 —— 白占 **3KB 任务栈 + 一个 UDP socket**，还每 100ms 醒一次。
+  现在 `ap_enable()` 与 `captive_dns_start()/stop()` 绑定：热点开就起、热点关就停。
+  - **停任务靠 socket 的接收超时**（`SO_RCVTIMEO` 200ms）：UDP 的 `shutdown()`
+    叫不醒阻塞中的 `recvfrom`（lwIP 不支持），靠超时醒来看标志位退出。
+  - ⚠️ `s_running = true` 必须放在 `xTaskCreate` **之前**：DNS 任务优先级(4)
+    比调用者高，创建的瞬间就会抢占执行，标志位晚置位的话任务会直接退出，
+    DNS 形同虚设（踩过一次）。
 - **配网不能在 HTTP 处理函数里立刻断开 STA**：响应还没发出去，TCP 就跟着断了。
   现在提交后延时 500ms 再切换凭据（`switch_timer`）；主动断开同理
   （`disconnect_timer`）。

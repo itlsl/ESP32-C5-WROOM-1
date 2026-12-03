@@ -4,6 +4,7 @@
  */
 #include "captive_dns.h"
 
+#include <errno.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -23,6 +24,7 @@ static const char *TAG = "captive_dns";
 static TaskHandle_t s_task;
 static int s_sock = -1;
 static uint8_t s_ap_ip[4];
+static volatile bool s_running;
 
 /**
  * @brief 把查询包改写成"所有域名 → 热点 IP"的应答。
@@ -95,11 +97,17 @@ static void dns_task(void *arg)
     uint8_t rx[DNS_MAX_PKT];
     uint8_t tx[DNS_MAX_PKT];
 
-    for (;;) {
+    while (s_running) {
         struct sockaddr_in from;
         socklen_t from_len = sizeof(from);
         int n = recvfrom(s_sock, rx, sizeof(rx), 0, (struct sockaddr *)&from, &from_len);
         if (n <= 0) {
+            if (!s_running) {
+                break; /* 被停掉了 */
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue; /* 收超时（SO_RCVTIMEO）：醒来看一眼标志就继续 */
+            }
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
@@ -108,6 +116,10 @@ static void dns_task(void *arg)
             sendto(s_sock, tx, (size_t)m, 0, (struct sockaddr *)&from, from_len);
         }
     }
+
+    /* 退出前把句柄清掉：停止方在等这个标志，确认任务真退干净了才收 socket */
+    s_task = NULL;
+    vTaskDelete(NULL);
 }
 
 esp_err_t captive_dns_start(void)
@@ -125,6 +137,12 @@ esp_err_t captive_dns_start(void)
         return ESP_FAIL;
     }
 
+    /* 收包超时：让 recvfrom 每 200ms 醒一次。
+     * 两个用处：① 停任务时靠这个标志位退出（UDP 的 shutdown() 叫不醒
+     * 阻塞中的 recvfrom，lwIP 不支持）；② 不再每 100ms 空转一次。 */
+    struct timeval tv = {.tv_sec = 0, .tv_usec = 200 * 1000};
+    setsockopt(s_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -139,13 +157,45 @@ esp_err_t captive_dns_start(void)
         return ESP_FAIL;
     }
 
+    /* ⚠️ 必须在 xTaskCreate **之前**置位：DNS 任务优先级(4)比调用者高，
+       创建的瞬间就会抢占执行 —— 若这时 s_running 还是 false，
+       任务会直接退出，DNS 形同虚设。 */
+    s_running = true;
     if (xTaskCreate(dns_task, "captive_dns", DNS_TASK_STACK, NULL, 4, &s_task) != pdPASS) {
         ESP_LOGE(TAG, "创建 DNS 任务失败");
+        s_running = false;
         close(s_sock);
         s_sock = -1;
         return ESP_FAIL;
     }
 
     ESP_LOGI(TAG, "captive DNS 已启动，所有域名 → %s", CONFIG_AGENT_AP_IP);
+    return ESP_OK;
+}
+
+esp_err_t captive_dns_stop(void)
+{
+    if (s_task == NULL) {
+        return ESP_OK;
+    }
+
+    /* 任务每 200ms 醒一次（socket 收包超时），看到标志位就退出。
+       UDP 的 shutdown() 叫不醒阻塞中的 recvfrom（lwIP 不支持），靠这个超时。 */
+    s_running = false;
+
+    /* 等任务自己退出（它退出前会把 s_task 清成 NULL）——
+       必须确认它真的走了才能收 socket，否则会出现两个任务用同一个 fd。 */
+    for (int i = 0; i < 100 && s_task != NULL; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (s_task != NULL) {
+        ESP_LOGE(TAG, "DNS 任务没退干净，socket 先不收");
+        return ESP_FAIL;
+    }
+    if (s_sock >= 0) {
+        close(s_sock);
+        s_sock = -1;
+    }
+    ESP_LOGI(TAG, "captive DNS 已停止（任务栈与 socket 已回收）");
     return ESP_OK;
 }

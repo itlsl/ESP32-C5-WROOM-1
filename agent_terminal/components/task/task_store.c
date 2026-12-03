@@ -54,6 +54,7 @@ static char *task_to_json(const task_t *t)
     cJSON_AddNumberToObject(root, "sc", t->step_count);
     cJSON_AddNumberToObject(root, "cs", t->cur_step);
     cJSON_AddNumberToObject(root, "gi", t->group_id);
+    cJSON_AddNumberToObject(root, "po", t->pos);
     cJSON_AddNumberToObject(root, "cf", t->cond_fired);
     cJSON_AddNumberToObject(root, "dh", t->daily_hour);
     cJSON_AddNumberToObject(root, "dm", t->daily_min);
@@ -142,6 +143,12 @@ static bool task_from_json(const char *json, task_t *t)
 
     v = cJSON_GetObjectItem(root, "on");
     t->action.relay_on = cJSON_IsNumber(v) && v->valuedouble != 0;
+
+    /* 位置号：老记录没这个字段 → 0（排序时靠「编号大的在前」兜底） */
+    v = cJSON_GetObjectItem(root, "po");
+    if (cJSON_IsNumber(v) && v->valuedouble > 0) {
+        t->pos = (uint32_t)v->valuedouble;
+    }
 
     v = cJSON_GetObjectItem(root, "ct");
     if (cJSON_IsNumber(v)) {

@@ -338,6 +338,9 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              "用户问某一条具体怎么做的：**照抄那一条**（流程任务就照抄它的每一步），"
              "同样别自己重新组织。\n"
              "用户要删某条时，按序号直接调 delete_task。\n"
+             "用户要改某条时，按序号调 modify_task，**只给要改的那部分**"
+             "（比如「改成 8 点」就只给 daily，别把整条任务重抄一遍）；"
+             "改完这条还是第几号，不会挪位置。\n"
              "</task_list>\n\n"
              "<answer_examples>\n"
              "照抄的格式：\n"
@@ -533,6 +536,35 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         }
         break;
     }
+    case TOOL_MODIFY_TASK: {
+        /* 模型给的是**任务栏里的序号**（第几号）—— 先换成内部组号 */
+        uint32_t gid = 0;
+        esp_err_t err = task_group_id_at((int)ck->task_id, &gid);
+        if (err != ESP_OK) {
+            snprintf(out, len, "失败：没有第 %u 号任务", (unsigned)ck->task_id);
+            break;
+        }
+        /* 改：只改模型给了的字段，其余沿用旧的；位置不变 */
+        char reason[96] = "";
+        err = task_modify_group(gid, &ck->modify, reason, sizeof(reason));
+        if (err != ESP_OK) {
+            snprintf(out, len, "失败：%s",
+                     reason[0] != '\0' ? reason : "这条任务改不了");
+            break;
+        }
+        /* 把改完的名字取出来 —— 模型照抄这句就行，不用自己编 */
+        char title[TASK_TITLE_MAX] = "";
+        task_card_t card;
+        if (task_queue_at((int)ck->task_id - 1, &card) == ESP_OK) {
+            snprintf(title, sizeof(title), "%s", card.title);
+        }
+        if (title[0] != '\0') {
+            snprintf(out, len, "已把第 %u 号任务改成「%s」", (unsigned)ck->task_id, title);
+        } else {
+            snprintf(out, len, "第 %u 号任务已改好", (unsigned)ck->task_id);
+        }
+        break;
+    }
     case TOOL_CLEAR_TASKS: {
         /* 一次把整个任务栏倒空 —— 挨个删会碰上序号漂移（删掉前面几条，
            后面几号的编号就指错人了），而且一轮最多只能发 4 个工具调用。 */
@@ -583,7 +615,10 @@ static void on_tool(const llm_tool_t *tool, void *ctx)
     round->items[idx].name = s_tool_acc.name[gi];
     round->items[idx].arguments = s_tool_acc.args[gi];
 
-    tool_check_t ck;
+    /* 判定结果放静态区，不占会话任务的栈 ——
+       tool_check_t 里现在带着「改任务参数」（250 字节），
+       而会话任务的栈要留给 TLS 握手。判定是单线程的（只有一个会话任务），安全。 */
+    static tool_check_t ck;
     tool_check(tool->name, tool->args, &ck);
 
     char result[TOOL_ACC_RESULT_MAX];

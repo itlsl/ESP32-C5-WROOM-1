@@ -901,6 +901,135 @@ static void test_describe_user(void)
     clear_all();
 }
 
+/**
+ * 改任务：只改给了的字段，其余沿用旧的，**位置不变**。
+ *
+ * 「位置不变」是这个功能的核心约定：用户说「把第 2 条改成 8 点」，
+ * 改完它还是第 2 条 —— 别的任务不许跟着挪。
+ * 而且**重启后也得是这样**（位置号要落盘）。
+ */
+static void test_modify(void)
+{
+    printf("改任务：只改给了的字段，位置不变\n");
+    clear_all();
+
+    /* 建三个需求（最后建的排最前）：运动(1) 休息(2) 喝水(3) */
+    uint32_t g[3];
+    const char *names[3] = {"喝水", "休息", "运动"};
+    for (int i = 0; i < 3; i++) {
+        g[i] = task_group_alloc();
+        task_req_t r = base_timer();
+        r.group_id = g[i];
+        snprintf(r.title, sizeof(r.title), "%s提醒", names[i]);
+        CHECK(task_add(&r, NULL) == ESP_OK, "第 %d 个需求应该能建", i + 1);
+    }
+    CHECK(task_group_seq_of(g[2]) == 1, "运动应该是第 1 号");
+    CHECK(task_group_seq_of(g[1]) == 2, "休息应该是第 2 号");
+    CHECK(task_group_seq_of(g[0]) == 3, "喝水应该是第 3 号");
+
+    /* 记下第 2 号那条改之前的到期时刻 */
+    task_card_t card;
+    CHECK(task_queue_at(1, &card) == ESP_OK, "应该能取到第 2 张卡");
+    task_t before;
+    CHECK(task_get(card.task_ids[0], &before) == ESP_OK, "应该能取到原来的规则");
+    int64_t due_before = before.due_at;
+
+    /* 只改标题 */
+    task_modify_t mod;
+    memset(&mod, 0, sizeof(mod));
+    snprintf(mod.title, sizeof(mod.title), "午休提醒");
+    mod.has_title = 1;
+    char reason[96] = "";
+    CHECK(task_modify_group(g[1], &mod, reason, sizeof(reason)) == ESP_OK,
+          "改第 2 号应该成功：%s", reason);
+
+    /* 改完之后这条的**组号变了**（是重建出来的一条），但**位置没变**。
+       所以下面都用「第 2 张卡的组号」来定位这条，不再用旧的 g[1]。 */
+    CHECK(task_queue_at(1, &card) == ESP_OK, "应该还能取到第 2 张卡");
+    uint32_t g_new = card.group_id;
+
+    /* ★ 位置没变 */
+    CHECK(task_group_seq_of(g_new) == 2, "改完还是第 2 号，实际 %d", task_group_seq_of(g_new));
+    CHECK(task_queue_count() == 3, "还是三条需求，实际 %d", task_queue_count());
+    CHECK(task_group_seq_of(g[2]) == 1, "第 1 号不该动，实际 %d", task_group_seq_of(g[2]));
+    CHECK(task_group_seq_of(g[0]) == 3, "第 3 号不该动，实际 %d", task_group_seq_of(g[0]));
+
+    /* 标题改了；没提的时间、动作沿用旧的 */
+    CHECK(strcmp(card.title, "午休提醒") == 0, "标题应该改了，实际「%s」", card.title);
+    task_t after;
+    CHECK(task_get(card.task_ids[0], &after) == ESP_OK, "应该能取到改完的规则");
+    CHECK(after.due_at == due_before, "没提时间，到期时刻应该原样保留（%lld vs %lld）",
+          (long long)after.due_at, (long long)due_before);
+    CHECK(after.action.relay_ch == 1, "没提动作，通道应该沿用，实际 %d",
+          after.action.relay_ch);
+
+    /* 改时间：给「每天几点」 */
+    memset(&mod, 0, sizeof(mod));
+    mod.has_daily = 1;
+    mod.daily_hour = 8;
+    mod.daily_min = 30;
+    CHECK(task_modify_group(g_new, &mod, reason, sizeof(reason)) == ESP_OK,
+          "改成每天 8:30 应该成功：%s", reason);
+    CHECK(task_queue_at(1, &card) == ESP_OK, "应该还能取到第 2 张卡");
+    g_new = card.group_id;
+    CHECK(task_group_seq_of(g_new) == 2, "改完还是第 2 号，实际 %d", task_group_seq_of(g_new));
+    CHECK(task_get(card.task_ids[0], &after) == ESP_OK, "应该能取到改完的规则");
+    CHECK(after.daily_hour == 8 && after.daily_min == 30, "每天几点应该改了，实际 %u:%u",
+          after.daily_hour, after.daily_min);
+    CHECK(after.period_sec == 86400, "每天一次应该是 86400 秒，实际 %d", after.period_sec);
+
+    /* 改动作：换一路继电器 */
+    memset(&mod, 0, sizeof(mod));
+    mod.has_act = 1;
+    mod.act.act = TASK_ACT_RELAY;
+    mod.act.relay_ch = 2;
+    mod.act.relay_on = true;
+    CHECK(task_modify_group(g_new, &mod, reason, sizeof(reason)) == ESP_OK,
+          "改成开继电器 2 应该成功：%s", reason);
+    CHECK(task_queue_at(1, &card) == ESP_OK, "应该还能取到第 2 张卡");
+    g_new = card.group_id;
+    CHECK(task_get(card.task_ids[0], &after) == ESP_OK, "应该能取到改完的规则");
+    CHECK(after.action.relay_ch == 2 && after.action.relay_on, "动作应该改了，实际 %d/%d",
+          after.action.relay_ch, after.action.relay_on);
+
+    /* 改出一个不合法的时间 → 拒绝，而且旧的那条原样不动 */
+    memset(&mod, 0, sizeof(mod));
+    mod.has_daily = 1;
+    mod.daily_hour = 30; /* 30 点不存在的 */
+    mod.daily_min = 0;
+    CHECK(task_modify_group(g_new, &mod, reason, sizeof(reason)) != ESP_OK,
+          "30 点应该被拒");
+    CHECK(task_queue_count() == 3, "被拒之后任务数不该变，实际 %d", task_queue_count());
+    CHECK(task_queue_at(1, &card) == ESP_OK, "被拒之后第 2 张卡还在");
+    CHECK(task_get(card.task_ids[0], &after) == ESP_OK, "被拒之后规则还在");
+    CHECK(after.action.relay_ch == 2, "被拒之后内容不该变，实际 %d", after.action.relay_ch);
+
+    /* 改一个不存在的需求 → 拒绝 */
+    CHECK(task_modify_group(9999, &mod, reason, sizeof(reason)) == ESP_ERR_NOT_FOUND,
+          "改不存在的需求应该被拒");
+
+    /* ★ 重启后顺序还是对的（位置号落盘了） */
+    int max = 0;
+    task_t *table = task_table(&max);
+    int n = task_count();
+    task_t backup[TASK_MAX];
+    memcpy(backup, table, (size_t)n * sizeof(task_t));
+    memset(table, 0, (size_t)n * sizeof(task_t));
+    memcpy(table, backup, (size_t)n * sizeof(task_t));
+    task_loaded(n);
+
+    CHECK(task_queue_count() == 3, "重启后还是三条需求，实际 %d", task_queue_count());
+    const char *want[3] = {"运动提醒", "午休提醒", "喝水提醒"};
+    for (int i = 0; i < 3; i++) {
+        task_card_t c2;
+        CHECK(task_queue_at(i, &c2) == ESP_OK, "重启后应该能取到第 %d 张卡", i + 1);
+        CHECK(strcmp(c2.title, want[i]) == 0,
+              "重启后第 %d 张卡应该是「%s」，实际「%s」", i + 1, want[i], c2.title);
+    }
+
+    clear_all();
+}
+
 int main(void)
 {
     task_set_now_cb(fake_now);
@@ -927,6 +1056,7 @@ int main(void)
     test_group_seq();
     test_clear_all();
     test_queue();
+    test_modify();
     test_describe_user();
 
     if (g_failures == 0) {

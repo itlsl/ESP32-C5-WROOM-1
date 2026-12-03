@@ -163,6 +163,13 @@ function render(d) {
   /* 模型状态灯：设备说能用就是绿的 */
   setLed(d.llm_ok, d.llm_ok ? '' : (d.llm_reason || '模型不可用'));
 
+  /* 任务页橙框右上角：设备自己的时间（跟任务到期时间同一个时钟）。
+     板子还没对过时 time 是空串 —— 显示 --:--:--，不显示假时间。 */
+  const clock = $('taskClock');
+  if (clock) {
+    clock.textContent = d.time || '--:--:--';
+  }
+
   $('settingsSsid').textContent = d.sta ? d.ssid || '--' : '--';
 
   /* 背光亮度：上限由固件给（板上 R15 限流电阻决定的电流上限） */

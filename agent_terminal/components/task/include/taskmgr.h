@@ -140,6 +140,18 @@ typedef struct {
 typedef struct {
     uint32_t id;
     uint32_t group_id;     /**< 需求组：同一句话拆出的多条任务归为一组显示 */
+    /**
+     * @brief 需求在任务栏里的位置（**越大越靠前**）。同组所有规则共用一个值。
+     *
+     * 为什么要有它：任务栏的顺序以前是**隐式**的 —— 队列不落盘，
+     * 重启后靠「规则编号从大到小、新的插队头」重建。所以「删了旧的、塞个新的」
+     * 这条路走不通：重启后新的会跑到最前面，位置就变了。
+     * 有了它，替换任务时新需求**继承旧需求的位置号**，位置就稳住了。
+     *
+     * 老记录没有这个字段（读出来是 0）—— 排序时按「位置号相同则规则编号大的在前」
+     * 兜底，正好复现老行为。
+     */
+    uint32_t pos;
     uint8_t type;          /**< task_type_t */
     uint8_t state;         /**< task_state_t */
     uint8_t step_count;    /**< 流程任务的总步数 */
@@ -191,7 +203,54 @@ typedef struct {
     task_action_t act;      /**< 定时/条件任务的动作 */
     uint8_t step_count;     /**< 流程任务的步数 */
     task_step_t steps[TASK_STEP_MAX];
+
+    /**
+     * @brief >0 = 沿用原来的到期时刻（改任务时用；新建任务时恒为 0）。
+     *
+     * 「30分钟后关灯」这种延迟型定时任务，**到期时刻没法反推成分钟数**
+     * （建完之后时间已经过去一半了）。所以改任务时如果用户没提时间，
+     * 就把这个字段设成旧任务的到期时刻 —— 原样保留，一个字都不动。
+     */
+    int64_t keep_due_at;
 } task_req_t;
+
+/**
+ * @brief 「改一条任务」的输入：**只写要改的字段，没写的沿用原来的**。
+ *
+ * 为什么不是「给一份完整的新定义」：用户在会话里说「把第 2 条改成 8 点」，
+ * 模型手上只有任务栏清单里的那一条 —— 完整定义要它把动作、通道再抄一遍，
+ * 抄漏一个字段这次修改就白费（而且**一次对话只有一轮工具机会**，没机会补）。
+ * 增量改法让模型只说变化的部分，剩下的由设备从旧任务里继承。
+ *
+ * 每个字段后面的 `has_` 标志就是「模型给没给」—— 0/1 是合法取值，
+ * 不能拿值本身当「给没给」的判断。
+ */
+typedef struct {
+    uint8_t has_kind;    /**< 改任务类型 */
+    uint8_t type;        /**< task_type_t */
+    uint8_t has_title;   /**< 改任务名 */
+    char title[TASK_TITLE_MAX];
+    uint8_t has_source;  /**< 改「用户当初的原话」 */
+    char source[TASK_SOURCE_MAX];
+    uint8_t has_delay;   /**< 改「多久以后做」（分钟） */
+    int32_t delay_minutes;
+    uint8_t has_repeat;  /**< 改「每隔多久做一次」（分钟） */
+    int32_t repeat_minutes;
+    uint8_t has_daily;   /**< 改「每天几点做」 */
+    int32_t daily_hour;
+    int32_t daily_min;
+    uint8_t has_temp;    /**< 改条件阈值（摄氏度） */
+    float cond_temp;
+    uint8_t has_above;   /**< 改条件方向（1=高于才做，0=低于才做） */
+    uint8_t cond_above;
+    uint8_t has_hold;    /**< 改「条件要持续几分钟」 */
+    int32_t cond_hold_minutes;
+    uint8_t has_act;     /**< 改动作（继电器/背光/提醒） */
+    task_action_t act;
+    uint8_t has_steps;   /**< 改流程的步骤（整组替换） */
+    uint8_t step_count;
+    task_step_t steps[TASK_STEP_MAX];
+} task_modify_t;
 
 /** 任务执行完的通知（往会话里冒一条，让用户和模型都知道任务生效了）。 */
 typedef void (*task_notify_cb_t)(const char *text, void *ctx);
@@ -250,6 +309,23 @@ uint32_t task_group_alloc(void);
  * @param group_id 组号
  */
 esp_err_t task_delete_group(uint32_t group_id);
+
+/**
+ * @brief 改一个需求：**只改模型给了的字段，其余沿用原来的**，位置不变。
+ *
+ * 做法是「按新内容重建一条需求，把旧的那条替换掉」——
+ * 重建出来的是全新的规则（新编号、新状态），旧的整条撤掉，
+ * 但**在任务栏里的位置不动**（新需求继承旧需求的位置号）。
+ *
+ * 判不过就啥也不动：旧任务原样留在原位，用户看到的还是原来那条。
+ *
+ * @param group_id   要改的需求组（**组号**，不是序号 —— 序号是给人看的）
+ * @param mod        要改哪些字段（没写的沿用旧的）
+ * @param reason     拒绝原因（放不下就不写）
+ * @param reason_len reason 缓冲长度
+ */
+esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
+                             char *reason, size_t reason_len);
 
 /**
  * @brief 暂停 / 恢复一个需求组里的全部任务。
@@ -358,6 +434,7 @@ typedef struct {
 typedef struct {
     uint32_t group_id;                    /**< 组号（存储标识，单调递增不复用） */
     uint32_t task_ids[TASK_RULES_PER_GROUP_MAX]; /**< 卡���底下挂的规则编号 */
+    uint32_t pos;                         /**< 位置号（越大越靠前）；替换任务时继承旧的 */
     uint8_t task_count;                   /**< 挂了几条规则 */
     char title[TASK_TITLE_MAX];           /**< 需求名（网页卡片上的标题） */
     char source[TASK_SOURCE_MAX];         /**< 用户当初的原话 */

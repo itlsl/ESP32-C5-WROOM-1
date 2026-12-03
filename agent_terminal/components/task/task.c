@@ -31,10 +31,22 @@ static uint32_t s_next_id = 1;
 static uint32_t s_next_group = 1;
 
 /**
+ * @brief 下一个位置号。单调递增，**越大越靠前**。
+ *
+ * 位置号是需求在任务栏里的「座次」，跟队列下标不是一回事：
+ * 下标会随增删漂移，位置号不会 —— 它跟着需求走，改任务时继承过去，
+ * 所以「改了第 2 条，它还是第 2 条」。
+ *
+ * 老记录没有位置号（读出来是 0），所以这里从 1 开始往后排，
+ * 老的全在 0，新的一律排在它们前面。
+ */
+static uint32_t s_next_pos = 1;
+
+/**
  * 任务栏队列 —— 最多 TASK_GROUP_MAX 张卡片。
  *
  * **队列就是任务栏本身**：新需求从队尾进来，删掉中间一张后面的往前挪，
- * 满了就拒绝新建。卡片只存「结构」（挂哪几条规则、标题、来源），
+ * 满了就拒绝新建。卡片只存「结构」（挂哪几条规则、标题、来源、位置号），
  * 类型和状态现算（规则暂停了，卡片就显示暂停）。
  */
 static task_card_t s_queue[TASK_GROUP_MAX];
@@ -117,6 +129,26 @@ static void queue_remove_at(int index)
             (size_t)(s_queue_count - index - 1) * sizeof(task_card_t));
     s_queue_count--;
     memset(&s_queue[s_queue_count], 0, sizeof(task_card_t));
+}
+
+/**
+ * @brief 把一张卡片插到队列里的第 index 个位置，后面的整体往后挪一格。
+ *
+ * 新建任务走 push（插队头）；**替换**任务走这里 ——
+ * 把重建出来的新卡片插回旧卡片原来的位置，位置就一点没变。
+ */
+static void queue_insert_at(int index, const task_card_t *card)
+{
+    if (index < 0) {
+        index = 0;
+    }
+    if (index > s_queue_count) {
+        index = s_queue_count;
+    }
+    memmove(&s_queue[index + 1], &s_queue[index],
+            (size_t)(s_queue_count - index) * sizeof(task_card_t));
+    s_queue[index] = *card;
+    s_queue_count++;
 }
 
 /**
@@ -280,11 +312,17 @@ esp_err_t task_check(task_req_t *req, char *reason, size_t reason_len)
     case TASK_TYPE_TIMER: {
         bool has_delay = req->delay_minutes > 0;
         bool has_daily = req->daily_hour >= 0 && req->daily_min >= 0;
+        /* 改任务时用户没提时间 → keep_due_at 带上原来的到期时刻 */
+        bool has_keep = req->keep_due_at > 0;
         if (has_delay && has_daily) {
             say(reason, reason_len, "「多久以后」和「每天几点」只能给一个");
             return ESP_ERR_INVALID_ARG;
         }
-        if (!has_delay && !has_daily) {
+        if (has_keep && (has_delay || has_daily)) {
+            say(reason, reason_len, "沿用原来的时间和给个新的时间只能选一个");
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (!has_delay && !has_daily && !has_keep) {
             say(reason, reason_len, "定时任务得说清楚什么时候做");
             return ESP_ERR_INVALID_ARG;
         }
@@ -324,7 +362,7 @@ esp_err_t task_check(task_req_t *req, char *reason, size_t reason_len)
             return ESP_ERR_INVALID_ARG;
         }
         if (req->delay_minutes > 0 || req->repeat_minutes > 0 ||
-            req->daily_hour >= 0) {
+            req->daily_hour >= 0 || req->keep_due_at > 0) {
             say(reason, reason_len, "条件任务不用给时间，它自己会等条件满足");
             return ESP_ERR_INVALID_ARG;
         }
@@ -341,8 +379,13 @@ esp_err_t task_check(task_req_t *req, char *reason, size_t reason_len)
         }
         bool has_delay = req->delay_minutes > 0;
         bool has_daily = req->daily_hour >= 0 && req->daily_min >= 0;
+        bool has_keep = req->keep_due_at > 0;
         if (has_delay && has_daily) {
             say(reason, reason_len, "「多久以后」和「每天几点」只能给一个");
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (has_keep && (has_delay || has_daily)) {
+            say(reason, reason_len, "沿用原来的时间和给个新的时间只能选一个");
             return ESP_ERR_INVALID_ARG;
         }
         if (req->delay_minutes > 43200) {
@@ -966,8 +1009,16 @@ static void fill_task(task_t *t, const task_req_t *req, int64_t now)
     case TASK_TYPE_TIMER:
         t->action = req->act;
         if (req->daily_hour >= 0 && req->daily_min >= 0) {
+            /* 「每天几点」：把是几点记下来 ——
+               改任务时要靠它反推「原来是每天几点」（否则只剩一个到期时刻） */
+            t->daily_hour = (uint8_t)req->daily_hour;
+            t->daily_min = (uint8_t)req->daily_min;
             t->due_at = next_daily(now, req->daily_hour, req->daily_min);
             t->period_sec = 86400;
+        } else if (req->keep_due_at > 0) {
+            /* 改任务时用户没提时间 —— 原样保留原来的到期时刻，一个字都不动 */
+            t->due_at = req->keep_due_at;
+            t->period_sec = (req->repeat_minutes > 0) ? req->repeat_minutes * 60 : 0;
         } else {
             t->due_at = now + (int64_t)req->delay_minutes * 60;
             t->period_sec = (req->repeat_minutes > 0) ? req->repeat_minutes * 60 : 0;
@@ -991,6 +1042,10 @@ static void fill_task(task_t *t, const task_req_t *req, int64_t now)
             t->daily_min = (uint8_t)req->daily_min;
             t->due_at = next_daily(now, req->daily_hour, req->daily_min);
             t->period_sec = 86400;
+        } else if (req->keep_due_at > 0) {
+            /* 改任务时用户没提时间 —— 原样保留原来的到期时刻 */
+            t->due_at = req->keep_due_at;
+            t->period_sec = 0;
         } else {
             t->due_at = now + (int64_t)req->delay_minutes * 60;
             t->period_sec = 0;
@@ -1001,14 +1056,23 @@ static void fill_task(task_t *t, const task_req_t *req, int64_t now)
     }
 }
 
-esp_err_t task_add(task_req_t *req, uint32_t *out_id)
+/**
+ * @brief 建一条规则（**只建规则，不碰卡片**）。
+ *
+ * 卡片由调用方管 —— 新建任务时卡片插队头，替换任务时卡片插回原来的位置。
+ * 拆成两半是因为这两件事要分开控制。
+ *
+ * 拆开的另一个好处：**能先建新的、成功了再撤旧的**。
+ * 替换任务时如果新规则建不出来（表满了之类），旧需求原样留在原位，
+ * 用户不会遇到「改个任务把原来那条弄丢了」。
+ *
+ * @param req      请求（会被就地修正：亮度的钳制结果写回这里）
+ * @param group_id 归到哪个需求组
+ * @param pos      位置号（同组所有规则共用一个）
+ * @param out_id   新规则的编号（可传 NULL）
+ */
+static esp_err_t add_rule(task_req_t *req, uint32_t group_id, uint32_t pos, uint32_t *out_id)
 {
-    char reason[72];
-    esp_err_t err = task_check(req, reason, sizeof(reason));
-    if (err != ESP_OK) {
-        return err;
-    }
-
     int64_t now = now_sec();
     if (now < 0) {
         /* 没有墙钟就没法算「什么时候到期」。条件任务不需要时间，可以建。 */
@@ -1018,6 +1082,37 @@ esp_err_t task_add(task_req_t *req, uint32_t *out_id)
         now = 0;
     }
 
+    if (group_rule_count(group_id) >= TASK_RULES_PER_GROUP_MAX) {
+        return ESP_ERR_NO_MEM; /* 一条需求最多 3 条规则 */
+    }
+    if (s_count >= TASK_MAX) {
+        reclaim();
+        if (s_count >= TASK_MAX) {
+            return ESP_ERR_NO_MEM; /* 表满且没有可回收的已完成任务 */
+        }
+    }
+
+    task_t *slot = &s_tasks[s_count];
+    fill_task(slot, req, now);
+    slot->group_id = group_id;
+    slot->pos = pos;
+    s_count++;
+
+    task_store_save(slot);
+    if (out_id != NULL) {
+        *out_id = slot->id;
+    }
+    return ESP_OK;
+}
+
+esp_err_t task_add(task_req_t *req, uint32_t *out_id)
+{
+    char reason[72];
+    esp_err_t err = task_check(req, reason, sizeof(reason));
+    if (err != ESP_OK) {
+        return err;
+    }
+
     /* 组号没给就自己开一个 —— 单独建的一条任务自成一组 */
     if (req->group_id == 0) {
         req->group_id = task_group_alloc();
@@ -1025,6 +1120,7 @@ esp_err_t task_add(task_req_t *req, uint32_t *out_id)
 
     /* 这条需求在队列里的位置。没有 = 新需求，要占一个队列格子 */
     int idx = queue_find(req->group_id);
+    uint32_t pos;
     if (idx < 0) {
         /* 队列满了先看看有没有办完的老需求能走 */
         if (s_queue_count >= TASK_GROUP_MAX) {
@@ -1033,9 +1129,12 @@ esp_err_t task_add(task_req_t *req, uint32_t *out_id)
                 return ESP_ERR_NO_MEM;
             }
         }
+        /* 新需求排最前面 —— 位置号取最大的那个 */
+        pos = s_next_pos++;
         task_card_t card;
         memset(&card, 0, sizeof(card));
         card.group_id = req->group_id;
+        card.pos = pos;
         copy_text(card.title, sizeof(card.title), req->title);
         copy_text(card.source, sizeof(card.source), req->source);
         esp_err_t err = task_queue_push(&card);
@@ -1043,33 +1142,27 @@ esp_err_t task_add(task_req_t *req, uint32_t *out_id)
             return err;
         }
         idx = 0; /* 新任务插在队头 —— 就是它 */
-    } else if (s_queue[idx].task_count >= TASK_RULES_PER_GROUP_MAX) {
-        return ESP_ERR_NO_MEM; /* 一条需求最多 3 条规则 */
-    }
-
-    if (s_count >= TASK_MAX) {
-        reclaim();
-        if (s_count >= TASK_MAX) {
-            /* 规则表也满了。刚才给新需求占的队列格子还没挂上规则，还回去 */
-            if (s_queue[idx].task_count == 0) {
-                queue_remove_at(idx);
-            }
-            return ESP_ERR_NO_MEM; /* 表满且没有可回收的已完成任务 */
+    } else {
+        if (s_queue[idx].task_count >= TASK_RULES_PER_GROUP_MAX) {
+            return ESP_ERR_NO_MEM; /* 一条需求最多 3 条规则 */
         }
+        pos = s_queue[idx].pos; /* 同一组里的第 2、3 条规则沿用同一个位置号 */
     }
 
-    task_t *slot = &s_tasks[s_count];
-    fill_task(slot, req, now);
-    s_count++;
+    uint32_t rule_id = 0;
+    err = add_rule(req, req->group_id, pos, &rule_id);
+    if (err != ESP_OK) {
+        /* 规则没建成 —— 刚给新需求占的队列格子还回去 */
+        if (s_queue[idx].task_count == 0) {
+            queue_remove_at(idx);
+        }
+        return err;
+    }
 
     /* 把新规则挂到卡片上 */
-    if (s_queue[idx].task_count < TASK_RULES_PER_GROUP_MAX) {
-        s_queue[idx].task_ids[s_queue[idx].task_count++] = slot->id;
-    }
-
-    task_store_save(slot);
+    s_queue[idx].task_ids[s_queue[idx].task_count++] = rule_id;
     if (out_id != NULL) {
-        *out_id = slot->id;
+        *out_id = rule_id;
     }
     return ESP_OK;
 }
@@ -1201,6 +1294,177 @@ esp_err_t task_delete_group(uint32_t group_id)
     for (int i = 0; i < n; i++) {
         task_delete(ids[i]);
     }
+    return ESP_OK;
+}
+
+/**
+ * @brief 把一条旧任务翻译成「建任务的请求」，当改任务的底子。
+ *
+ * 反推有两处翻译不了，只能 special case：
+ *   - 「30分钟后」这种延迟型定时任务，到期时刻没法反推成分钟数
+ *     （建完之后时间已经过去一半了）→ 用 keep_due_at 原样带过去；
+ *   - 「每天几点」能精确反推（小时/分钟存在规则里）。
+ */
+static void old_task_to_req(const task_t *old, task_req_t *req)
+{
+    memset(req, 0, sizeof(*req));
+    req->type = old->type;
+    copy_text(req->title, sizeof(req->title), old->title);
+    copy_text(req->source, sizeof(req->source), old->source);
+    req->act = old->action;
+    req->cond_temp = old->cond_temp;
+    req->cond_above = old->cond_above;
+    req->cond_hold_minutes = old->cond_hold_sec / 60;
+    req->step_count = old->step_count;
+    memcpy(req->steps, old->steps, sizeof(req->steps));
+
+    /* 「每天几点」用 -1 表示「不用」—— 0 是合法的「每天 0 点」，不能拿 0 当默认值 */
+    req->daily_hour = -1;
+    req->daily_min = -1;
+    if (old->daily_hour != 0xFF) {
+        req->daily_hour = old->daily_hour;
+        req->daily_min = old->daily_min;
+    } else {
+        req->keep_due_at = old->due_at;
+    }
+    /* 重复间隔：period_sec = 间隔 × 60；每天一次是 86400，不算重复间隔 */
+    if (old->period_sec > 0 && old->period_sec != 86400) {
+        req->repeat_minutes = old->period_sec / 60;
+    }
+}
+
+esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
+                             char *reason, size_t reason_len)
+{
+    if (mod == NULL) {
+        say(reason, reason_len, "改任务的参数是空的");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* 老需求在队列里的位置 —— 改完之后新需求要放回这儿 */
+    int idx = queue_find(group_id);
+    if (idx < 0) {
+        say(reason, reason_len, "任务栏里没有这一条");
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (s_queue[idx].task_count == 0) {
+        say(reason, reason_len, "这一条底下没有规则，改不了");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* 组里的第一条规则撑着这条需求的定义（标题、时间、动作都在它身上） */
+    uint32_t first_id = s_queue[idx].task_ids[0];
+    const task_t *old = NULL;
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].id == first_id) {
+            old = &s_tasks[i];
+            break;
+        }
+    }
+    if (old == NULL) {
+        say(reason, reason_len, "这一条的需求找不到了");
+        return ESP_ERR_NOT_FOUND;
+    }
+    /* 正在跑的流程任务不给改 —— 它正站在某一步的中间 */
+    if (old->state == TASK_ST_RUNNING) {
+        say(reason, reason_len, "任务正在执行中，等它跑完再改");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* 老内容当底子，模型给的盖上去 */
+    task_req_t req;
+    old_task_to_req(old, &req);
+
+    if (mod->has_kind) {
+        req.type = mod->type;
+    }
+    if (mod->has_title) {
+        copy_text(req.title, sizeof(req.title), mod->title);
+    }
+    if (mod->has_source) {
+        copy_text(req.source, sizeof(req.source), mod->source);
+    }
+    if (mod->has_delay) {
+        req.delay_minutes = mod->delay_minutes;
+        req.daily_hour = -1; /* 「每天几点」和「多久以后」只能留一个 */
+        req.daily_min = -1;
+        req.keep_due_at = 0;
+    }
+    if (mod->has_daily) {
+        req.daily_hour = mod->daily_hour;
+        req.daily_min = mod->daily_min;
+        req.delay_minutes = 0;
+        req.keep_due_at = 0;
+    }
+    if (mod->has_repeat) {
+        req.repeat_minutes = mod->repeat_minutes;
+    }
+    if (mod->has_temp) {
+        req.cond_temp = mod->cond_temp;
+    }
+    if (mod->has_above) {
+        req.cond_above = mod->cond_above;
+    }
+    if (mod->has_hold) {
+        req.cond_hold_minutes = mod->cond_hold_minutes;
+    }
+    if (mod->has_act) {
+        req.act = mod->act;
+    }
+    if (mod->has_steps) {
+        req.step_count = mod->step_count;
+        memcpy(req.steps, mod->steps, sizeof(req.steps));
+    }
+
+    /* 类型变了，时间那几项得跟着清 —— 条件任务没有到期时刻这回事 */
+    if (req.type == TASK_TYPE_COND) {
+        req.delay_minutes = 0;
+        req.repeat_minutes = 0;
+        req.daily_hour = -1;
+        req.daily_min = -1;
+        req.keep_due_at = 0;
+    }
+
+    /* 判定：判不过就啥也不动 —— 旧需求原样留在原位 */
+    char why[72];
+    if (task_check(&req, why, sizeof(why)) != ESP_OK) {
+        say(reason, reason_len, "%s", why);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* 位置号继承旧的 —— 这就是「改了还是第几条」的关键 */
+    uint32_t pos = s_queue[idx].pos;
+
+    /* ① 先把新规则建出来。建不出来就到此为止，旧需求一根汗毛都没动 */
+    uint32_t new_gid = task_group_alloc();
+    req.group_id = new_gid;
+    uint32_t new_rule = 0;
+    esp_err_t err = add_rule(&req, new_gid, pos, &new_rule);
+    if (err != ESP_OK) {
+        /* 不用 esp_err_to_name —— 这一层要能在主机上编译（单元测试） */
+        say(reason, reason_len, "新任务建不出来（表满了？），这条还是原来那条");
+        return err;
+    }
+
+    /* ② 撤掉旧需求（卡片 + 它挂着的规则） */
+    uint32_t old_ids[TASK_RULES_PER_GROUP_MAX];
+    int n = s_queue[idx].task_count;
+    memcpy(old_ids, s_queue[idx].task_ids, sizeof(old_ids));
+    queue_remove_at(idx);
+    for (int i = 0; i < n; i++) {
+        task_delete(old_ids[i]);
+    }
+
+    /* ③ 新卡片插回原来的位置 —— 任务栏里第几条没变 */
+    task_card_t card;
+    memset(&card, 0, sizeof(card));
+    card.group_id = new_gid;
+    card.pos = pos;
+    copy_text(card.title, sizeof(card.title), req.title);
+    copy_text(card.source, sizeof(card.source), req.source);
+    card.task_ids[card.task_count++] = new_rule;
+    queue_insert_at(idx, &card);
+
     return ESP_OK;
 }
 
@@ -1361,13 +1625,45 @@ static void drop_overflow_groups(void)
 }
 
 /**
+ * @brief a 该排在 b 前面吗？
+ *
+ * 位置号大的在前；位置号一样（老数据没位置号）时，规则编号大的在前
+ * —— 编号单调递增 = 创建顺序，最新的那个在前，跟老行为一致。
+ */
+static bool card_before(const task_card_t *a, const task_card_t *b)
+{
+    if (a->pos != b->pos) {
+        return a->pos > b->pos;
+    }
+    uint32_t a_id = (a->task_count > 0) ? a->task_ids[0] : 0;
+    uint32_t b_id = (b->task_count > 0) ? b->task_ids[0] : 0;
+    return a_id > b_id;
+}
+
+/** 按位置号给队列排序（最多 5 张卡片，插入排序够了）。 */
+static void sort_queue_by_pos(void)
+{
+    for (int i = 1; i < s_queue_count; i++) {
+        task_card_t tmp = s_queue[i];
+        int j = i - 1;
+        while (j >= 0 && card_before(&tmp, &s_queue[j])) {
+            s_queue[j + 1] = s_queue[j];
+            j--;
+        }
+        s_queue[j + 1] = tmp;
+    }
+}
+
+/**
  * @brief 从规则表重建任务栏队列（老数据迁移用）。
  *
  * 老版本 NVS 里只有规则、没有队列记录 —— 开机时按 group_id 把规则归堆。
  *
- * 规则表按编号升序（编号单调递增 = 创建顺序），而**新任务排在队列最前面**，
- * 所以这里正着扫、每遇到一个新组就插到队头 —— 扫到最后，
- * 队列里就是「最新的需求在最前面」，跟重启前一样。
+ * 归完堆再按**位置号**排序：位置号大的在前 —— 这就是运行时的顺序
+ * （新建排最前、替换保持原位）。
+ *
+ * 老记录没有位置号（全是 0），这时靠「组里最小的规则编号大的在前」兜底 ——
+ * 正好是原来的行为（最新的需求在最前面）。
  */
 static void rebuild_queue_from_rules(void)
 {
@@ -1381,6 +1677,7 @@ static void rebuild_queue_from_rules(void)
             task_card_t card;
             memset(&card, 0, sizeof(card));
             card.group_id = s_tasks[i].group_id;
+            card.pos = s_tasks[i].pos;
             copy_text(card.title, sizeof(card.title), s_tasks[i].title);
             copy_text(card.source, sizeof(card.source), s_tasks[i].source);
             task_queue_push(&card);
@@ -1390,6 +1687,7 @@ static void rebuild_queue_from_rules(void)
             s_queue[idx].task_ids[s_queue[idx].task_count++] = s_tasks[i].id;
         }
     }
+    sort_queue_by_pos();
 }
 
 /**
@@ -1425,12 +1723,16 @@ void task_loaded(int count)
     s_count = count;
     uint32_t max_id = 0;
     uint32_t max_group = 0;
+    uint32_t max_pos = 0;
     for (int i = 0; i < s_count; i++) {
         if (s_tasks[i].id > max_id) {
             max_id = s_tasks[i].id;
         }
         if (s_tasks[i].group_id > max_group) {
             max_group = s_tasks[i].group_id;
+        }
+        if (s_tasks[i].pos > max_pos) {
+            max_pos = s_tasks[i].pos;
         }
         /* 老记录没有组号（字段是后加的）—— 每条自己成一组，
            别让它们全挤进 group 0 变成一个大需求 */
@@ -1458,6 +1760,10 @@ void task_loaded(int count)
     }
     if (max_group >= s_next_group) {
         s_next_group = max_group + 1;
+    }
+    /* 位置号接着往下排 —— 撞号会让排序退化，任务栏顺序就乱了 */
+    if (max_pos >= s_next_pos) {
+        s_next_pos = max_pos + 1;
     }
 }
 

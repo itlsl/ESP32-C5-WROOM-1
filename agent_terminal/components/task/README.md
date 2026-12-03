@@ -49,13 +49,14 @@ esp_err_t task_group_at(int index, task_group_t *out);
 | 队列操作 | 什么时候发生 |
 |---|---|
 | **插到队头（第 1 号）** | 新建一条需求 —— **最新的排在最前面**，像聊天里新消息置顶 |
+| **插到原来的位置** | 改一条需求（`task_modify_group()`）—— 位置纹丝不动 |
 | **抽掉一张，后面的往前挪一格** | 删掉一条需求（任务栏的编号因此重排） |
 | **整个倒空** | `task_clear_all()`（用户说「把任务都删了」） |
 | **塞不进去就拒绝** | 队列满了（`CONFIG_TASK_GROUP_MAX`）—— 不悄悄挤掉老的 |
 
 底层是**两张表**：
 
-- **卡片表**（`task_card_t s_queue[5]`）：记「这个需求挂哪几条规则、标题、来源」。
+- **卡片表**（`task_card_t s_queue[5]`）：记「这个需求挂哪几条规则、标题、来源、位置号」。
 - **规则表**（`task_t s_tasks[15]`）：记规则本身（什么时候做、做什么）。
 
 卡片只存**结构**，类型和状态**现算现取**（规则被暂停了，卡片就显示「已暂停」，
@@ -68,6 +69,50 @@ esp_err_t task_queue_push(const task_card_t *card);  /* 队尾进；满了返回
 esp_err_t task_queue_remove(int index);              /* 抽掉一张，后面的往前挪 */
 uint32_t task_queue_group_id(int index);
 ```
+
+### 位置号：改了任务也还是第几条
+
+队列下标会随增删漂移（第 2 条删掉，第 3 条就变成第 2 条），
+所以「这条是第几号」**不能靠下标记住** —— 得给每条需求一个自己的**位置号**
+（`task_t.pos` / `task_card_t.pos`，**越大越靠前**），跟着它落进 NVS。
+
+| 场景 | 位置号怎么变 |
+|---|---|
+| 新建需求 | 取当前最大的那个 + 1 → 排在最前 |
+| **改一条需求** | **继承旧的那条** → 位置不变（改完还是第几号） |
+| 删掉一条 | 别的都不动 |
+
+⚠️ 位置号必须落盘：**队列本身不存 NVS**，开机时按位置号重建
+（`rebuild_queue_from_rules()`）。不落盘的话，重启后顺序就乱 ——
+「删旧建新」这条路尤其致命：新需求的规则编号更大，重建时会排到最前面，
+用户说的「第 2 条」就变成第 1 条了。
+
+老记录没有位置号（读出来是 0），排序时按「组里最小的规则编号大的在前」兜底 ——
+正好复现老行为（最新的需求在最前面）。
+
+### 改一条任务 = 重建 + 替换
+
+`task_modify_group()` 的做法：**按新内容重建一条需求，把旧的那条替换掉**。
+
+```
+① 拿旧需求的第一条规则 → 翻译成「建任务的请求」（没给的字段就是旧的值）
+② 盖上模型给的字段（只盖给了的）
+③ task_check() 判一遍 —— 判不过就到此为止，旧需求一根汗毛都没动
+④ 先把新规则建出来（失败也还是不动旧的）
+⑤ 撤掉旧需求（卡片 + 它挂着的规则）
+⑥ 新卡片插回原来的位置（位置号继承旧的）
+```
+
+⚠️ **第 ③ 步的判定在动手之前** —— 判不过（比如「30 点」这种不存在的时刻）
+旧任务原样留在原位，用户不会遇到「改个任务把原来那条弄丢了」。
+
+⚠️ **「没给」和「给了 0」是两回事**：模型说「改成 0 分钟后」和「没说时间」不一样，
+所以每个字段都带一个 `has_` 标志位（`task_modify_t`）。
+
+⚠️ **延迟型定时任务的时间没法反推成分钟数**（建完之后时间已经过去一半了），
+所以「用户没提时间」时走 `task_req_t.keep_due_at` —— 原样带过旧的到期时刻，
+一个字都不动。
+
 
 **两张表要一起动**：规则删光了，卡片也得撤（否则用户在任务栏里看得见、
 却删不掉）。`task_delete()` 负责这件事 —— 删完规则发现组空了就把卡片抽掉。
@@ -220,6 +265,9 @@ esp_err_t task_delete(uint32_t id);
 esp_err_t task_set_paused(uint32_t id, bool paused);
 uint32_t task_group_alloc(void);
 esp_err_t task_delete_group(uint32_t group_id);
+/* 改一条需求：只改 mod 里给了的字段，其余沿用旧的；位置不变 */
+esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
+                             char *reason, size_t reason_len);
 esp_err_t task_set_group_paused(uint32_t group_id, bool paused);
 void task_clear_all(int *out_groups, int *out_rules); /* 清空整个任务栏 */
 int      task_queue_count(void);
@@ -260,7 +308,7 @@ void task_set_now_cb(task_now_cb_t cb);          /* 注入墙钟（net 层校时
 | `task_store.c` | NVS 持久化：命名空间 `agent_task`，键 `t<id>`，值是一段紧凑 JSON |
 | `task_sched.c` | 调度任务：1 秒一 tick，到点执行 |
 | `task_internal.h` | 组件内部接口（存储层与调度层共用） |
-| `test/` | 主机端单元测试（16 组） |
+| `test/` | 主机端单元测试（17 组） |
 
 **逻辑与副作用是分开的**：`task.c` 里没有一句 `malloc`/`flash`/`relay_set`，
 所以判定逻辑能在主机上跑单元测试（`test/run_host_test.sh`）。

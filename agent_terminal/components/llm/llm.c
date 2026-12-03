@@ -72,10 +72,10 @@ extern const char globalsign_ca_pem_end[] asm("_binary_globalsign_gcc_r46_ca_pem
 /* esp_http_client 用 strlen() 取长度，所以 PEM 必须自己补 NUL 结尾
  * （EMBED_FILES 嵌进来的数据不带结尾的 NUL）。
  *
- * 大小按实际字节定：最大的一张是 wotrus（2527 字节），2560 够用。
+ * 大小按实际字节定：最大的一张是 wotrus（2191 字节），2304 够用。
  * 这块是静态内存，每省 1 字节都是给堆腾的 —— 握手时要一整块连续内存
  * 做 RSA-4096 验签（见 ca_selfcheck 的说明），静态区越大堆越碎。 */
-static char s_ca_pem[2560];
+static char s_ca_pem[2304];
 
 #define NVS_NAMESPACE "agent_llm"
 #define NVS_KEY_API_KEY "api_key"
@@ -474,6 +474,10 @@ esp_err_t llm_init(void)
 
 /* ---------------------------------------------------------------- 工具定义 */
 
+/** 上次验过的工具清单（用于跳过重复验证）。 */
+static const llm_tool_def_t *s_checked_tools;
+static size_t s_checked_count;
+
 /**
  * @brief 验一遍工具的 schema 合不合法。
  *
@@ -484,9 +488,19 @@ esp_err_t llm_init(void)
  *
  * 请求体本身是手拼的（见 llm_body.c）：拼完不用 cJSON 再解一遍，
  * 那会把堆切碎、又变成当初「请求体组装失败」的老毛病。
+ *
+ * 验过的结果**缓存**：工具定义是编译期常量，每轮请求都重新解析一遍
+ * 等于每 250ms 在堆上建 7 棵 cJSON 树再拆掉 —— 白白把堆切碎。
  */
 static bool tools_schemas_valid(const llm_tool_def_t *tools, size_t count)
 {
+    if (tools == NULL || count == 0) {
+        return true;
+    }
+    /* 同一份工具定义（同一地址、同一张 schema 串）验过一次就不必再验 */
+    if (tools == s_checked_tools && count == s_checked_count) {
+        return true;
+    }
     for (size_t i = 0; i < count; i++) {
         if (tools[i].name == NULL || tools[i].name[0] == '\0' ||
             tools[i].parameters == NULL || tools[i].parameters[0] == '\0') {
@@ -501,6 +515,8 @@ static bool tools_schemas_valid(const llm_tool_def_t *tools, size_t count)
         }
         cJSON_Delete(schema);
     }
+    s_checked_tools = tools;
+    s_checked_count = count;
     return true;
 }
 

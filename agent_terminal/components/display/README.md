@@ -25,13 +25,6 @@
 ```c
 esp_err_t display_init(void);
 esp_err_t display_backlight_set(bool on);
-esp_err_t display_fill_rect(int x, int y, int w, int h, uint16_t color);
-esp_err_t display_fill_screen(uint16_t color);
-esp_err_t display_draw_area(int x, int y, int w, int h, const uint16_t *pixels);
-esp_err_t display_draw_test_pattern(void);
-esp_err_t display_draw_image(void);   /* 刷内嵌的小智 logo */
-esp_err_t display_push_frame(const uint16_t *frame);  /* 刷调用方合成好的一整帧 */
-esp_err_t display_copy_logo(uint16_t *dst);           /* 把内嵌图拷进调用方的缓冲 */
 esp_err_t display_push_band(int y, int rows, const uint16_t *pixels); /* 刷一条横向分区，返回时 DMA 已完成 */
 esp_err_t display_copy_logo_band(int y, int rows, uint16_t *dst);     /* 拷小智图的某几行 */
 ```
@@ -63,27 +56,34 @@ esp_err_t display_copy_logo_band(int y, int rows, uint16_t *dst);     /* 拷小�
 `draw_bitmap_sync()` 在每笔之后 take，返回时 DMA 一定已经结束。
 所以分块刷屏是安全的，`display_push_band()` 返回后调用方可以立刻复用缓冲。
 
-**当前方案**：`ui` 组件按 40 行分区合成、分区刷（`display_push_band()`），
-不再持有 259KB 整帧缓冲。`display_push_frame()` 仍保留给需要整帧的调用方。
-分块行数 `LCD_BLOCK_ROWS` 现在是 **20 行**（原来 40 行）：分块缓冲
-`360×20×2 = 14400` 字节，从堆上省下 14400 字节 —— 这台板子的堆要留给
-TLS 握手（一整块连续的十几 KB），少一块大缓冲就少一次堆碎片。
+**当前方案**：`ui` 组件按 10 行分区合成、分区刷（`display_push_band()`），
+**不持有任何整帧缓冲**，也不持有分块缓冲 —— 绘制数据全部由调用方的分区缓冲
+直接交给 `draw_bitmap_sync()` 一次发完。
+
+> **2026-12-03 内存优化**：显示组件里的排查脚手架（接口扫描、电气诊断、
+> 方向扫描、测试图绘制）与无人调用的旧接口（`display_fill_rect` /
+> `display_draw_area` / `display_draw_image` / `display_push_frame` /
+> `display_copy_logo`）**全部删除**。它们平时虽然不占运行内存，但：
+> ① `display_draw_image()` 会临时申请 **253KB** 堆，一调就把堆的最大连续块打死
+>    （IDF 的堆还过这么大的块之后就给不出大块了）；
+> ② `display_init()` 里那句 `build_sweep_table()` 会让 96+36 字节的
+>    排查表常驻 BSS。
+> 显示问题早已收官（见上面的「显示打通的关键参数」），这些代码没有保留价值。
 
 > 判读这类问题时记住：**形状对、颜色乱 → 位序/格式错**；
 > **形状和颜色都对、只是有横向细线 → 先查 DMA 缓冲有没有被提前复用**。
 
 ## 已知限制
 
-- **堆剩 ~280KB**（UI 改成 40 行分区合成，只常驻 28.8KB 带缓冲）。
-  实测启动后 `剩余堆 280204`，足够放开 WiFi + Web。
+- **堆余量**（2026-12-03 优化后实测）：WiFi 连上后空闲堆 **109KB**、
+  最大连续块 **86KB**；发起模型请求时降到 **101KB / 82KB**。
+  TLS 握手需要一整块 **16.7KB 连续**内存，现在有约 5 倍余量。
+  优化前是 58KB / 36.9KB（请求时 49.5KB / 23.6KB）—— 那时只剩 6.8KB 余量。
 - 背光默认 60% 占空比；R15 已换成 5.1Ω，占空比上限放开到 100（可在 Web 上拖滑块调亮）
   （`BSP_BACKLIGHT_DUTY_MAX`），不能调到 100%（200~300mA 无阻流，会压塌 3.3V 轨）。
 - 画面整体偏绿（照片上白色区域呈薄荷绿），`0x21` inversion 与 BGR 都已按屏厂配置，
   怀疑是背光色温 + 相机白平衡，未继续深究。
 - logo 实际分辨率 288×288 放大显示（圆形屏上约 80% 直径），四周是纯白底。
-- 临时排查代码还在（`display_start_interface_sweep()`、`display_start_pin_diag()`、
-  `display_start_orientation_scan()` 及配套的 pin 诊断、方向扫描、测试图绘制），
-  显示已打通后应当删除。
 
 ## 硬件连接
 
@@ -171,7 +171,7 @@ PCB 走线、FPC 接触，或模组本身不良。
   两张初始化表的表头完全同源 —— 图纸那句话大概率是模板文字，但两种接口都已实测排除
 
 > 临时排查代码（`display_start_interface_sweep()`：接口/线序/角色扫描 + 寄存器回读）
-> 定位硬件问题后应当删除。
+> **已于 2026-12-03 删除**（显示早已打通，留着是雷）。
 
 ## 2026-11-17 追加：串口/烧录链路修复（与显示问题无关，但会伪装成显示问题）
 

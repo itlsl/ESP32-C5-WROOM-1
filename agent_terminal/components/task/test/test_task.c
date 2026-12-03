@@ -48,14 +48,12 @@ static task_req_t base_timer(void)
     return r;
 }
 
-/** 清空任务表。 */
+/** 清空任务表（规则和卡片一起清）。 */
 static void clear_all(void)
 {
-    while (task_count() > 0) {
-        task_t one;
-        task_list(&one, 1);
-        task_delete(one.id);
-    }
+    /* 用 task_clear_all() 而不是逐条 task_delete()：
+       手工塞进队列的卡片没有对应规则，逐条删规则清不掉它们。 */
+    task_clear_all(NULL, NULL);
 }
 
 /* ---------------------------------------------------------------- 定时任务 */
@@ -267,7 +265,7 @@ static void test_flow_summary(void)
     task_describe_one(&t, buf, sizeof(buf));
     CHECK(strstr(buf, "共3步") != NULL, "应该说有几步：%s", buf);
     CHECK(strstr(buf, "继电器1通电") != NULL, "第一步该说清做什么：%s", buf);
-    CHECK(strstr(buf, "300") != NULL, "等待时间该写出来：%s", buf);
+    CHECK(strstr(buf, "5 分钟") != NULL, "等待时间该写出来（换算成分钟）：%s", buf);
     CHECK(strstr(buf, "高于30") != NULL, "条件该写出来：%s", buf);
     CHECK(strstr(buf, "未知动作") == NULL, "流程不该出现「未知动作」：%s", buf);
 }
@@ -696,20 +694,209 @@ static void test_group_seq(void)
     req.group_id = g3;
     CHECK(task_add(&req, NULL) == ESP_OK, "第三条应该能建");
 
-    CHECK(task_group_seq_of(g1) == 1, "第一个组是第 1 号");
-    CHECK(task_group_seq_of(g2) == 2, "第二个组是第 2 号");
-    CHECK(task_group_seq_of(g3) == 3, "第三个组是第 3 号");
+    /* **新任务排在最前面** —— 最后建的那条是第 1 号 */
+    CHECK(task_group_seq_of(g3) == 1, "最后建的那个是第 1 号，实际 %d",
+          task_group_seq_of(g3));
+    CHECK(task_group_seq_of(g2) == 2, "中间建的那个是第 2 号");
+    CHECK(task_group_seq_of(g1) == 3, "最先建的那个排最后，是第 3 号");
     CHECK(task_group_seq_of(9999) == 0, "不存在的组没有序号");
 
     uint32_t gid = 0;
     CHECK(task_group_id_at(2, &gid) == ESP_OK, "应该能按序号取到组");
-    CHECK(gid == g2, "第 2 号对应第二个组");
+    CHECK(gid == g2, "第 2 号对应中间建的那个");
     CHECK(task_group_id_at(9, &gid) == ESP_ERR_NOT_FOUND, "越界的序号该找不到");
     CHECK(task_group_id_at(0, &gid) == ESP_ERR_INVALID_ARG, "序号从 1 开始");
 
     /* 删掉中间一个，后面的序号往前挪（位置序号） */
-    CHECK(task_delete_group(g2) == ESP_OK, "删掉第二个组");
-    CHECK(task_group_seq_of(g3) == 2, "删掉中间一个后，后面的补到第 2 号");
+    CHECK(task_delete_group(g2) == ESP_OK, "删掉第 2 号");
+    CHECK(task_group_seq_of(g3) == 1, "第 1 号不该动");
+    CHECK(task_group_seq_of(g1) == 2, "删掉中间一个后，后面的补到第 2 号，实际 %d",
+          task_group_seq_of(g1));
+
+    clear_all();
+}
+
+/**
+ * 清空任务栏：所有需求、所有规则一起倒掉。
+ *
+ * 这是「把任务都删了」那条命令的底座 —— 挨个删会碰上序号漂移，
+ * 所以必须一步到位。
+ */
+static void test_clear_all(void)
+{
+    printf("清空任务栏：一次把需求和规则全删掉\n");
+    clear_all();
+
+    /* 两个需求：一个 1 条规则，一个 2 条规则 */
+    uint32_t g1 = task_group_alloc();
+    task_req_t a = base_timer();
+    a.group_id = g1;
+    snprintf(a.title, sizeof(a.title), "喝水提醒");
+    CHECK(task_add(&a, NULL) == ESP_OK, "第一个需求应该能建");
+
+    uint32_t g2 = task_group_alloc();
+    task_req_t b = base_timer();
+    b.group_id = g2;
+    snprintf(b.title, sizeof(b.title), "温度自动控制");
+    CHECK(task_add(&b, NULL) == ESP_OK, "第二个需求应该能建");
+
+    task_req_t c = base_timer();
+    c.group_id = g2;
+    snprintf(c.title, sizeof(c.title), "温度自动控制");
+    CHECK(task_add(&c, NULL) == ESP_OK, "第二个需求的第二条规则应该能建");
+
+    CHECK(task_count() == 3, "底层应该有三条规则，实际 %d", task_count());
+    CHECK(task_group_count() == 2, "应该有两个需求，实际 %d", task_group_count());
+
+    int groups = -1;
+    int rules = -1;
+    task_clear_all(&groups, &rules);
+    CHECK(groups == 2, "应该报删掉两条需求，实际 %d", groups);
+    CHECK(rules == 3, "应该报删掉三条规则，实际 %d", rules);
+    CHECK(task_count() == 0, "规则应该清空，实际 %d", task_count());
+    CHECK(task_group_count() == 0, "需求应该清空，实际 %d", task_group_count());
+
+    /* 空的时候再清一次也不该出事 */
+    task_clear_all(&groups, &rules);
+    CHECK(groups == 0 && rules == 0, "再清一次应该是 0 条");
+
+    /* 清完还能继续建（组号不复用，但不影响新建） */
+    task_req_t d = base_timer();
+    CHECK(task_add(&d, NULL) == ESP_OK, "清空后应该还能建新任务");
+    CHECK(task_group_count() == 1, "应该有一个新需求");
+    clear_all();
+}
+
+/**
+ * 任务栏队列：卡片、规则、序号三者的关系。
+ *
+ * 这是队列重构的核心约定：
+ *   - 队列里一张卡 = 任务栏上一条需求，卡片挂着它下面的规则；
+ *   - 序号 = 队列里的位置（删掉中间一张，后面的补上来）；
+ *   - 卡片底下的规则删光了，卡片自己消失。
+ */
+static void test_queue(void)
+{
+    printf("任务栏队列：卡片、规则、序号三者的关系\n");
+    clear_all();
+
+    /* 建三个需求，各一条规则 */
+    uint32_t g[3];
+    const char *names[3] = {"喝水", "休息", "运动"};
+    for (int i = 0; i < 3; i++) {
+        g[i] = task_group_alloc();
+        task_req_t r = base_timer();
+        r.group_id = g[i];
+        snprintf(r.title, sizeof(r.title), "%s提醒", names[i]);
+        CHECK(task_add(&r, NULL) == ESP_OK, "第 %d 个需求应该能建", i + 1);
+    }
+
+    /* 队列里三张卡，**新任务排在最前面** → 顺序是倒的 */
+    CHECK(task_queue_count() == 3, "队列里应该有三张卡，实际 %d", task_queue_count());
+    for (int i = 0; i < 3; i++) {
+        task_card_t card;
+        CHECK(task_queue_at(i, &card) == ESP_OK, "应该能取到第 %d 张卡", i + 1);
+        /* 第 i 张卡对应第 (2-i) 个建的需求：最后建的排最前 */
+        CHECK(card.group_id == g[2 - i], "第 %d 张卡的组号不对", i + 1);
+        CHECK(card.task_count == 1, "第 %d 张卡应该挂着一条规则", i + 1);
+        char want[32];
+        snprintf(want, sizeof(want), "%s提醒", names[2 - i]);
+        CHECK(strcmp(card.title, want) == 0, "第 %d 张卡标题不对：%s", i + 1, card.title);
+    }
+    CHECK(task_group_seq_of(g[2]) == 1, "最后建的那个是第 1 号");
+
+    /* 删掉中间那个 → 后面往前挪，序号重排 */
+    CHECK(task_delete_group(g[1]) == ESP_OK, "删中间那个应该成功");
+    CHECK(task_queue_count() == 2, "应该剩两张卡，实际 %d", task_queue_count());
+    CHECK(task_group_seq_of(g[2]) == 1, "第 1 号不该动");
+    CHECK(task_group_seq_of(g[0]) == 2, "后面那个应该补到第 2 号，实际 %d",
+          task_group_seq_of(g[0]));
+    CHECK(task_count() == 2, "底层应该剩两条规则，实际 %d", task_count());
+
+    /* 卡片底下的规则删光了 → 卡片自己消失 */
+    task_card_t card;
+    CHECK(task_queue_at(0, &card) == ESP_OK, "应该还能取到第 1 张卡");
+    uint32_t rid = card.task_ids[0];
+    CHECK(task_delete(rid) == ESP_OK, "删规则应该成功");
+    CHECK(task_queue_count() == 1, "规则删光后卡片应该跟着消失，实际 %d",
+          task_queue_count());
+    /* 另一个需求的规则还在（只剩它那一条） */
+    CHECK(task_count() == 1, "底层应该剩一条规则，实际 %d", task_count());
+
+    /* 队列满了：直接塞卡片要被拒 */
+    clear_all();
+    task_card_t c;
+    memset(&c, 0, sizeof(c));
+    for (int i = 0; i < TASK_GROUP_MAX; i++) {
+        c.group_id = (uint32_t)(100 + i);
+        CHECK(task_queue_push(&c) == ESP_OK, "第 %d 张卡应该能进队列", i + 1);
+    }
+    c.group_id = 999;
+    CHECK(task_queue_push(&c) == ESP_ERR_NO_MEM, "队列满了应该拒绝新卡片");
+    CHECK(task_queue_count() == TASK_GROUP_MAX, "队列长度不该变，实际 %d",
+          task_queue_count());
+
+    clear_all();
+}
+
+/**
+ * 人话版清单：给用户看的格式。
+ *
+ * 这是「用户在会话里一眼扫出答案」的地基 —— 格式由设备端定死，
+ * 模型照抄就不会飘。
+ */
+static void test_describe_user(void)
+{
+    printf("人话版清单：给用户看的格式\n");
+    clear_all();
+
+    uint32_t g1 = task_group_alloc();
+    task_req_t r = base_timer();
+    r.group_id = g1;
+    snprintf(r.title, sizeof(r.title), "喝水提醒");
+    r.delay_minutes = 30;
+    CHECK(task_add(&r, NULL) == ESP_OK, "应该能建");
+
+    char buf[512];
+    int n = task_describe_user(buf, sizeof(buf));
+    CHECK(n == 1, "应该有 1 条任务，实际 %d", n);
+    /* 紧凑单行：序号 + 标题 · 什么时候 · 做什么 */
+    CHECK(strstr(buf, "1. 喝水提醒 · ") != NULL, "清单格式不对：%s", buf);
+    CHECK(strstr(buf, "30分钟后") != NULL, "应该说还有多久：%s", buf);
+    CHECK(strstr(buf, "继电器") != NULL, "应该带做什么：%s", buf);
+    CHECK(strstr(buf, "**") == NULL, "紧凑单行不要加粗：%s", buf);
+
+    /* 单条详情 */
+    char one[384];
+    task_describe_user_one(0, one, sizeof(one));
+    CHECK(strstr(one, "「喝水提醒」") != NULL, "单条标题不对：%s", one);
+    CHECK(strstr(one, "继电器") != NULL, "单条应该带动作：%s", one);
+
+    /* 流程任务要一步一步列出来 */
+    uint32_t g2 = task_group_alloc();
+    task_req_t f;
+    memset(&f, 0, sizeof(f));
+    f.type = TASK_TYPE_FLOW;
+    f.group_id = g2;
+    snprintf(f.title, sizeof(f.title), "夜间通风");
+    f.daily_hour = -1;
+    f.daily_min = -1;
+    f.step_count = 2;
+    f.steps[0].act.act = TASK_ACT_RELAY;
+    f.steps[0].act.relay_ch = 1;
+    f.steps[0].act.relay_on = true;
+    f.steps[1].act.act = TASK_ACT_RELAY;
+    f.steps[1].act.relay_ch = 1;
+    f.steps[1].act.relay_on = false;
+    f.steps[1].wait_sec = 300;
+    CHECK(task_add(&f, NULL) == ESP_OK, "流程应该能建");
+
+    /* 新任务插在队头 —— 刚建的流程任务是第 0 个 */
+    task_describe_user_one(0, one, sizeof(one));
+    CHECK(strstr(one, "共 2 步") != NULL, "应该说明几步：%s", one);
+    CHECK(strstr(one, "1. ") != NULL, "应该列出第 1 步：%s", one);
+    CHECK(strstr(one, "2. ") != NULL, "应该列出第 2 步：%s", one);
+    CHECK(strstr(one, "5 分钟") != NULL, "等待时间应该换算成分钟：%s", one);
 
     clear_all();
 }
@@ -738,6 +925,9 @@ int main(void)
     test_is_once();
     test_done_purged_on_load();
     test_group_seq();
+    test_clear_all();
+    test_queue();
+    test_describe_user();
 
     if (g_failures == 0) {
         printf("\n全部通过\n");

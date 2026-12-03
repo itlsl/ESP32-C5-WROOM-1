@@ -11,37 +11,12 @@
 #include <stddef.h>
 
 #include "esp_err.h"
+#include "llm_body.h" /* llm_message_t / llm_tool_def_t / llm_tool_result_t */
 #include "llm_sse.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/** 一条对话消息。 */
-typedef struct {
-    const char *role;    /**< "system" / "user" / "assistant" */
-    const char *content; /**< UTF-8 文本 */
-} llm_message_t;
-
-/** 一个工具的定义（发给模型的 schema）。 */
-typedef struct {
-    const char *name;        /**< 工具名 */
-    const char *description; /**< 给模型看的说明 */
-    const char *parameters;  /**< 参数的 JSON Schema 串 */
-} llm_tool_def_t;
-
-/**
- * @brief 一次工具调用的执行结果（回填给模型）。
- *
- * 模型请求调用工具 → 上层执行 → 把结果用这个结构交回来，
- * llm 层负责组装成模型能看懂的 assistant + tool 消息对。
- */
-typedef struct {
-    const char *id;        /**< 对应哪一次调用（模型给的 id） */
-    const char *name;      /**< 工具名 */
-    const char *arguments; /**< 模型请求时的参数，要原样回显 */
-    const char *result;    /**< 执行结果：成功描述，或被拒绝的原因 */
-} llm_tool_result_t;
 
 /** 初始化（只做本地准备，不联网）。 */
 esp_err_t llm_init(void);

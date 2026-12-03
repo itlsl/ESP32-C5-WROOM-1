@@ -49,19 +49,33 @@ static const char *TAG = "llm";
  * 所以链上那张交叉签名的 G2 用不上（钉它只是白占一份 PSA 公钥和内存）。
  *
  * 代价：MiniMax 换了这张中间 CA 就得更新本文件（有效期到 2035 年，轮换概率低）。
+ *
+ * 现在支持 6 家厂家，每家钉**一张**叶证书的直接签发者（见 load_ca_for_endpoint）：
+ *   MiniMax（国内站 .cn / 国际站 .io）→ certs/minimax_ca.pem      DNSPod DV TLS RSA CA 2025
+ *   DeepSeek                          → certs/deepseek_ca.pem     TrustAsia DV TLS RSA CA 2025
+ *   智谱 GLM（open.bigmodel.cn）      → certs/wotrus_dv_ca.pem    WoTrus RSA DV SSL CA 2
+ *   Kimi（api.moonshot.cn）           → certs/digicert_rapidssl_ca.pem  RapidSSL TLS RSA CA G1
+ *   豆包（火山方舟 ark.*.volces.com） → certs/digicert_rapidssl_ca.pem  同上（同一张，省一份堆）
+ *   千问（dashscope.aliyuncs.com）    → certs/globalsign_gcc_r46_ca.pem GlobalSign GCC R46 OV TLS CA 2025
  */
 extern const char minimax_ca_pem_start[] asm("_binary_minimax_ca_pem_start");
 extern const char minimax_ca_pem_end[] asm("_binary_minimax_ca_pem_end");
 extern const char deepseek_ca_pem_start[] asm("_binary_deepseek_ca_pem_start");
 extern const char deepseek_ca_pem_end[] asm("_binary_deepseek_ca_pem_end");
+extern const char wotrus_ca_pem_start[] asm("_binary_wotrus_dv_ca_pem_start");
+extern const char wotrus_ca_pem_end[] asm("_binary_wotrus_dv_ca_pem_end");
+extern const char rapidssl_ca_pem_start[] asm("_binary_digicert_rapidssl_ca_pem_start");
+extern const char rapidssl_ca_pem_end[] asm("_binary_digicert_rapidssl_ca_pem_end");
+extern const char globalsign_ca_pem_start[] asm("_binary_globalsign_gcc_r46_ca_pem_start");
+extern const char globalsign_ca_pem_end[] asm("_binary_globalsign_gcc_r46_ca_pem_end");
 
 /* esp_http_client 用 strlen() 取长度，所以 PEM 必须自己补 NUL 结尾
  * （EMBED_FILES 嵌进来的数据不带结尾的 NUL）。
  *
- * 大小按实际字节定：PEM 一共 1984 字节，2048 够用。
+ * 大小按实际字节定：最大的一张是 wotrus（2191 字节），2304 够用。
  * 这块是静态内存，每省 1 字节都是给堆腾的 —— 握手时要一整块连续内存
  * 做 RSA-4096 验签（见 ca_selfcheck 的说明），静态区越大堆越碎。 */
-static char s_ca_pem[2048];
+static char s_ca_pem[2304];
 
 #define NVS_NAMESPACE "agent_llm"
 #define NVS_KEY_API_KEY "api_key"
@@ -92,8 +106,8 @@ static char s_ca_pem[2048];
  *
  * 请求体大小本来就随对话变化（system 提示 + 工具定义 + 历史 + 工具结果），
  * 堆上按需分配正好：多少要多少，没有固定上限，也不会浪费。
+ * 上限是 LLM_BODY_MAX（见 llm_body.h），组装时超了就直接报错。
  */
-#define BODY_BUF_MAX 16384   /**< 请求体上限：超了明确报错，但不再对应一块静态内存 */
 
 /** 读错误响应体时的上限。 */
 #define ERR_BODY_MAX 256
@@ -366,14 +380,32 @@ esp_err_t llm_get_endpoint(char *url, size_t url_len, char *model, size_t model_
  * PSA 公钥常驻堆里。而堆一紧，`mbedtls_ssl_setup()` 要的 12KB
  * **连续**内存就分配不出来，握手直接失败（页面显示「连不上模型服务」，
  * 其实网络好好的）。所以按端点选，别一股脑全塞进去。
+ *
+ * 认的是**主机名**，不是厂商名 —— 用户在网页上可以自己填端点，
+ * 只有域名对得上才换锚；认不出来就用 MiniMax 那张（多半会验不过，
+ * 这属于「自定义端点」的情况：没有对应信任锚，握手必然失败）。
  */
 static esp_err_t load_ca_for_endpoint(const char *url)
 {
     const char *start = minimax_ca_pem_start;
     const char *end = minimax_ca_pem_end;
-    if (url != NULL && strstr(url, "deepseek") != NULL) {
-        start = deepseek_ca_pem_start;
-        end = deepseek_ca_pem_end;
+    if (url != NULL) {
+        if (strstr(url, "deepseek") != NULL) {
+            start = deepseek_ca_pem_start;
+            end = deepseek_ca_pem_end;
+        } else if (strstr(url, "bigmodel.cn") != NULL) {
+            /* 智谱 GLM */
+            start = wotrus_ca_pem_start;
+            end = wotrus_ca_pem_end;
+        } else if (strstr(url, "moonshot.cn") != NULL || strstr(url, "volces.com") != NULL) {
+            /* Kimi 与豆包（火山方舟）用的是同一张 RapidSSL 中间 CA */
+            start = rapidssl_ca_pem_start;
+            end = rapidssl_ca_pem_end;
+        } else if (strstr(url, "aliyuncs.com") != NULL) {
+            /* 千问 DashScope */
+            start = globalsign_ca_pem_start;
+            end = globalsign_ca_pem_end;
+        }
     }
     size_t len = (size_t)(end - start);
     if (len == 0 || len >= sizeof(s_ca_pem)) {
@@ -440,162 +472,52 @@ esp_err_t llm_init(void)
     return ESP_OK;
 }
 
-/* ---------------------------------------------------------------- 请求体 */
+/* ---------------------------------------------------------------- 工具定义 */
 
-/** 组 JSON 请求体。调用者负责 free() 返回的串。 */
-/** 把一段文本安全地塞进 JSON 字符串里（引号、反斜杠、控制字符要转义）。 */
-static void json_escape(const char *in, char *out, size_t out_len)
-{
-    size_t o = 0;
-    for (size_t i = 0; in != NULL && in[i] != '\0' && o + 8 < out_len; i++) {
-        unsigned char c = (unsigned char)in[i];
-        switch (c) {
-        case '"':
-            out[o++] = '\\';
-            out[o++] = '"';
-            break;
-        case '\\':
-            out[o++] = '\\';
-            out[o++] = '\\';
-            break;
-        case '\n':
-            out[o++] = '\\';
-            out[o++] = 'n';
-            break;
-        case '\r':
-            out[o++] = '\\';
-            out[o++] = 'r';
-            break;
-        case '\t':
-            out[o++] = '\\';
-            out[o++] = 't';
-            break;
-        default:
-            if (c < 0x20) {
-                o += (size_t)snprintf(out + o, out_len - o, "\\u%04x", c);
-            } else {
-                out[o++] = (char)c;
-            }
-            break;
-        }
-    }
-    out[o] = '\0';
-}
+/** 上次验过的工具清单（用于跳过重复验证）。 */
+static const llm_tool_def_t *s_checked_tools;
+static size_t s_checked_count;
 
 /**
- * @brief 把工具定义拼成一段原始 JSON。
+ * @brief 验一遍工具的 schema 合不合法。
  *
- * 不用 cJSON 建这些节点：schema 里有几百个节点，每个几十字节，
- * 都是堆。堆一碎，mbedTLS 握手要的 12KB 连续块就申请不到，
- * 表现为「连不上模型服务」—— 网络其实好好的。
+ * schema 是手写的 JSON —— 有一张不合法，整个请求都会被服务端拒，
+ * 而错误信息只说「index N 处语法错」，很难看出是哪张 schema。
+ * 一张一张验（每次只占一张 schema 的内存），有一张不合法就把工具整体丢掉 ——
+ * 至少还能正常聊天。
+ *
+ * 请求体本身是手拼的（见 llm_body.c）：拼完不用 cJSON 再解一遍，
+ * 那会把堆切碎、又变成当初「请求体组装失败」的老毛病。
+ *
+ * 验过的结果**缓存**：工具定义是编译期常量，每轮请求都重新解析一遍
+ * 等于每 250ms 在堆上建 7 棵 cJSON 树再拆掉 —— 白白把堆切碎。
  */
-static char *build_tools_json(const llm_tool_def_t *tools, size_t count)
+static bool tools_schemas_valid(const llm_tool_def_t *tools, size_t count)
 {
     if (tools == NULL || count == 0) {
-        return NULL;
+        return true;
     }
-    size_t cap = 128;
+    /* 同一份工具定义（同一地址、同一张 schema 串）验过一次就不必再验 */
+    if (tools == s_checked_tools && count == s_checked_count) {
+        return true;
+    }
     for (size_t i = 0; i < count; i++) {
-        cap += strlen(tools[i].name) * 6 + strlen(tools[i].description) * 6 +
-               strlen(tools[i].parameters) + 64;
-    }
-    char *buf = malloc(cap);
-    if (buf == NULL) {
-        return NULL;
-    }
-    size_t o = 0;
-    o += (size_t)snprintf(buf + o, cap - o, "[");
-    for (size_t i = 0; i < count; i++) {
-        char name[64];
-        char desc[512];
-        json_escape(tools[i].name, name, sizeof(name));
-        json_escape(tools[i].description, desc, sizeof(desc));
-        o += (size_t)snprintf(buf + o, cap - o,
-                              "%s{\"type\":\"function\",\"function\":{\"name\":\"%s\","
-                              "\"description\":\"%s\",\"parameters\":%s}}",
-                              (i ? "," : ""), name, desc, tools[i].parameters);
-    }
-    o += (size_t)snprintf(buf + o, cap - o, "]");
-
-    /* 自检：工具 schema 是手写的 JSON，多打一个括号整个请求就会被服务端拒
-       （错误信息只说「index N 处语法错」，很难看出是哪张 schema）。这里先自己
-       验一遍，不合法就把工具整体丢掉 —— 至少还能正常聊天。 */
-    cJSON *check = cJSON_Parse(buf);
-    if (check == NULL) {
-        ESP_LOGE(TAG, "工具定义拼出来的 JSON 不合法，本次不带工具");
-        free(buf);
-        return NULL;
-    }
-    cJSON_Delete(check);
-    return buf;
-}
-
-static char *build_body(const llm_message_t *messages, size_t count, const char *model,
-                        int max_tokens, const llm_tool_def_t *tools, size_t tool_count,
-                        const llm_tool_result_t *results, size_t result_count)
-{
-    cJSON *root = cJSON_CreateObject();
-    if (root == NULL) {
-        return NULL;
-    }
-    cJSON_AddStringToObject(root, "model", model);
-    /* 不传 temperature：官方文档说 M3 / M3.1-Flash 固定用 1，传了也不生效。
-     * max_completion_tokens 卡一下上限，免得模型写太长把设备的回复缓冲撑爆。 */
-    cJSON_AddNumberToObject(root, "max_completion_tokens", max_tokens);
-
-    /* 工具定义：模型靠它知道有哪些工具可用、参数长什么样。
-       整段手拼成原始 JSON 再塞进去 —— 用 cJSON 建这些节点要占好几 KB 堆，
-       而堆一碎，mbedTLS 的握手就拿不到它要的 12KB 连续块。 */
-    char *tools_json = build_tools_json(tools, tool_count);
-    if (tools_json != NULL) {
-        cJSON_AddRawToObject(root, "tools", tools_json);
-        free(tools_json);
-    }
-
-    cJSON *arr = cJSON_AddArrayToObject(root, "messages");
-    for (size_t i = 0; i < count; i++) {
-        cJSON *m = cJSON_CreateObject();
-        cJSON_AddStringToObject(m, "role", messages[i].role);
-        cJSON_AddStringToObject(m, "content",
-                                messages[i].content != NULL ? messages[i].content : "");
-        cJSON_AddItemToArray(arr, m);
-    }
-
-    /* 工具执行结果：组装成 assistant(tool_calls) + tool(结果) 追加在末尾。
-       模型是靠这一对消息知道「刚才那个工具到底做了什么」的。 */
-    if (results != NULL && result_count > 0) {
-        cJSON *assistant = cJSON_CreateObject();
-        cJSON_AddStringToObject(assistant, "role", "assistant");
-        cJSON_AddStringToObject(assistant, "content", "");
-        cJSON *tca = cJSON_AddArrayToObject(assistant, "tool_calls");
-        for (size_t i = 0; i < result_count; i++) {
-            cJSON *t = cJSON_CreateObject();
-            cJSON_AddStringToObject(t, "id", results[i].id != NULL ? results[i].id : "");
-            cJSON_AddStringToObject(t, "type", "function");
-            cJSON *fn = cJSON_AddObjectToObject(t, "function");
-            cJSON_AddStringToObject(fn, "name", results[i].name != NULL ? results[i].name : "");
-            cJSON_AddStringToObject(fn, "arguments",
-                                    results[i].arguments != NULL ? results[i].arguments : "");
-            cJSON_AddItemToArray(tca, t);
+        if (tools[i].name == NULL || tools[i].name[0] == '\0' ||
+            tools[i].parameters == NULL || tools[i].parameters[0] == '\0') {
+            ESP_LOGE(TAG, "第 %u 个工具的名字或 schema 是空的", (unsigned)i);
+            return false;
         }
-        cJSON_AddItemToArray(arr, assistant);
-
-        for (size_t i = 0; i < result_count; i++) {
-            cJSON *m = cJSON_CreateObject();
-            cJSON_AddStringToObject(m, "role", "tool");
-            cJSON_AddStringToObject(m, "tool_call_id",
-                                    results[i].id != NULL ? results[i].id : "");
-            cJSON_AddStringToObject(m, "content",
-                                    results[i].result != NULL ? results[i].result : "");
-            cJSON_AddItemToArray(arr, m);
+        cJSON *schema = cJSON_Parse(tools[i].parameters);
+        if (schema == NULL || !cJSON_IsObject(schema)) {
+            cJSON_Delete(schema);
+            ESP_LOGE(TAG, "工具 %s 的 schema 不是合法的 JSON 对象", tools[i].name);
+            return false;
         }
+        cJSON_Delete(schema);
     }
-
-    cJSON_AddBoolToObject(root, "stream", true);
-
-    char *body = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    return body;
+    s_checked_tools = tools;
+    s_checked_count = count;
+    return true;
 }
 
 /* ---------------------------------------------------------------- 对话 */
@@ -656,13 +578,25 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
         return ESP_FAIL;
     }
 
-    char *body = build_body(messages, count, model, max_tokens,
-                            tools, tool_count, results, result_count);
-    if (body == NULL) {
-        set_err(err_msg, err_len, "请求体组装失败");
-        return ESP_ERR_NO_MEM;
+    /* 工具的 schema 有一张不合法就把工具整体丢掉（至少还能正常聊天）。 */
+    size_t use_tool_count = tool_count;
+    if (use_tool_count > 0 && !tools_schemas_valid(tools, tool_count)) {
+        ESP_LOGE(TAG, "工具定义有问题，本次不带工具");
+        use_tool_count = 0;
     }
-    size_t body_len = strlen(body);
+
+    /* 请求体是手拼的（llm_body.c）：一次分配、一次成型。
+       不用 cJSON 建树是因为建树会把堆切碎、打印时还要申请 16KB 连续块 ——
+       请求体一越过 8KB 就必然失败（见 llm_body.c 开头）。 */
+    size_t body_len = 0;
+    const char *body_err = NULL;
+    char *body = llm_body_build(model, max_tokens, messages, count,
+                                 use_tool_count > 0 ? tools : NULL, use_tool_count,
+                                 results, result_count, &body_len, &body_err);
+    if (body == NULL) {
+        set_err(err_msg, err_len, body_err != NULL ? body_err : "请求体组装失败");
+        return ESP_FAIL;
+    }
     ESP_LOGI(TAG, "请求体 %u 字节", (unsigned)body_len);
     /* 堆碎片诊断：TLS 握手要**连续**的一大块（mbedTLS 上下文约 9KB +
        PSA 密钥导入），总量够但切碎了照样分配不出来。
@@ -670,15 +604,8 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
     ESP_LOGI(TAG, "堆 %u 字节，最大连续块 %u 字节",
              (unsigned)heap_caps_get_free_size(0),
              (unsigned)heap_caps_get_largest_free_block(0));
-    /* 装不下就别发 —— 发了也是残缺的 body，服务端会一直等，
-       表现成「模型服务没回话」，比直接报错难查得多。 */
-    if (body_len >= BODY_BUF_MAX) {
-        free(body);
-        set_err(err_msg, err_len, "请求体太大，发送缓冲装不下");
-        return ESP_ERR_INVALID_SIZE;
-    }
     /* body 就留在堆上，握手完再释放：静态区省下 16KB，
-       换回来的连续内存比请求体本身占的那点大得多（见上面 BODY_BUF_MAX 的说明）。 */
+       换回来的连续内存比请求体本身占的那点大得多。 */
 
     esp_http_client_config_t cfg = {
         .url = url,
@@ -718,21 +645,27 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
 
     /* open 的 write_len 就是请求体长度：它会带出正确的 Content-Length 头。
        请求体要自己 write 出去 —— fetch_headers 只读响应头，不会替我们发体。 */
+    int64_t t_open = esp_timer_get_time();
     if (esp_http_client_open(client, (int)body_len) != ESP_OK) {
         ret = ESP_FAIL;
         set_err(err_msg, err_len, "连不上模型服务（检查设备能不能上外网）");
         goto out;
     }
+    /* 打点：连接 + TLS 握手花了多久（回答慢的时候，握手是大头还是模型是大头，
+       一看这个数就知道） */
+    ESP_LOGI(TAG, "连接+TLS握手 %lld ms", (long long)((esp_timer_get_time() - t_open) / 1000));
     if (esp_http_client_write(client, body, (int)body_len) != (int)body_len) {
         ret = ESP_FAIL;
         set_err(err_msg, err_len, "请求体没发完");
         goto out;
     }
+    int64_t t_head = esp_timer_get_time();
     if (esp_http_client_fetch_headers(client) < 0) {
         ret = ESP_FAIL;
         set_err(err_msg, err_len, "模型服务没回话");
         goto out;
     }
+    ESP_LOGI(TAG, "等模型首个响应头 %lld ms", (long long)((esp_timer_get_time() - t_head) / 1000));
 
     int status = esp_http_client_get_status_code(client);
     if (status != 200) {

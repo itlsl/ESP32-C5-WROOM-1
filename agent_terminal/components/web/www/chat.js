@@ -274,6 +274,112 @@
     el.style.height = Math.min(el.scrollHeight, 132) + 'px';
   }
 
+  /* ------------------------------------------------------------ 模型厂家 */
+
+  /**
+   * 厂家清单：选中一家就把「接口地址」和「模型名」填好。
+   *
+   * 端点都是各家的 **OpenAI 兼容** 地址 —— 设备端只说这一种协议
+   * （POST .../chat/completions，body 里带 model/messages/stream）。
+   * 模型名是**建议值**，用户可以改：豆包那边填的是接入点 ID（ep-xxx）
+   * 或者账号已开通的模型 ID，几乎每次都得改。
+   *
+   * 2026-12 实测：deepseek-chat、glm-4-flash、qwen-turbo、MiniMax-M2.x
+   * 这些老名字都已下线/退役，别再当默认值。
+   */
+  const PROVIDERS = [
+    { id: 'minimax', endpoint: 'https://api.minimax.cn/v1/chat/completions', model: 'MiniMax-M3.1-Flash',
+      hint: '国内站。国内站与国际站的 Key 不通用，换国际站要把接口地址改成 api.minimax.io。' },
+    { id: 'deepseek', endpoint: 'https://api.deepseek.com/chat/completions', model: 'deepseek-flash', hint: '' },
+    { id: 'glm', endpoint: 'https://open.bigmodel.cn/api/paas/v4/chat/completions', model: 'glm-5.3', hint: '' },
+    { id: 'kimi', endpoint: 'https://api.moonshot.cn/v1/chat/completions', model: 'kimi-k3', hint: '' },
+    { id: 'doubao', endpoint: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions', model: 'doubao-seed-2-1-pro-260915',
+      hint: '豆包填的是接入点 ID（ep-…）或账号已开通的模型 ID，默认值多半要改成你自己那个。' },
+    { id: 'qwen', endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', model: 'qwen3.8-flash',
+      hint: 'Key 与地域绑定，换地域要换接口地址，否则报 401。' },
+    { id: 'custom', endpoint: '', model: '', hint: '接口地址和模型名自己填。固件只钉了上面六家的信任锚，别的厂商握手会验不过证书。' },
+  ];
+
+  /** 认厂家靠域名：路径改了（加/去 /v1）也算同一家。 */
+  const PROVIDER_HOST = {
+    minimax: 'minimax',
+    deepseek: 'deepseek',
+    glm: 'bigmodel',
+    kimi: 'moonshot',
+    doubao: 'volces',
+    qwen: 'aliyuncs',
+  };
+
+  /** 按 id 取厂家；取不到就当「自定义」。 */
+  function providerById(id) {
+    return PROVIDERS.find((x) => x.id === id) ||
+           PROVIDERS.find((x) => x.id === 'custom');
+  }
+
+  /**
+   * 按接口地址反查是哪一家；认不出来就是「自定义」。
+   * 先按整条地址精确匹配，再退到域名匹配。
+   */
+  function providerByEndpoint(url) {
+    const u = (url || '').toLowerCase();
+    if (!u) {
+      return 'custom';
+    }
+    for (const p of PROVIDERS) {
+      if (p.endpoint && u === p.endpoint.toLowerCase()) {
+        return p.id;
+      }
+    }
+    for (const p of PROVIDERS) {
+      const host = PROVIDER_HOST[p.id];
+      if (host && u.indexOf(host) >= 0) {
+        return p.id;
+      }
+    }
+    return 'custom';
+  }
+
+  /**
+   * 把「当前是哪一家」同步到下拉、提示行、输入框的占位文字上。
+   * **不动端点和模型名的值** —— 回填和「用户正在改」都不能被它覆盖。
+   */
+  function syncProvider(id) {
+    const p = providerById(id);
+    const sel = $('llmProviderSelect');
+    const hint = $('llmProviderHint');
+    const ep = $('llmEndpointInput');
+    const md = $('llmModelInput');
+    if (sel) {
+      sel.value = p.id;
+    }
+    if (hint) {
+      hint.textContent = p.hint || '';
+    }
+    if (ep) {
+      ep.placeholder = p.id === 'custom' ? '自己填接口地址' : '留空用默认';
+    }
+    if (md) {
+      md.placeholder = p.id === 'custom' ? '自己填模型名' : '留空用默认';
+    }
+  }
+
+  /** 选中厂家 → 把端点和模型名填进两个框（两个框都还能再手改）。 */
+  function applyProvider(id) {
+    const p = providerById(id);
+    const ep = $('llmEndpointInput');
+    const md = $('llmModelInput');
+    if (!ep || !md) {
+      return;
+    }
+    syncProvider(p.id);
+    if (p.id === 'custom') {
+      /* 自定义：两个框留给用户手填，不动已有的内容 */
+      return;
+    }
+    ep.value = p.endpoint;
+    md.value = p.model;
+  }
+
   /* ------------------------------------------------------------ 模型 Key */
 
   async function refreshKeyState() {
@@ -297,8 +403,13 @@
       /* 端点与模型回填，方便看当前用的是哪套 */
       const ep = $('llmEndpointInput');
       const md = $('llmModelInput');
+      const sel = $('llmProviderSelect');
       if (ep && document.activeElement !== ep) {
         ep.value = d.endpoint || '';
+        /* 设备里存的端点属于哪一家，下拉就选中哪一家 */
+        if (sel) {
+          syncProvider(providerByEndpoint(d.endpoint));
+        }
       }
       if (md && document.activeElement !== md) {
         md.value = d.model || '';
@@ -450,6 +561,19 @@
           e.preventDefault();
           send();
         }
+      });
+    }
+
+    const sel = $('llmProviderSelect');
+    if (sel) {
+      /* 选一家 → 自动填端点和模型名 */
+      sel.addEventListener('change', () => applyProvider(sel.value));
+    }
+    const epInput = $('llmEndpointInput');
+    if (epInput) {
+      /* 手改了接口地址 → 下拉跟着变（认得出是哪家就选中哪家，认不出就自定义） */
+      epInput.addEventListener('input', () => {
+        syncProvider(providerByEndpoint(epInput.value));
       });
     }
 

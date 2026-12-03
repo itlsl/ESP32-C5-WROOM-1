@@ -150,22 +150,38 @@
       </div>
 
       <div class="field">
+        <label class="field-label" for="llmProviderSelect">
+          <span class="field-num">1</span>模型厂家<span class="field-tag">选了自动填下面两项</span>
+        </label>
+        <select id="llmProviderSelect">
+          <option value="minimax">MiniMax</option>
+          <option value="deepseek">DeepSeek</option>
+          <option value="glm">GLM（智谱）</option>
+          <option value="kimi">Kimi（月之暗面）</option>
+          <option value="doubao">豆包（火山方舟）</option>
+          <option value="qwen">千问（阿里 DashScope）</option>
+          <option value="custom">自定义</option>
+        </select>
+        <p class="note" id="llmProviderHint"></p>
+      </div>
+
+      <div class="field">
         <label class="field-label" for="llmModelInput">
-          <span class="field-num">1</span>模型名<span class="field-tag">可留空</span>
+          <span class="field-num">2</span>模型名<span class="field-tag">可留空</span>
         </label>
         <input type="text" id="llmModelInput" placeholder="留空用默认" autocomplete="off">
       </div>
 
       <div class="field">
         <label class="field-label" for="llmEndpointInput">
-          <span class="field-num">2</span>接口地址<span class="field-tag">可留空</span>
+          <span class="field-num">3</span>接口地址<span class="field-tag">可留空</span>
         </label>
         <input type="text" id="llmEndpointInput" placeholder="留空用默认" autocomplete="off">
       </div>
 
       <div class="field">
         <label class="field-label" for="llmKeyInput">
-          <span class="field-num">3</span>API Key<span class="field-tag">必填</span>
+          <span class="field-num">4</span>API Key<span class="field-tag">必填</span>
         </label>
         <div class="pw-wrap">
           <input type="password" id="llmKeyInput" placeholder="粘贴 API Key" autocomplete="off">

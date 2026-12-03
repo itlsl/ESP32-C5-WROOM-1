@@ -1,21 +1,25 @@
 # llm
 
-MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议，不管问什么。**
-（端点可改，所以同一个固件也能对接 DeepSeek 等 OpenAI 兼容的服务。）
+文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议，不管问什么。**
+（端点可改，所以同一个固件能对接 MiniMax / DeepSeek / GLM / Kimi / 豆包 / 千问
+等 OpenAI 兼容的服务。）
 
 ## 职责
 
-- 校验服务端证书后发 HTTPS 请求到 MiniMax 国内站的 **OpenAI 兼容接口**
-  `POST https://api.minimax.cn/v1/chat/completions`。
+- 校验服务端证书后发 HTTPS 请求到 **OpenAI 兼容接口**
+  `POST <端点>/chat/completions`。
+  固件默认端点是 MiniMax 国内站的 `https://api.minimax.cn/v1/chat/completions`。
   **不要用 `/v1/text/chatcompletion_v2`** —— 那是 MiniMax 的原生接口，
   **不认 OpenAI 风格的 `tools` 字段**，带工具调用时直接被服务端拒
   （错误码 2013「模型名或参数不合法」）。NVS 里存着老端点的话会自动升级。
-  信任锚是**钉死**的中间 CA（`certs/minimax_ca.pem` = DNSPod 那张），
+  信任锚是**钉死**的中间 CA（叶证书的直接签发者），
   不用 IDF 证书包 —— 原因见下面的踩坑记录。
-  **每个端点一张 CA**（DeepSeek 用 `certs/deepseek_ca.pem` = TrustAsia），
-  按端点选、只装一张 —— 多钉一张就多一份 PSA 公钥常驻堆里。
-- 组请求体（`cJSON`）：`model` + `messages` + `stream:true` + `max_completion_tokens`。
+  **每个端点一张 CA**，按端点选、只装一张 —— 多钉一张就多一份 PSA 公钥常驻堆里。
+  支持的厂家与对应锚见下面的「信任锚」表。
+- 组请求体（**手拼字符串**，在 `llm_body.c`）：`model` + `messages` + `stream:true` +
+  `max_completion_tokens`。
   **不传 temperature**：官方文档说 M3 / M3.1-Flash 固定用 1，传了也不生效。
+  ⚠️ **不要改回用 cJSON 建树再打印** —— 那样堆一碎就必然失败，见下面的踩坑记录。
 - **带工具的对话**（`llm_chat_stream_tools`）：请求里多一个 `tools` 数组，
   模型可以请求调用工具（OpenAI 兼容的 `tool_calls` 格式）。
   工具的**判定与执行不在这一层** —— 这里只负责把模型的请求原样交给上层，
@@ -33,20 +37,46 @@ MiniMax 文本模型客户端：HTTPS 请求 + SSE 流式解析。**只管协议
   网页上那个圆灯读的就是它。成功就绿，失败就红并记下原因。
   「不保存先试一下」用的是还没存进去的新配置，**不会**把已保存配置的状态带红。
 
+## 信任锚
+
+按**端点的主机名**选锚（`load_ca_for_endpoint`）—— 用户在网页上可以自己填端点，
+只有域名对得上才换锚，认不出来的就用 MiniMax 那张（多半验不过）。
+
+| 厂家 | 端点主机名 | 信任锚文件 | 中间 CA |
+|---|---|---|---|
+| MiniMax | `api.minimax.cn` / `api.minimax.io` | `certs/minimax_ca.pem` | DNSPod DV TLS RSA CA 2025 |
+| DeepSeek | `api.deepseek.com` | `certs/deepseek_ca.pem` | TrustAsia DV TLS RSA CA 2025 |
+| 智谱 GLM | `open.bigmodel.cn` | `certs/wotrus_dv_ca.pem` | WoTrus RSA DV SSL CA 2 |
+| Kimi | `api.moonshot.cn` | `certs/digicert_rapidssl_ca.pem` | RapidSSL TLS RSA CA G1 |
+| 豆包（火山方舟） | `ark.*.volces.com` | `certs/digicert_rapidssl_ca.pem` | 同上（Kimi 与豆包是同一张） |
+| 千问 | `dashscope.aliyuncs.com` | `certs/globalsign_gcc_r46_ca.pem` | GlobalSign GCC R46 OV TLS CA 2025 |
+
 ## 文件
 
 | 文件 | 内容 |
 |---|---|
-| `llm.c` | HTTPS 传输、请求体组装、Key 与端点的存取、按端点挑信任锚 |
+| `llm.c` | HTTPS 传输、Key 与端点的存取、按端点挑信任锚、工具 schema 的合法性检查 |
+| `llm_body.c` / `llm_body.h` | **纯逻辑**的请求体组装（手拼 JSON，零依赖，可在主机上编译做单元测试） |
 | `llm_sse.c` / `llm_sse.h` | **纯逻辑**的 SSE 解析（只有 cJSON 一个依赖，可在主机上编译做单元测试） |
 | `certs/minimax_ca.pem` | MiniMax 的信任锚：`DNSPod DV TLS RSA CA 2025`（叶证书的直接签发者，2035-01-07 到期） |
 | `certs/deepseek_ca.pem` | DeepSeek 的信任锚：`TrustAsia DV TLS RSA CA 2025`（同上） |
+| `certs/wotrus_dv_ca.pem` | 智谱 GLM 的信任锚：`WoTrus RSA DV SSL CA 2`（2035-08-19 到期） |
+| `certs/digicert_rapidssl_ca.pem` | Kimi 与豆包的信任锚：`RapidSSL TLS RSA CA G1`（2027-11-02 到期） |
+| `certs/globalsign_gcc_r46_ca.pem` | 千问的信任锚：`GlobalSign GCC R46 OV TLS CA 2025`（2029-06-23 到期） |
+| `certs/fetch_certs.sh` | 一把抓齐上面这些中间 CA（见下） |
 | `test/` | 主机端单元测试（见下） |
 
-> `certs/` 目录被 `.gitignore` 排除（证书文件不入库），**换机器/重新 clone 后要从
-> 证书颁发机构那里重新取这两张中间 CA**，否则编译不过（CMake 找不到 EMBED_FILES）。
-> 本机的那份是用 `openssl s_client -showcerts` 从服务端抓链后
-> `openssl x509` 拆出来的。
+> `certs/*.pem` 命中根目录 `.gitignore` 的 `*.pem` 规则（任何形态的证书/私钥都不该进仓库），
+> 但 **`minimax_ca.pem` / `deepseek_ca.pem` 这两张是已入库的**（`*.pem` 规则对已跟踪文件无效）。
+> 新增的锚默认被排除，**要 `git add -f` 才能入库** —— 否则别人 clone 下来编译不过
+> （CMake 找不到 EMBED_FILES）。中间 CA 是公开证书，不是私钥。
+>
+> 抓法：`bash components/llm/certs/fetch_certs.sh` —— 从各服务端的证书链里取
+> **第二张**（叶证书的直接签发者）存下来，脚本末尾会打印各张的到期时间。
+>
+> ⚠️ **中间 CA 会轮换**：DNSPod / TrustAsia 这类每年换一张。只钉一张的话，
+> 到期后全线连不上（症状是「网络好好的但连不上模型服务」），
+> 届时的修法就是重跑一次这个脚本、重新编译烧录。
 
 ## 对外接口
 
@@ -97,18 +127,27 @@ void llm_health_get(bool *ok, char *reason, size_t len);
 
 ## 主机端单元测试
 
-SSE 解析是整条链路里最容易出错的一环（行切分、字段路径、末尾整块不能重复追加），
-而设备上没有 MiniMax 余额时没法真跑一遍正向流。所以解析逻辑单独放在
-`llm_sse.c`（纯 C + cJSON），在主机上用**同一份代码**验证：
+两段最容易出错、又最难在设备上查的逻辑被拆成了**纯 C**（不依赖 ESP-IDF），
+在主机上用**同一份代码**验证：
 
 ```bash
 components/llm/test/run_host_test.sh
 ```
 
-覆盖：正向流增量拼接（故意切成 7 字节小块喂，逼出行被拆开的边界）、
+- `llm_sse.c`：SSE 解析（行切分、字段路径、末尾整块不能重复追加）。
+  设备上没有 MiniMax 余额时没法真跑一遍正向流。
+- `llm_body.c`：请求体组装（手拼 JSON）。手拼最容易错在「少一个逗号」
+  「引号没转义」「长度算错」，在设备上分别表现为「模型服务没回话」和
+  「请求体组装失败」，极难查。
+
+SSE 解析覆盖：正向流增量拼接（故意切成 7 字节小块喂，逼出行被拆开的边界）、
 末尾整块不重复追加、余额不足的错误信封、两种错误体的翻译、
 **没有 `data:` 前缀的裸 JSON 错误体**、`base_resp` 里 `success` 不算错、
 **工具调用的三种形态**（OpenAI 真增量 / MiniMax 三段式 / 非流式整块）。
+
+请求体组装覆盖：基本结构、字符串转义（引号/反斜杠/换行/控制字符/中文）、
+工具定义、工具结果回填（assistant + tool 一对）、超上限报错、
+**长度公式和实际写入必须严丝合缝**（报的 length 必须等于 strlen）。
 
 > 这个测试已经抓到三个真 bug：
 > ① `choices` 在响应里是**数组**，用 `cJSON_GetObjectItem` 取数组里的 key 取不到 —— 正向回复会全空。
@@ -135,6 +174,33 @@ components/llm/test/run_host_test.sh
 
 ## 踩过的坑
 
+- **★ 请求体不要用 cJSON 建树再打印（2026-12-03 实测踩死过一次）。**
+  原来的写法是 `cJSON_CreateObject()` 建树 → `cJSON_PrintUnformatted()` 打印成串。
+  这写法要吃**两份**内存：树是几百个小分配（把堆切碎），打印缓冲还是
+  **翻倍**式增长的（256 → 512 → … → 8192 → **16384**）。
+  设备上总堆只有 50KB 出头、最大连续块 19KB，而请求体恰好压在 8KB 附近
+  （system 提示约 4KB + 工具定义 2.3KB + 历史 1.6KB）——
+  对话稍长就越过 8KB，打印缓冲要翻到 **16KB 连续块**，建树已经把堆切碎，
+  申请不到 → cJSON 返回 NULL → 页面报「**请求体组装失败**」。
+  **而且一旦越过 8KB 就永久失败**（历史不清空，请求体一直那么大），
+  连「您好」这种小请求都发不出去，每次都在 10ms 内挂掉、一次网络都没发。
+  改法：`llm_body.c` **手拼字符串** —— 先算精确长度、一次 malloc、一次成型。
+  峰值内存 = 请求体本身（约 9KB），不建树、不翻倍。
+  改完实测：最大连续块从 19KB 涨到 23.5KB，8346 / 8553 字节的请求都正常。
+  **教训：设备上「能跑」不等于「有余量」，堆一碎，先炸的是看起来最无辜的那一步。**
+  这也是为什么请求体单独拆成一个纯 C 文件 + 主机端单元测试 ——
+  这种「差一点就挂」的边界，只有能被单独验的代码才改得放心。
+
+- **★ 工具 schema 的合法性校验要缓存，别每轮请求都重验（2026-12-03）。**
+  请求体是手拼的，但 schema 仍然是手写的 JSON，坏一张整个请求就被服务端拒
+  （错误信息只说「index N 处语法错」，看不出是哪张）。所以要验 ——
+  但**每轮请求都 `cJSON_Parse` 一遍 7 张 schema，等于每 250ms 在堆上建 7 棵
+  cJSON 树再拆掉**：树是小分配，专把堆切碎。工具定义是编译期常量，
+  验过一次就缓存（`tools_schemas_valid()` 里按数组地址+条数记住上次验过的）。
+- **★ 信任锚缓冲别按注释里的旧数字开。** 现在是 `s_ca_pem[2304]`
+  —— 实际最大的一张 PEM（wotrus）只有 **2191 字节**（老注释写的 2527 是错的）。
+  这块是静态内存，省下的都是给堆的连续性。
+
 - **请求体要自己 write 出去。** `esp_http_client_open(client, body_len)` 只发请求头
   （顺带把 `Content-Length` 填对），`fetch_headers()` 只读响应头 —— 它**不会**替我们
   发请求体。顺序必须是 open → write → fetch_headers → read。
@@ -160,6 +226,19 @@ components/llm/test/run_host_test.sh
 - **域名别写错：`api.minimax.cn`，不是 `api.minimaxi.com`。**
   官方文档（platform.minimax.cn/docs/api-reference/text-post）用的都是前者。
   两个域名都接受同一个 Key，但证书链完全不同 —— 换域名必须重钉信任锚。
+- **★ 六张信任锚的密钥长度不一样，验签的堆开销差很多（2026-12 加厂家时实测）。**
+  中间 CA 的公钥越短，验签越省堆：
+
+  | 锚 | 公钥长度 | 验签路径 |
+  |---|---|---|
+  | DNSPod（MiniMax）、TrustAsia（DeepSeek） | **4096 位** | 落回**软件**模幂 → 要一整块 ~11KB 连续堆（见下面那条） |
+  | WoTrus（GLM） | 3072 位 | C5 的 RSA 加速器刚好吃下，不用软件模幂 |
+  | RapidSSL（Kimi / 豆包）、GlobalSign（千问） | 2048 位 | 同上 |
+
+  所以换到 GLM / Kimi / 豆包 / 千问 之后，握手对连续堆的要求**比 MiniMax / DeepSeek 松**。
+  但反过来说：这几家的锚不占那 11KB，不等于可以多钉几张 —— PSA 公钥是**常驻**的，
+  **每换一次厂家就多一份常驻堆**（旧的那份释放不掉），换得多了照样把堆吃紧。
+  症状和下面那条一样：「网络好好的但连不上模型服务」。
 - **`choices` 是数组，不是对象。** 响应里是 `"choices":[{...}]`，
   用 `cJSON_GetObjectItem(choices, "delta")` 取不到东西（数组没有 key）——
   表现是**每一次回复都是空的**，而且错误路径完全不经过这里，只在真机上测不出来。
@@ -229,8 +308,8 @@ components/llm/test/run_host_test.sh
   一超就被截断 → `overflow` → 报「拒绝执行：参数太长」。
   现在 **512 字节**。症状很有迷惑性：模型明明调用对了工具，却说参数有问题。
 - **★ 请求体缓冲跟着一起加大。** 参数缓冲大了，回传历史里的工具调用也大，
-  `BODY_BUF_MAX` 从 8192 提到 **16384**（静态缓冲，不占堆）。
-  装不下时的症状是「模型服务没回话」，看着像网络故障。
+  请求体上限（`LLM_BODY_MAX`，在 `llm_body.h`）从 8192 提到 **16384**。
+  装不下时的症状是「请求体太大：会话太长了，清空历史或新建会话再试」。
 - **模型名会悄悄过期。** `MiniMax-M2.7-highspeed` / `M2.7` / `M2.5` / `Text-01`
   都已经下线，用它们返回 404 `The model ... is no longer available. (2069)`。
   换新模型时先在 PC 上 curl 一遍确认。
@@ -299,8 +378,8 @@ components/llm/test/run_host_test.sh
   服务端只会回一句「`invalid params, "Syntax error at index 2119"`」，
   从这句话根本看不出是哪张 schema 坏了（实测 create_task 的 `steps` 那段多打了
   两个 `}`）。两道防线：
-  1. `build_tools_json()` 拼完自己用 cJSON 验一遍，不合法就把工具整体丢掉
-     （至少还能正常聊天）；
+  1. `llm.c` 的 `tools_schemas_valid()` 一张一张用 cJSON 验，有一张不合法
+     就把工具整体丢掉（至少还能正常聊天）；
   2. `components/agent/test/` 的主机端单元测试会逐个解析每张 schema。
 - **★ 原生端点带工具调用会被拒（2013）。**
   `/v1/text/chatcompletion_v2` 是 MiniMax 的原生接口，只认它自己那套参数，

@@ -16,6 +16,15 @@ extern "C" {
 /** 启动 DNS 服务（UDP 53）。重复调用返回 ESP_OK。 */
 esp_err_t captive_dns_start(void);
 
+/**
+ * @brief 停止 DNS 服务（配网热点关掉时调用）。
+ *
+ * 热点关了，DNS 就没有存在意义了：socket 绑的是热点 IP，
+ * 留着只是白占 **3KB 任务栈 + 一个 UDP socket**，而且每 100ms 醒一次。
+ * 重复调用返回 ESP_OK。
+ */
+esp_err_t captive_dns_stop(void);
+
 #ifdef __cplusplus
 }
 #endif

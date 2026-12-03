@@ -57,13 +57,20 @@ static const char *TAG = "agent";
 #define QUESTION_MAX 512
 
 /**
- * system 提示（设备状态）的字节上限。
+ * system 提示（设备状态 + 任务栏清单）的字节上限。
  *
  * ⚠️ 超出就会被 snprintf 截断，**丢的是尾部的 device_state 段** ——
  * 模型就看不到真实读数了（它会改去调 read_status 工具，绕一圈）。
  * 加 task_rules 那些字之前先量一下，别让这里变成隐形的天花板。
+ *
+ * 2026-12-02 从 2048 提到 4096：多了 <task_list> 段（任务栏清单）之后
+ * 2048 不够用 —— 一被截断，**丢的正是任务清单**，模型又得靠 list_tasks
+ * 去猜第几号是哪条（而 list_tasks 会把唯一那轮工具机会用掉）。
+ *
+ * ⚠️ 这块缓冲是**静态的**（见下面 s_system），4KB 从内部 RAM 里扣 ——
+ * 堆会少 4KB。别再往上调了，TLS 握手要 16.7KB 连续堆。
  */
-#define SYSTEM_MAX 2048
+#define SYSTEM_MAX 4096
 
 /** 会话任务栈：里面跑着 TLS 握手，比别的任务宽。
  *  （加了工具调用后 llm_sse_t 变大了 —— 它在 chat_stream_with 的栈上，
@@ -140,7 +147,17 @@ static llm_tool_def_t s_tool_defs[TOOL_COUNT];
 #define TOOL_ACC_ARGS_MAX 512   /* 与 llm_sse 的 LLM_SSE_TOOL_ARGS_MAX 对齐：
                                        建任务的参数本来就长（kind/title/act/ch/on/delay_min），
                                        流程任务的 steps 数组更长（6 步能到 400 多字节） */
-#define TOOL_ACC_RESULT_MAX 96
+/**
+ * 工具结果回填给模型时的字节上限。
+ *
+ * 96 太小了：list_tasks 的结果（任务栏清单）有好几百字节，一截断，
+ * 模型看到的就是半截清单 —— 连「第 2 条是啥」都读不全。
+ * 提到 256：5 条需求 × 2 行差不多填满。
+ *
+ * ⚠️ 别再往上调了：这块是静态 BSS（8 × 256 = 2KB），直接从内部 RAM 里扣，
+ * 而 mbedTLS 握手要 **16.7KB 连续**堆 —— 堆一紧握手就失败。
+ */
+#define TOOL_ACC_RESULT_MAX 256
 
 static struct {
     char id[TOOL_ACC_MAX][TOOL_ACC_ID_MAX];
@@ -175,6 +192,18 @@ static uint32_t s_turn_group;
  * 2KB 局部数组叠上去容易把它挤爆。
  */
 static char s_task_desc[1024];
+
+/**
+ * system 提示的缓冲（设备状态 + 任务栏清单）。
+ *
+ * **必须是静态的，不能放栈上。**
+ * 会话任务的栈是 16KB，里面要跑 TLS 握手（mbedTLS 握手要 11KB 连续**堆**，
+ * 但调用链上的栈帧也吃栈）。system 提示原来放在栈上（2KB）就已经贴着边，
+ * 2026-12-02 把它加到 4KB（要塞任务栏清单）→ 直接
+ * `Guru Meditation Error: Core 0 panic'ed (Stack protection fault)`，
+ * 设备一重启，会话里的提问全丢、回复是空的。
+ */
+static char s_system[SYSTEM_MAX];
 
 /** 一轮里模型请求的工具及其执行结果。 */
 typedef struct {
@@ -220,7 +249,7 @@ static void history_push(const char *role, const char *text)
  * 划的界线，别把两者搞混。SSID 这类外部可控的文本先洗过再拼进来
  * （见 tool_sanitize_text）。
  */
-static void build_system_prompt(char *out, size_t len)
+static void build_system_prompt(char *out, size_t len, bool final_round)
 {
     char temp_buf[48];
     float celsius = 0.0f;
@@ -247,6 +276,29 @@ static void build_system_prompt(char *out, size_t len)
     uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
     uint32_t heap_kb = esp_get_free_heap_size() / 1024;
 
+    /* 任务栏清单：模型每次提问都能直接看到「第几号是啥」。
+       *
+       * 为什么必须放进 system 提示 —— 以前清单只在 list_tasks 的工具结果里，
+       * 而**一次对话只有一轮能调工具**：模型为了知道「第 2 条是啥」先调了
+       * list_tasks，等到想动手时工具机会已经用完，只能干看着。
+       * （实测：说「把第 2 条删掉」，设备回了一句半截清单，压根没删。）
+       *
+       * 用**人话版**（task_describe_user）：格式由设备端定死，模型照抄，
+       * 不会自己重排 —— 用户看到的答案每次都一个样。
+       */
+    int task_num = task_describe_user(s_task_desc, sizeof(s_task_desc));
+    if (task_num <= 0) {
+        snprintf(s_task_desc, sizeof(s_task_desc), "（任务栏是空的）");
+    }
+
+    /* 收尾那一轮：工具记录已经显示在回复里了，别让模型再说一遍 */
+    const char *shown_note =
+        final_round ? "<already_shown>\n"
+                     "工具执行记录（以 ⚡ 开头）**已经显示给用户了** —— "
+                     "你的回答里不要再重复它，直接给结论或补充说明就行。\n"
+                     "</already_shown>\n\n"
+                   : "";
+
     snprintf(out, len,
              "你是 ESP32-C5 智能体终端的内置助手，通过网页与用户对话。\n"
              "可以回答设备状态的问题，也可以调用工具替用户操作设备"
@@ -255,6 +307,15 @@ static void build_system_prompt(char *out, size_t len)
              "不要只口头说「已经帮你打开」：工具执行完会拿到真实结果，照着结果告诉用户。\n"
              "下面的状态是此刻的真实读数，直接引用具体数值。\n"
              "用简体中文，简洁直接。\n\n"
+             "<answer_style>\n"
+             "回答用户时照这几条来，用户要能一眼扫出答案：\n"
+             "- 先给一句结论，直接答用户问的那件事，别绕圈子、别铺垫。\n"
+             "- 有多条内容就用 markdown 列表，一行一条，别挤成一整段话。\n"
+             "- 不写客套话（「好的」「没问题」「我明白了」），直接给结果。\n"
+             "- 工具执行记录（以 ⚡ 开头）是设备写的事实，你**不要重复说一遍**，"
+             "除非用户明确问细节。\n"
+             "</answer_style>\n\n"
+             "%s"
              "<task_rules>\n"
              "以后要做的事建成任务。用户一句话说了几个分支就建几条任务，"
              "一个分支一条，标题写同一个需求名。\n"
@@ -265,8 +326,30 @@ static void build_system_prompt(char *out, size_t len)
              "只做一次的任务（单次定时、流程）做完会自己从任务栏消失；"
              "重复定时和条件任务一直留着。\n"
              "有先后顺序的一串动作用 create_flow（一步接一步，每步带 wait 秒数）。\n"
+             "删任务用 delete_task，id 就是下面任务栏清单里的序号。\n"
+             "用户说「把任务都删了」「全部清空」时用 clear_tasks 一次清空，"
+             "别一条条删 —— 一次对话只能发 4 个工具调用，逐条删会删漏。\n"
              "</task_rules>\n\n"
-             "</task_rules>\n\n"
+             "<task_list>\n"
+             "当前任务栏有 %d 条需求，编号（1 起）就是下面的序号：\n"
+             "%s\n"
+             "用户问任务栏里有什么：**照抄上面这份清单**，别自己重写格式、"
+             "别换措辞、别把条目合并成一段话。\n"
+             "用户问某一条具体怎么做的：**照抄那一条**（流程任务就照抄它的每一步），"
+             "同样别自己重新组织。\n"
+             "用户要删某条时，按序号直接调 delete_task。\n"
+             "</task_list>\n\n"
+             "<answer_examples>\n"
+             "照抄的格式：\n"
+             "定时任务：\n"
+             "「晚上9点提醒休息」（定时 · 待执行）· 每天一次 · 只提醒\n"
+             "流程任务（一步一步列）：\n"
+             "「夜间通风」（流程 · 待执行）共 3 步：\n"
+             "   1. 继电器 1 通电\n"
+             "   2. 继电器 1 断开（先等 5 分钟）\n"
+             "   3. 温度高于 30℃ 时，继电器 2 通电\n"
+             "（定时/条件任务没有步数，别给它加「共 N 步」）\n"
+             "</answer_examples>\n\n"
              "<device_state>\n"
              "- 环境温度：%s\n"
              "- 继电器 1：%s\n"
@@ -277,6 +360,9 @@ static void build_system_prompt(char *out, size_t len)
              "- 剩余可用内存：%u KB\n"
              "- 已运行：%u 小时 %u 分\n"
              "</device_state>\n",
+             shown_note,
+             task_num,
+             s_task_desc,
              temp_buf,
              relay_get(RELAY_1) ? "开" : "关",
              relay_get(RELAY_2) ? "开" : "关",
@@ -387,7 +473,7 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         } else {
             snprintf(temp_buf, sizeof(temp_buf), "未知");
         }
-        snprintf(out, len, "温度 %s；继电器1 %s，2 %s；背光 %u%%",
+        snprintf(out, len, "温度 %s · 继电器1 %s · 继电器2 %s · 背光 %u%%",
                  temp_buf,
                  relay_get(RELAY_1) ? "开" : "关",
                  relay_get(RELAY_2) ? "开" : "关",
@@ -419,29 +505,44 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         }
         break;
     }
-    case TOOL_LIST_TASKS: {
-        int n = task_describe(s_task_desc, sizeof(s_task_desc));
-        if (n <= 0) {
-            snprintf(out, len, "现在一条任务都没有");
-        } else {
-            snprintf(out, len, "%d 条任务：%s", n, s_task_desc);
-        }
-        break;
-    }
     case TOOL_DELETE_TASK: {
         /* 模型给的是**任务栏里的序号**（第几号）—— 先换成内部组号再删，
            删的是整条需求（含它下面的所有分支） */
         uint32_t gid = 0;
         esp_err_t err = task_group_id_at((int)ck->task_id, &gid);
+        char title[TASK_TITLE_MAX] = "";
         if (err == ESP_OK) {
+            /* 先把名字取下来，写进执行记录 —— 模型照抄这句就行，
+               不用自己再编一句「第 N 条已删除」 */
+            task_card_t card;
+            if (task_queue_at(task_group_seq_of(gid) - 1, &card) == ESP_OK) {
+                snprintf(title, sizeof(title), "%s", card.title);
+            }
             err = task_delete_group(gid);
         }
         if (err == ESP_OK) {
-            snprintf(out, len, "第 %u 号任务已删除", (unsigned)ck->task_id);
+            if (title[0] != '\0') {
+                snprintf(out, len, "已删除第 %u 号任务「%s」", (unsigned)ck->task_id, title);
+            } else {
+                snprintf(out, len, "第 %u 号任务已删除", (unsigned)ck->task_id);
+            }
         } else if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_INVALID_ARG) {
             snprintf(out, len, "失败：没有第 %u 号任务", (unsigned)ck->task_id);
         } else {
             snprintf(out, len, "失败：删除任务出错（%s）", esp_err_to_name(err));
+        }
+        break;
+    }
+    case TOOL_CLEAR_TASKS: {
+        /* 一次把整个任务栏倒空 —— 挨个删会碰上序号漂移（删掉前面几条，
+           后面几号的编号就指错人了），而且一轮最多只能发 4 个工具调用。 */
+        int groups = 0;
+        int rules = 0;
+        task_clear_all(&groups, &rules);
+        if (groups == 0) {
+            snprintf(out, len, "任务栏本来就是空的，没有东西可删");
+        } else {
+            snprintf(out, len, "任务栏已清空（%d 条需求、%d 条规则全部删掉）", groups, rules);
         }
         break;
     }
@@ -527,8 +628,11 @@ static void replace_with_actions(size_t round_start, const tool_round_t *round)
         if (gi < 0 || gi >= s_tool_acc_count) {
             continue;
         }
+        /* 「查」出来的结果要显示（read_status 的结果本身就是答案），
+           但不该带 ⚡ —— 那是「设备动了手」的标记，读数不是动作。 */
+        bool is_read = (strcmp(s_tool_acc.name[gi], "read_status") == 0);
         char line[280];
-        snprintf(line, sizeof(line), "⚡ %s\n", s_tool_acc.result[gi]);
+        snprintf(line, sizeof(line), is_read ? "%s\n" : "⚡ %s\n", s_tool_acc.result[gi]);
         size_t n = strlen(line);
         if (s_reply_len + n < sizeof(s_reply)) {
             memcpy(s_reply + s_reply_len, line, n);
@@ -618,6 +722,9 @@ static esp_err_t call_model(const llm_message_t *messages, size_t count, bool fi
 
 /* ---------------------------------------------------------------- 会话任务 */
 
+/** 本地直接答常见问题（定义在下面「本地回答」那一段）。 */
+static bool local_answer(const char *q, char *out, size_t len);
+
 static void chat_task(void *arg)
 {
     (void)arg;
@@ -657,17 +764,33 @@ static void chat_task(void *arg)
         }
 
         char question[QUESTION_MAX];
-        char system[SYSTEM_MAX];
         llm_message_t messages[HISTORY_MAX + 2];
         size_t count = 0;
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
         snprintf(question, sizeof(question), "%s", s_question);
-        build_system_prompt(system, sizeof(system));
+        build_system_prompt(s_system, sizeof(s_system), false);
         xSemaphoreGive(s_lock);
 
+        /* 本地能答的直接答，不去问模型 —— 省掉一次 HTTPS 往返（4 秒+）。
+           「现在多少度」「我有哪些任务」这类问题设备自己就知道。 */
+        char local[640];
+        if (local_answer(question, local, sizeof(local))) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            snprintf(s_reply, sizeof(s_reply), "%s", local);
+            s_reply_len = strlen(s_reply);
+            s_done = true;
+            s_error = false;
+            s_active = false;
+            xSemaphoreGive(s_lock);
+            history_push("user", question);
+            history_push("assistant", local);
+            ESP_LOGI(TAG, "本地回答（没问模型）：%s", local);
+            continue;
+        }
+
         messages[count].role = "system";
-        messages[count].content = system;
+        messages[count].content = s_system;
         count++;
 
         /* 历史只在会话任务里改，读的时候不用再加锁 */
@@ -705,6 +828,13 @@ static void chat_task(void *arg)
 
             /* 把已经执行过的工具结果回填给模型（协议要求每个调用都有结果） */
             bool final_round = (round == TOOL_ROUNDS_MAX);
+            if (final_round) {
+                /* 收尾轮换一份 system 提示：告诉模型工具记录已经显示给用户了，
+                   别再复述一遍（之前每次操作都出现两句一模一样的话）。 */
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                build_system_prompt(s_system, sizeof(s_system), true);
+                xSemaphoreGive(s_lock);
+            }
             ret = call_model(messages, count, final_round, &cur, round_start,
                              err, sizeof(err));
             if (ret != ESP_OK) {
@@ -718,6 +848,31 @@ static void chat_task(void *arg)
 
             /* 模型那轮的过渡语换成执行记录 */
             replace_with_actions(round_start, &cur);
+
+            /* ★ 工具全成功 → 工具记录本身就是答复，直接收尾。
+             *
+             * 以前要再跑一轮让模型「总结」一遍 —— 那是一次完整的 HTTPS 往返
+             * （重新 TLS 握手、重新导入公钥），回答慢一倍就是它造成的。
+             * 现在操作类问题（建/删/暂停/清空/查状态）**一次请求**就完事。
+             *
+             * 只有工具被拒或出错时才跑第二轮 —— 那时确实需要模型解释为什么。
+             */
+            bool all_ok = true;
+            for (int i = 0; i < cur.count; i++) {
+                int gi = cur.acc_start + i;
+                if (gi < 0 || gi >= s_tool_acc_count) {
+                    continue;
+                }
+                const char *res = s_tool_acc.result[gi];
+                if (strncmp(res, "失败", 4) == 0 || strncmp(res, "拒绝执行", 8) == 0) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) {
+                ESP_LOGI(TAG, "工具已完成，直接收尾（省一轮请求）");
+                break;
+            }
 
             if (round == TOOL_ROUNDS_MAX) {
                 ESP_LOGW(TAG, "工具调用轮数用尽（%d 轮），停止", TOOL_ROUNDS_MAX);
@@ -750,6 +905,87 @@ static void chat_task(void *arg)
         s_active = false;
         xSemaphoreGive(s_lock);
     }
+}
+
+/* ---------------------------------------------------------------- 本地回答 */
+
+/**
+ * @brief 句子里有没有这个词。
+ *
+ * 中文按 UTF-8 字节匹配就行 —— 关键词都是完整的汉字串，
+ * 不会切到半个字。
+ */
+static bool has_word(const char *q, const char *w)
+{
+    return (q != NULL && w != NULL && strstr(q, w) != NULL);
+}
+
+/**
+ * @brief 常见问题**本地直接答**，不去问模型。
+ *
+ * 「现在多少度」「我有哪些任务」这类问题，设备自己就知道答案 ——
+ * 何必绕一圈模型（一次 HTTPS 往返 + TLS 握手 ≈ 4 秒）。
+ *
+ * **只认查询意图的关键词**：像「温度」这种词太宽（「把温度那个任务删掉」
+ * 也会命中），不能拿来做匹配；匹配不上就老老实实问模型。
+ *
+ * @param q   用户的问题
+ * @param out 答案
+ * @param len 缓冲长度
+ * @return true = 本地答了；false = 该问模型
+ */
+static bool local_answer(const char *q, char *out, size_t len)
+{
+    if (q == NULL || out == NULL || len == 0) {
+        return false;
+    }
+
+    /* 现在多少度 —— 温度、继电器、背光一起给 */
+    if (has_word(q, "多少度") || has_word(q, "几度") || has_word(q, "温度多少") ||
+        has_word(q, "现在温度") || has_word(q, "当前温度")) {
+        float celsius = 0.0f;
+        if (sensor_read_temperature(&celsius) != ESP_OK) {
+            return false; /* 传感器没读到，老实问模型 */
+        }
+        snprintf(out, len, "现在 %.1f℃ · 继电器1 %s · 继电器2 %s · 背光 %u%%",
+                 (double)celsius,
+                 relay_get(RELAY_1) ? "开" : "关",
+                 relay_get(RELAY_2) ? "开" : "关",
+                 (unsigned)bsp_backlight_get_duty());
+        return true;
+    }
+
+    /* 任务栏里有什么 */
+    if (has_word(q, "有哪些任务") || has_word(q, "有什么任务") || has_word(q, "任务栏") ||
+        has_word(q, "我的任务") || has_word(q, "任务列表") || has_word(q, "几个任务")) {
+        int n = task_describe_user(s_task_desc, sizeof(s_task_desc));
+        if (n <= 0) {
+            snprintf(out, len, "任务栏现在是空的，一条任务都没有。");
+        } else {
+            snprintf(out, len, "任务栏现在有 %d 条：\n\n%s", n, s_task_desc);
+        }
+        return true;
+    }
+
+    /* 现在几点 —— 设备有墙钟（校过时）就能直接答 */
+    if (has_word(q, "现在几点") || has_word(q, "现在时间") || has_word(q, "几点了")) {
+        int64_t now = net_time_now();
+        if (now <= 0) {
+            return false; /* 还没校过时，老实问模型 */
+        }
+        int64_t local = now + TASK_TZ_OFFSET_SEC; /* 设备固定 UTC+8 */
+        snprintf(out, len, "现在 %02d:%02d。", (int)((local / 3600) % 24),
+                 (int)((local / 60) % 60));
+        return true;
+    }
+
+    /* 背光多亮 */
+    if (has_word(q, "背光多少") || has_word(q, "亮度多少") || has_word(q, "屏幕多亮")) {
+        snprintf(out, len, "背光 %u%%。", (unsigned)bsp_backlight_get_duty());
+        return true;
+    }
+
+    return false;
 }
 
 /* ---------------------------------------------------------------- 对外接口 */

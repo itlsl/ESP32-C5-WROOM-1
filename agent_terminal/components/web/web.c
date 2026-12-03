@@ -19,6 +19,8 @@
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "llm.h"
 #include "net.h"
 #include "relay.h"
@@ -722,29 +724,67 @@ static esp_err_t chat_post(httpd_req_t *req)
  * 取当前回答进度。
  *
  * 模型的话里可能有引号和换行，转义后再拼进 JSON。
+ *
+ * 2026-12-03 重写：原来这里一次性 malloc(strlen(text)*6 + 128)，
+ * **最长 24KB**，而且浏览器每 250ms 轮询一次 —— 全项目最大的分配、
+ * 最大的碎片来源。而且 24KB 大于堆的最大连续块（23.5KB），
+ * **回复一长就必然申请失败**，页面直接 500。
+ * 现在改成**分块转义、分块发送**：只用一块 512 字节的小缓冲，
+ * 内存占用恒定，长短回复都一样。
  */
+#define POLL_CHUNK 512
+
+/** 轮询用的回复快照（静态区）。
+ *  agent_reply_t 里有 4KB 文本，放 httpd 那 6KB 的栈上几乎占满。 */
+static agent_reply_t s_poll_rep;
+
+/** 保护 s_poll_rep：httpd 允许多个连接并发，两个轮询同时来会互相踩。 */
+static SemaphoreHandle_t s_poll_lock;
+
 static esp_err_t chat_poll_get(httpd_req_t *req)
 {
-    agent_reply_t rep;
-    agent_poll(&rep);
+    /* 取快照：拷贝在 agent 的锁里做，这里再拿 web 自己的锁防止两个轮询互相踩 */
+    xSemaphoreTake(s_poll_lock, portMAX_DELAY);
+    agent_poll(&s_poll_rep);
+    xSemaphoreGive(s_poll_lock);
 
-    size_t need = strlen(rep.text) * 6 + 128;
-    char *buf = malloc(need);
-    if (buf == NULL) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "内存不足");
+    httpd_resp_set_type(req, "application/json");
+    if (httpd_resp_sendstr_chunk(req, "{\"text\":\"") != ESP_OK) {
         return ESP_FAIL;
     }
 
-    size_t o = (size_t)snprintf(buf, need, "{\"text\":\"");
-    o += json_escape_into(rep.text, buf + o, need - o - 64);
-    snprintf(buf + o, need - o, "\",\"done\":%s,\"error\":%s,\"active\":%s}",
-             rep.done ? "true" : "false", rep.error ? "true" : "false",
-             rep.active ? "true" : "false");
+    /* 分块转义发送：切块必须落在 UTF-8 字符边界上，
+       否则多字节汉字被劈开，浏览器的 JSON 解析会失败。 */
+    const char *p = s_poll_rep.text;
+    size_t len = strlen(p);
+    size_t off = 0;
+    char chunk[POLL_CHUNK];
+    while (off < len) {
+        /* 每块最多 POLL_CHUNK/6 个字符：转义最坏每字符 6 字节（控制字符变 \u00xx） */
+        size_t n = len - off;
+        if (n > POLL_CHUNK / 6) {
+            n = POLL_CHUNK / 6;
+        }
+        /* 回退到字符边界：p[off+n] 是 UTF-8 续字节（10xxxxxx）说明字符还没结束 */
+        while (n > 0 && ((unsigned char)p[off + n] & 0xC0) == 0x80) {
+            n--;
+        }
+        json_escape_into(p + off, chunk, sizeof(chunk));
+        if (httpd_resp_sendstr_chunk(req, chunk) != ESP_OK) {
+            return ESP_FAIL;
+        }
+        off += n;
+    }
 
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
-    free(buf);
-    return ESP_OK;
+    char tail[96];
+    snprintf(tail, sizeof(tail), "\",\"done\":%s,\"error\":%s,\"active\":%s}",
+             s_poll_rep.done ? "true" : "false", s_poll_rep.error ? "true" : "false",
+             s_poll_rep.active ? "true" : "false");
+    if (httpd_resp_sendstr_chunk(req, tail) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    /* 传 NULL 结束分块传输 */
+    return httpd_resp_sendstr_chunk(req, NULL);
 }
 
 /** 模型 Key 的状态：只报「配没配」和末尾几位，不回显明文。 */
@@ -943,6 +983,15 @@ esp_err_t web_start(void)
 {
     if (s_server != NULL) {
         return ESP_OK;
+    }
+
+    /* 轮询用的锁：保护静态的回复快照（多个连接可能同时轮询） */
+    if (s_poll_lock == NULL) {
+        s_poll_lock = xSemaphoreCreateMutex();
+        if (s_poll_lock == NULL) {
+            ESP_LOGE(TAG, "创建轮询锁失败");
+            return ESP_FAIL;
+        }
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();

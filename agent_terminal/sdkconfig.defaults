@@ -52,3 +52,43 @@ CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=2048
 # ECC 硬件加速保持开启：关掉反而更容易握手失败
 CONFIG_MBEDTLS_HARDWARE_ECC=y
 
+# ★ 2026-12-03 内存优化：关掉 IDF 的证书包（省 68KB Flash）
+# 本项目**故意不用**它 —— MiniMax 的服务端链是交叉签名的，IDF 证书包里的
+# G2 是自签副本，PSA 验签对不上（见 components/llm/README.md 的踩坑记录）。
+# 我们只钉叶证书的直接签发者（certs/*.pem），走 esp_http_client 的 cert_pem。
+# 全项目没有任何一处调用 esp_crt_bundle_attach()，这块 68KB 是白烧的。
+# CONFIG_MBEDTLS_CERTIFICATE_BUNDLE is not set
+
+# ★ 2026-12-03 内存优化：关掉 IPv6（省 ~22KB Flash + 一点 RAM）
+# 全项目只用 IPv4：AP 10.10.10.10/24、STA DHCPv4、captive DNS 只答 A 记录、
+# 模型的 6 家 API 全都有 A 记录。
+# CONFIG_LWIP_IPV6 is not set
+
+# ★ 2026-12-03：关掉 GDB stub（JTAG 调试桩）
+# 本项目用 USB Serial/JTAG + idf.py monitor 调试，不走 openocd。
+# CONFIG_ESP_GDBSTUB_ENABLED is not set
+
+# ★ 2026-12-03 内存优化：裁 WiFi 收发缓冲（省约 8KB 常驻堆）
+# 静态 RX 缓冲是 esp_wifi_init 时一次性分配的（每个约 1.6KB），
+# 管理帧缓冲同理。本设备只跑「一个网页 + 一个模型流」，用不着 10 个。
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
+CONFIG_ESP_WIFI_RX_MGMT_BUF_NUM_DEF=3
+CONFIG_ESP_WIFI_MGMT_SBUF_NUM=8
+CONFIG_ESP_WIFI_TX_BA_WIN=4
+CONFIG_ESP_WIFI_RX_BA_WIN=4
+# 动态缓冲是「网络忙时按需分配」的，32 个是满载配置；16 个够本设备用，
+# 峰值占用减半。
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+
+# ★ 2026-12-03：关掉 WiFi/蓝牙的**软件**共存层
+# 蓝牙在这个项目里从头到尾没启用过，共存层是纯多余的。
+# CONFIG_ESP_COEX_SW_COEXIST_ENABLE is not set
+
+# ★ 2026-12-03 内存优化：裁 lwIP 的 TCP 发送缓冲（省约 11KB 常驻堆）
+# 5760 = 4×MSS，改成 2×MSS。每条 TCP 连接都会常驻这一份，
+# httpd 最多 4 条连接 → 省下约 11KB。代价只是包发得碎一点，吞吐略降。
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2920
+# socket 总数：httpd 4 条 + 控制口 1 + 模型连接 1 + captive DNS 1 = 7，8 够用。
+CONFIG_LWIP_MAX_SOCKETS=8
+

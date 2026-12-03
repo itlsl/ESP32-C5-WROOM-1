@@ -260,6 +260,17 @@ esp_err_t task_delete_group(uint32_t group_id);
 esp_err_t task_set_group_paused(uint32_t group_id, bool paused);
 
 /**
+ * @brief 清空整个任务栏：所有需求、所有规则全部删掉。
+ *
+ * 用户说「把任务都删了」「全部清空」时走这里 ——
+ * 挨个删既慢又会碰上序号漂移（删掉前面几条，后面几号的编号就指错人了）。
+ *
+ * @param out_groups 输出：删掉了几条需求（可传 NULL）
+ * @param out_rules  输出：删掉了几条规则（可传 NULL）
+ */
+void task_clear_all(int *out_groups, int *out_rules);
+
+/**
  * @brief 把一条任务描述成一句人话。
  *
  * 「温度低于 25℃ → 继电器全部通电」。网页的任务卡片和给模型看的清单都用它，
@@ -270,6 +281,38 @@ esp_err_t task_set_group_paused(uint32_t group_id, bool paused);
  * @param len 缓冲长度
  */
 void task_describe_one(const task_t *t, char *out, size_t len);
+
+/**
+ * @brief 整个任务栏说成人话 —— 给**用户**看的那份清单。
+ *
+ * 和 `task_describe()` 的区别：那份是给模型看的（机器味），
+ * 这份是给人看的（markdown 列表，网页上渲染出来整整齐齐）：
+ * ```
+ * 1. **今晚11点关闭继电器**（定时 · 待执行）
+ *    每天一次 → 到点把两路继电器全部断开
+ * ```
+ *
+ * @param out 输出
+ * @param len 缓冲长度
+ * @return 任务条数
+ */
+int task_describe_user(char *out, size_t len);
+
+/**
+ * @brief 一条需求说成人话（给用户看）。
+ *
+ * 流程任务会一步一步列出来：
+ * ```
+ * 「夜间通风」（流程 · 待执行）共 3 步：
+ *    1. 继电器 1 通电
+ *    2. 继电器 1 断开（先等 5 分钟）
+ * ```
+ *
+ * @param index 需求在队列里的位置（0 起）
+ * @param out   输出
+ * @param len   缓冲长度
+ */
+void task_describe_user_one(int index, char *out, size_t len);
 
 /**
  * @brief 这条任务是不是「做完即走」的一次性任务。
@@ -300,6 +343,62 @@ typedef struct {
     char title[TASK_TITLE_MAX];           /**< 组标题：取组内第一条任务的标题 */
     char source[TASK_SOURCE_MAX];         /**< 组来源：取组内第一条任务的原始那句话 */
 } task_group_t;
+
+/**
+ * @brief 任务栏队列里的一张卡片（一条用户需求）。
+ *
+ * **任务栏就是一个队列** —— 最多装 `TASK_GROUP_MAX` 张卡片：
+ *   - 新需求从**队尾**进来；
+ *   - 删掉中间一张，后面的**往前挪一格**（编号自然重排）；
+ *   - 队列满了就**拒绝新建**（不会悄悄挤掉老的）。
+ *
+ * 卡片自己只存「结构」：组号、底下挂哪几条规则、标题、来源。
+ * 类型和状态不存 —— 那是规则自己的属性，现算现取（规则暂停了卡片就显示暂停）。
+ */
+typedef struct {
+    uint32_t group_id;                    /**< 组号（存储标识，单调递增不复用） */
+    uint32_t task_ids[TASK_RULES_PER_GROUP_MAX]; /**< 卡���底下挂的规则编号 */
+    uint8_t task_count;                   /**< 挂了几条规则 */
+    char title[TASK_TITLE_MAX];           /**< 需求名（网页卡片上的标题） */
+    char source[TASK_SOURCE_MAX];         /**< 用户当初的原话 */
+} task_card_t;
+
+/* ---------------------------------------------------------------- 队列 */
+
+/**
+ * @brief 队列里现在有几张卡片（= 任务栏里有几条需求）。
+ */
+int task_queue_count(void);
+
+/**
+ * @brief 取队列里的第 index 张卡片（index 从 0 起）。
+ *
+ * @param index 位置
+ * @param out   输出
+ */
+esp_err_t task_queue_at(int index, task_card_t *out);
+
+/**
+ * @brief 从队尾放进一张卡片。
+ *
+ * 队列满了返回 `ESP_ERR_NO_MEM`（调用方据此拒绝新建需求）。
+ *
+ * @param card 要放的卡片（内部会拷一份，不改调用方的）
+ */
+esp_err_t task_queue_push(const task_card_t *card);
+
+/**
+ * @brief 把队列里第 index 张卡片抽掉，后面的往前挪一格。
+ *
+ * @param index 位置（从 0 起）
+ */
+esp_err_t task_queue_remove(int index);
+
+/**
+ * @brief 队列里第 index 张卡片的组号（序号 1 起 = index+1）。
+ */
+uint32_t task_queue_group_id(int index);
+
 
 /**
  * @brief 取需求组列表。

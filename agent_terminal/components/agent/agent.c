@@ -332,10 +332,14 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              "<answer_style>\n"
              "回答用户时照这几条来，用户要能一眼扫出答案：\n"
              "- 先给一句结论，直接答用户问的那件事，别绕圈子、别铺垫。\n"
+             "- **短**：默认两三句话以内。用户没问就别把任务栏清单整份贴出来，"
+             "也别复述执行记录、别加「总结」「建议」之类的话。\n"
              "- 有多条内容就用 markdown 列表，一行一条，别挤成一整段话。\n"
              "- 不写客套话（「好的」「没问题」「我明白了」），直接给结果。\n"
              "- 工具执行记录（以 ⚡ 开头）是设备写的事实，你**不要重复说一遍**，"
              "除非用户明确问细节。\n"
+             "- 工具执行记录里带「失败：」的，**照抄它的失败原因**再给下一步，"
+             "别自己编一个原因、别含糊带过、别假装成功。\n"
              "</answer_style>\n\n"
              "%s"
              "<task_rules>\n"
@@ -369,6 +373,11 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              "用户要改某条时，按序号调 modify_task，**只给要改的那部分**"
              "（比如「改成 8 点」就只给 daily，别把整条任务重抄一遍）；"
              "改完这条还是第几号，不会挪位置。\n"
+             "★ **用户说的那条不在清单里（序号超了、或点名了清单里没有的任务），"
+             "一条都别改**（删也一样）：**一句话回他就行** —— "
+             "「任务栏里只有 %d 条，没有第 X 条，你想改哪一条？」"
+             "❌ 别只回「任务不存在」「改不了」就完事；"
+             "也别自己挑一个存在的号去凑，更不许顺手改别的条目。\n"
              "</task_list>\n\n"
              "<answer_examples>\n"
              "照抄的格式：\n"
@@ -395,6 +404,7 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              shown_note,
              task_num,
              s_task_desc,
+             task_num,
              clock_buf,
              temp_buf,
              relay_get(RELAY_1) ? "开" : "关",
@@ -464,6 +474,18 @@ static bool tool_rate_allow(void)
     s_tool_hits[s_tool_hit_idx] = now + 1; /* +1：0 是合法时间戳，避开 */
     s_tool_hit_idx = (s_tool_hit_idx + 1) % TOOL_RATE_PER_MIN;
     return true;
+}
+
+/**
+ * @brief 「没有第 N 号任务」的标准说法（删除/修改共用同一句）。
+ *
+ * 带上「现在只有几条」—— 用户说错了序号时，光说「没有第 2 号」他不知道
+ * 任务栏里到底有什么。模型照抄这句再补清单，回复口径就统一了。
+ */
+static void say_no_such_task(char *out, size_t len, uint32_t seq)
+{
+    snprintf(out, len, "失败：任务栏里没有第 %u 号任务（现在只有 %d 条）",
+             (unsigned)seq, task_queue_count());
 }
 
 /** 执行一次判定通过的调用，结果写进 out（人话，给模型看的）。 */
@@ -565,7 +587,7 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
                 snprintf(out, len, "第 %u 号任务已删除", (unsigned)ck->task_id);
             }
         } else if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_INVALID_ARG) {
-            snprintf(out, len, "失败：没有第 %u 号任务", (unsigned)ck->task_id);
+            say_no_such_task(out, len, ck->task_id);
         } else {
             snprintf(out, len, "失败：删除任务出错（%s）", esp_err_to_name(err));
         }
@@ -576,7 +598,7 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         uint32_t gid = 0;
         esp_err_t err = task_group_id_at((int)ck->task_id, &gid);
         if (err != ESP_OK) {
-            snprintf(out, len, "失败：没有第 %u 号任务", (unsigned)ck->task_id);
+            say_no_such_task(out, len, ck->task_id);
             break;
         }
         /* 改：只改模型给了的字段，其余沿用旧的；位置不变 */

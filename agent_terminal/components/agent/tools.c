@@ -139,7 +139,9 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
             "once 只此一次（true = 只下一次，false = 每天都做）、"
             "days 推迟几天（1 = 明天，2 = 后天；「明天几点」必须给），"
             "temp 温度阈值、above 高于才做（true）/低于才做（false）、"
-            "hold_min 条件要持续几分钟、steps 流程步骤（流程任务用）。",
+            "hold_min 条件要持续几分钟、steps 流程步骤（流程任务用）。"
+            "清单里没有这个号时设备会报错给你 —— 照实转述给用户，"
+            "**别自己换一个存在的号去改**。",
         .parameters =
             "{\"type\":\"object\",\"properties\":{"
             "\"id\":{\"type\":\"integer\"},"
@@ -172,7 +174,9 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
         .name = "delete_task",
         .description =
             "删掉一条任务（整个需求，含它下面的所有分支）。"
-            "id 用任务栏清单里的序号（第几号）。用户要求删除某一条时调用。",
+            "id 用任务栏清单里的序号（第几号）。用户要求删除某一条时调用。"
+            "清单里没有这个号时设备会报错给你 —— 照实转述给用户，"
+            "**别自己换一个存在的号去删**。",
         .parameters =
             "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},"
             "\"required\":[\"id\"]}",

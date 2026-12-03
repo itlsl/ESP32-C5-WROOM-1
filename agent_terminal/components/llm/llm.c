@@ -520,6 +520,135 @@ static bool tools_schemas_valid(const llm_tool_def_t *tools, size_t count)
     return true;
 }
 
+/* ---------------------------------------------------------------- 连接复用 */
+
+/**
+ * @brief 常驻连接：跨提问、跨轮次复用同一条 HTTPS 连接。
+ *
+ * 为什么要复用：每次请求都重新 TLS 握手要 **1.1~1.6 秒**（实测），
+ * 而整轮问答才 3 秒上下 —— 握手占掉一半。连接留着接着用，这段时间直接省掉。
+ *
+ * 复用条件（全满足才复用）：
+ *   - 端点没变（换了端点就是另一台服务器，另一条连接）；
+ *   - 空闲没超过 CONN_IDLE_MAX_MS（服务端一般 60 秒就把空闲连接关了）；
+ *   - 上一次的响应体读干净了（chunked 的结尾不读掉，下次会串数据）；
+ *   - 服务端说了 keep-alive（回了 Connection: close 就不复用）。
+ *
+ * 复用失败（服务端已经把连接关了）→ 丢掉重连，重试一次。
+ *
+ * ⚠️ 只有会话任务会碰这条连接 —— agent.c 里问答和连通性测试都跑在同一个
+ * FreeRTOS 任务（chat_task）上，所以这里不需要加锁。
+ */
+#define CONN_IDLE_MAX_MS 60000
+
+/** 收尾时读残留响应体最多等这么久（等太久不如直接重连）。 */
+#define DRAIN_TIMEOUT_MS 300
+
+/** 常驻的 HTTP 客户端（NULL = 现在没有）。 */
+static esp_http_client_handle_t s_conn;
+
+/** s_conn 连的是哪个端点。 */
+static char s_conn_url[ENDPOINT_MAX];
+
+/** s_conn 本轮请求用的超时（收尾读残留时要还原回去）。 */
+static int s_conn_timeout_ms;
+
+/** s_conn 上次用完的时刻（毫秒）。 */
+static int64_t s_conn_idle_ms;
+
+/** 把常驻连接彻底丢掉（下次重新握手）。 */
+static void conn_drop(void)
+{
+    if (s_conn != NULL) {
+        esp_http_client_close(s_conn);
+        esp_http_client_cleanup(s_conn);
+        s_conn = NULL;
+    }
+    s_conn_url[0] = '\0';
+    s_conn_timeout_ms = 0;
+    s_conn_idle_ms = 0;
+}
+
+/**
+ * @brief 拿一条能用的连接（必要时新建）。
+ *
+ * @return NULL = 客户端起不来（堆不够）
+ */
+static esp_http_client_handle_t conn_take(const char *url)
+{
+    int64_t now = esp_timer_get_time() / 1000;
+    bool rebuild = (s_conn == NULL);
+    if (!rebuild) {
+        rebuild = (strcmp(s_conn_url, url) != 0) ||
+                  (now - s_conn_idle_ms > CONN_IDLE_MAX_MS);
+    }
+    if (rebuild) {
+        conn_drop();
+        esp_http_client_config_t cfg = {
+            .url = url,
+            .method = HTTP_METHOD_POST,
+            .timeout_ms = CONFIG_AGENT_LLM_TIMEOUT_MS,
+            /* 校验服务端证书：只认钉住的那张中间 CA（见文件头注释），
+               不做「跳过校验」那种自欺欺人的配置。
+               PEM 直接给 .cert_pem 即可：IDF 的 set_cert_data 会把长度 +1
+               （含末尾 '\0'），正好符合 mbedTLS 4.x 判定 PEM 格式的要求。 */
+            .cert_pem = s_ca_pem,
+            .buffer_size = READ_CHUNK * 2,
+            /* 发送缓冲要装得下整个请求体 —— 请求体装不下时服务端会等一个残缺的
+               body，表现为「模型服务没回话」（网络和服务器都好好的，是本地的锅）。
+               三个任务工具加进来后请求体到 3.4KB 上下，4KB 够用。
+               缓冲每大 1KB 都是堆 —— 堆一碎，握手就拿不到 12KB 连续块。 */
+            .buffer_size_tx = 2048,
+            /* 让 TCP 层开着 keepalive：服务端把连接关了，本地能早点发现，
+               不至于等到下一次请求才发现连接是死的。 */
+            .keep_alive_enable = true,
+            .disable_auto_redirect = true,
+        };
+        s_conn = esp_http_client_init(&cfg);
+        if (s_conn == NULL) {
+            return NULL;
+        }
+        snprintf(s_conn_url, sizeof(s_conn_url), "%s", url);
+        ESP_LOGI(TAG, "新建连接");
+    } else {
+        ESP_LOGI(TAG, "复用已有连接");
+    }
+    return s_conn;
+}
+
+/**
+ * @brief 把响应体剩下的部分读完，让这条连接能接着用。
+ *
+ * SSE 是 chunked 的：读到 `data: [DONE]` 时，结尾的 `0\r\n\r\n` 往往还在路上。
+ * 不读干净的话，下次复用这条连接时这几个字节会被当成下一个响应的头 → 串数据，
+ * 表现为「模型突然回了一段乱码」。
+ *
+ * @return true = 读干净了（可以复用）；false = 没读干净（只能丢弃重连）
+ */
+static bool drain_response(esp_http_client_handle_t client)
+{
+    if (esp_http_client_is_complete_data_received(client)) {
+        return true;
+    }
+    /* 收尾最多等 DRAIN_TIMEOUT_MS：正常情况几十毫秒就收完了。
+       等太久还不如直接重连（这条连接多半是废了）。 */
+    esp_http_client_set_timeout_ms(client, DRAIN_TIMEOUT_MS);
+    char discard[256];
+    int64_t deadline = esp_timer_get_time() / 1000 + DRAIN_TIMEOUT_MS;
+    while (!esp_http_client_is_complete_data_received(client)) {
+        if (esp_timer_get_time() / 1000 > deadline) {
+            break;
+        }
+        int r = esp_http_client_read(client, discard, sizeof(discard));
+        if (r <= 0) {
+            break;
+        }
+    }
+    bool done = esp_http_client_is_complete_data_received(client);
+    esp_http_client_set_timeout_ms(client, s_conn_timeout_ms);
+    return done;
+}
+
 /* ---------------------------------------------------------------- 对话 */
 
 /** 一次流式响应的总时限（毫秒）。 */
@@ -607,65 +736,74 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
     /* body 就留在堆上，握手完再释放：静态区省下 16KB，
        换回来的连续内存比请求体本身占的那点大得多。 */
 
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .method = HTTP_METHOD_POST,
-        .timeout_ms = timeout_ms,
-        /* 校验服务端证书：只认钉住的那张中间 CA（见文件头注释），
-           不做「跳过校验」那种自欺欺人的配置。
-           PEM 直接给 .cert_pem 即可：IDF 的 set_cert_data 会把长度 +1
-           （含末尾 '\0'），正好符合 mbedTLS 4.x 判定 PEM 格式的要求。 */
-        .cert_pem = s_ca_pem,
-        .buffer_size = READ_CHUNK * 2,
-        /* 发送缓冲要装得下整个请求体 —— 请求体装不下时服务端会等一个残缺的
-           body，表现为「模型服务没回话」（网络和服务器都好好的，是本地的锅）。
-           三个任务工具加进来后请求体到 3.4KB 上下，4KB 够用。
-           缓冲每大 1KB 都是堆 —— 堆一碎，握手就拿不到 12KB 连续块。 */
-        .buffer_size_tx = 2048,
-        .keep_alive_enable = false,
-        .disable_auto_redirect = true,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    /* 连接：能复用就复用（同端点、空闲不太久、上一条读干净了）。
+       复用能省掉一次 TLS 握手 —— 实测 1.1~1.6 秒，占整轮问答的一半。 */
+    esp_http_client_handle_t client = conn_take(url);
     if (client == NULL) {
         set_err(err_msg, err_len, "HTTP 客户端起不来");
         free(body);
         return ESP_FAIL;
     }
+    /* 超时按本次请求来（连通性测试要短超时，问答要长超时） */
+    esp_http_client_set_timeout_ms(client, timeout_ms);
+    s_conn_timeout_ms = timeout_ms;
 
     char auth[192];
     snprintf(auth, sizeof(auth), "Bearer %s", key);
-    esp_http_client_set_header(client, "Authorization", auth);
-    esp_http_client_set_header(client, "Content-Type", "application/json");
-    esp_http_client_set_header(client, "Accept", "text/event-stream");
 
-    esp_err_t ret = ESP_OK;
+    esp_err_t ret = ESP_FAIL;
     llm_sse_t parser;
+    bool reusable = false;
+
+    /* 发请求 + 收响应头。
+     *
+     * 复用的连接可能已经被服务端关掉了（空闲超时）—— 这种情况换条新的重试一次。
+     * 只在这一段重试：一旦开始读流，重试会把已经吐给用户的字重复一遍。
+     */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+            ESP_LOGW(TAG, "连接用不了，换一条新的重试");
+            conn_drop();
+            client = conn_take(url);
+            if (client == NULL) {
+                set_err(err_msg, err_len, "HTTP 客户端起不来");
+                break;
+            }
+            esp_http_client_set_timeout_ms(client, timeout_ms);
+        }
+        esp_http_client_set_header(client, "Authorization", auth);
+        esp_http_client_set_header(client, "Content-Type", "application/json");
+        esp_http_client_set_header(client, "Accept", "text/event-stream");
+
+        /* open 的 write_len 就是请求体长度：它会带出正确的 Content-Length 头。
+           请求体要自己 write 出去 —— fetch_headers 只读响应头，不会替我们发体。 */
+        int64_t t_open = esp_timer_get_time();
+        if (esp_http_client_open(client, (int)body_len) != ESP_OK) {
+            set_err(err_msg, err_len, "连不上模型服务（检查设备能不能上外网）");
+            continue;
+        }
+        /* 打点：连接 + TLS 握手花了多久（回答慢的时候，握手是大头还是模型是大头，
+           一看这个数就知道；复用连接时这个数几乎是 0） */
+        ESP_LOGI(TAG, "连接+TLS握手 %lld ms", (long long)((esp_timer_get_time() - t_open) / 1000));
+        if (esp_http_client_write(client, body, (int)body_len) != (int)body_len) {
+            set_err(err_msg, err_len, "请求体没发完");
+            continue;
+        }
+        int64_t t_head = esp_timer_get_time();
+        if (esp_http_client_fetch_headers(client) < 0) {
+            set_err(err_msg, err_len, "模型服务没回话");
+            continue;
+        }
+        ESP_LOGI(TAG, "等模型首个响应头 %lld ms", (long long)((esp_timer_get_time() - t_head) / 1000));
+        ret = ESP_OK;
+        break;
+    }
+    if (ret != ESP_OK) {
+        goto out;
+    }
+
     llm_sse_init_tools(&parser, on_delta, ctx, on_tool, tool_ctx);
     llm_sse_set_tool_raw_cb(&parser, on_tool_raw, NULL);
-
-    /* open 的 write_len 就是请求体长度：它会带出正确的 Content-Length 头。
-       请求体要自己 write 出去 —— fetch_headers 只读响应头，不会替我们发体。 */
-    int64_t t_open = esp_timer_get_time();
-    if (esp_http_client_open(client, (int)body_len) != ESP_OK) {
-        ret = ESP_FAIL;
-        set_err(err_msg, err_len, "连不上模型服务（检查设备能不能上外网）");
-        goto out;
-    }
-    /* 打点：连接 + TLS 握手花了多久（回答慢的时候，握手是大头还是模型是大头，
-       一看这个数就知道） */
-    ESP_LOGI(TAG, "连接+TLS握手 %lld ms", (long long)((esp_timer_get_time() - t_open) / 1000));
-    if (esp_http_client_write(client, body, (int)body_len) != (int)body_len) {
-        ret = ESP_FAIL;
-        set_err(err_msg, err_len, "请求体没发完");
-        goto out;
-    }
-    int64_t t_head = esp_timer_get_time();
-    if (esp_http_client_fetch_headers(client) < 0) {
-        ret = ESP_FAIL;
-        set_err(err_msg, err_len, "模型服务没回话");
-        goto out;
-    }
-    ESP_LOGI(TAG, "等模型首个响应头 %lld ms", (long long)((esp_timer_get_time() - t_head) / 1000));
 
     int status = esp_http_client_get_status_code(client);
     if (status != 200) {
@@ -725,12 +863,26 @@ static esp_err_t chat_stream_with(const char *key, const char *url, const char *
     }
 
 out:
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
+    /* 这次能不能把连接留下来给下一次用：
+       响应体读干净了 + 服务端说了 keep-alive + 这一轮没出错。 */
+    if (ret == ESP_OK) {
+        reusable = drain_response(client) && esp_http_client_is_persistent_connection(client);
+        if (!reusable) {
+            ESP_LOGI(TAG, "这条连接下次不能用了，下次重新握手");
+        }
+    }
+    if (reusable) {
+        /* 连接留着：下次直接接着用，省一次 TLS 握手（1.1~1.6 秒） */
+        s_conn_idle_ms = esp_timer_get_time() / 1000;
+    } else {
+        conn_drop();
+    }
     free(body);
     /* 每次请求都要 9KB 连续堆做 TLS 握手 —— 连着几次请求会把堆搞碎。
        打印出来才看得见是哪一轮开始不够的。 */
-    ESP_LOGI(TAG, "本次请求结束，剩余堆 %u 字节", (unsigned)esp_get_free_heap_size());
+    ESP_LOGI(TAG, "本次请求结束，剩余堆 %u 字节，最大连续块 %u 字节",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(0));
     return ret;
 }
 

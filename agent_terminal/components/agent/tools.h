@@ -29,6 +29,7 @@ typedef enum {
     TOOL_READ_STATUS,   /**< 读设备当前状态 */
     TOOL_CREATE_TASK,   /**< 新建定时/条件任务 */
     TOOL_CREATE_FLOW,   /**< 新建流程任务（一串有先后的动作） */
+    TOOL_MODIFY_TASK,   /**< 改任务栏里已有的一条任务（位置不变） */
     TOOL_DELETE_TASK,   /**< 删掉一条任务 */
     TOOL_CLEAR_TASKS,   /**< 清空整个任务栏 */
     TOOL_COUNT
@@ -51,6 +52,7 @@ typedef struct {
     int duty;          /**< 背光百分比 0~100（set_backlight） */
     uint32_t task_id;  /**< 任务编号（delete_task） */
     task_req_t task;   /**< 建任务请求（create_task），已按 task_check() 判过 */
+    task_modify_t modify; /**< 改任务的参数（modify_task）：只写模型给了的字段 */
 } tool_check_t;
 
 /**

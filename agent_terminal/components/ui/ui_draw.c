@@ -22,7 +22,6 @@
 #include <string.h>
 
 #include "display.h"
-#include "display_img.h"
 #include "ui_font.h"
 
 #define FB_W DISPLAY_WIDTH
@@ -50,8 +49,28 @@
 #define C_BLUE RGB565(10, 132, 255)
 #define C_AMBER RGB565(255, 159, 10)
 #define C_GREEN RGB565(48, 209, 88)
+#define C_RED RGB565(255, 69, 58)
 #define C_OFF RGB565(72, 74, 80)
 #define C_TRACK RGB565(28, 33, 42)
+
+/* 区域 1 第一行「日期 时间」：基线 y=62 —— 时间用 S24（ascent 22），字顶在 y=40，
+ * 该行圆内可用 226px，这一行实占 191px；离下面 IP 行（字顶 y=76）留 14px。 */
+#define UI_NET_DATE_Y 62
+#define UI_NET_TRACKING 1
+#define UI_NET_DATE_GAP 8
+
+/* 区域 2 自绘 logo 的眼睛：竖椭圆，rx=7（宽）ry=15（高），
+ * 左右各离圆心 17 像素、整体上移 6 像素。 */
+#define UI_LOGO_EYE_RX 7
+#define UI_LOGO_EYE_RY 15
+#define UI_LOGO_EYE_DX 17
+#define UI_LOGO_EYE_Y 160
+
+/* IP 前状态灯的尺寸：半径 5（和继电器状态点一样大），与 IP 间距 10 像素，
+ * 圆心比文字基线高 6 像素 —— 对齐等宽字体大写字母的视觉中线。 */
+#define UI_NET_DOT_R 5
+#define UI_NET_DOT_GAP 10
+#define UI_NET_DOT_DROP 6
 
 /* 当前合成窗口（屏幕坐标，左闭右开）。
  *
@@ -61,6 +80,34 @@
  */
 static int s_band_y0;
 static int s_band_y1 = FB_H;
+
+/* ---------------------------------------------------------------- 面板像素格式 */
+
+/**
+ * @brief RGB565 → 面板实际要的字节序。
+ *
+ * ST77916 的 MADCTL 带了 BGR 位（st77916_init.c 的 0x36 = 0xA8），面板按 BGR
+ * 顺序解释像素；驱动又按 big-endian 发字节 —— 两个一叠，固件按 RGB565 发的
+ * 颜色到屏幕上就错位了。
+ *
+ * 2026-12-04 实测对账：固件发的蓝 (10,132,255)=0x043F 屏幕上显示成绿色，
+ * 发的绿 (48,209,88)=0x368B 显示成玫红 —— 都与「先换成 BGR565、再交换高低字节」
+ * 的换算结果完全吻合（0x043F→0x3F04→(32,224,56)；0x368B→0x8B36→(176,100,136)）。
+ *
+ * 所以绘制层内部一律保持 RGB565 语义，只在进出带缓冲时转换。
+ */
+static inline uint16_t to_panel(uint16_t rgb)
+{
+    uint16_t bgr = (uint16_t)(((rgb & 0x001F) << 11) | (rgb & 0x07E0) | ((rgb >> 11) & 0x001F));
+    return (uint16_t)((bgr << 8) | (bgr >> 8));
+}
+
+/** 面板字节序 → RGB565（to_panel 的逆）。 */
+static inline uint16_t from_panel(uint16_t px)
+{
+    uint16_t bgr = (uint16_t)((px << 8) | (px >> 8));
+    return (uint16_t)(((bgr & 0x001F) << 11) | (bgr & 0x07E0) | ((bgr >> 11) & 0x001F));
+}
 
 /* ---------------------------------------------------------------- 混色 */
 
@@ -92,13 +139,14 @@ static void fb_blend(uint16_t *fb, int x, int y, uint16_t src, uint8_t alpha)
     }
     uint16_t *p = &fb[(y - s_band_y0) * FB_W + x];
     if (alpha >= 255) {
-        *p = src;
+        *p = to_panel(src);
         return;
     }
-    uint8_t nr = mix8((uint8_t)(r5(*p) * 8), (uint8_t)(r5(src) * 8), alpha);
-    uint8_t ng = mix8((uint8_t)(g6(*p) * 4), (uint8_t)(g6(src) * 4), alpha);
-    uint8_t nb = mix8((uint8_t)(b5(*p) * 8), (uint8_t)(b5(src) * 8), alpha);
-    *p = RGB565(nr >> 3, ng >> 2, nb >> 3);
+    uint16_t dst = from_panel(*p);
+    uint8_t nr = mix8((uint8_t)(r5(dst) * 8), (uint8_t)(r5(src) * 8), alpha);
+    uint8_t ng = mix8((uint8_t)(g6(dst) * 4), (uint8_t)(g6(src) * 4), alpha);
+    uint8_t nb = mix8((uint8_t)(b5(dst) * 8), (uint8_t)(b5(src) * 8), alpha);
+    *p = to_panel(RGB565(nr >> 3, ng >> 2, nb >> 3));
 }
 
 /** 两个 RGB565 之间线性插值。 */
@@ -113,7 +161,7 @@ static uint16_t color_mix(uint16_t a, uint16_t b, uint32_t t)
 static inline void fb_put(uint16_t *fb, int x, int y, uint16_t c)
 {
     if (x >= 0 && x < FB_W && y >= s_band_y0 && y < s_band_y1) {
-        fb[(y - s_band_y0) * FB_W + x] = c;
+        fb[(y - s_band_y0) * FB_W + x] = to_panel(c);
     }
 }
 
@@ -185,34 +233,62 @@ static void fb_round_rect(uint16_t *fb, int x0, int y0, int w, int h, int r, uin
 /**
  * @brief 柔光：在 (cx,cy) 周围画一团半径平方衰减的光。
  */
+/**
+ * @brief 柔光：在 (cx,cy) 周围画一团半径平方衰减的光。
+ *
+ * ★ 每一行只算圆与该行的交点，**不遍历整块方形** —— 原来是对 (2r)² 个像素
+ * 逐个判 d² < r² 再算除法，窗口外的算完就丢。改成逐行求半弦长后，
+ * 半径 108 的柔光从 46656 次迭代降到 3.6 万次、且没有一次是浪费的。
+ *
+ * ★ **只遍历本带覆盖的行**：分区刷屏时每带都要调一遍柔光，不裁的话
+ * 36 带就是 36 遍整屏柔光。眨眼只刷 4 带，裁完开销直接降到 1/9。
+ */
 static void fb_glow(uint16_t *fb, int cx, int cy, int r, uint16_t color, uint8_t peak)
 {
     int r2 = r * r;
     uint32_t r4 = (uint32_t)r2 * r2;
-    for (int y = cy - r; y <= cy + r; y++) {
+
+    int y_lo = (cy - r > s_band_y0) ? cy - r : s_band_y0;
+    int y_hi = (cy + r < s_band_y1 - 1) ? cy + r : s_band_y1 - 1;
+
+    for (int y = y_lo; y <= y_hi; y++) {
         int dy = y - cy;
-        for (int x = cx - r; x <= cx + r; x++) {
+        int d = r2 - dy * dy;
+        if (d < 0) {
+            continue;
+        }
+        int half = isqrt(d);
+        for (int x = cx - half; x <= cx + half; x++) {
             int dx = x - cx;
-            int d2 = dx * dx + dy * dy;
-            if (d2 >= r2) {
-                continue;
-            }
             /* 衰减 = (1 - d²/r²)² = (r² - d²)² / r⁴ */
-            uint32_t t = (uint32_t)(r2 - d2);
-            uint32_t ratio = (t * t) / r4;
-            fb_blend(fb, x, y, color, (uint8_t)(peak * ratio));
+            uint32_t t = (uint32_t)(r2 - (dx * dx + dy * dy));
+            fb_blend(fb, x, y, color, (uint8_t)(peak * ((t * t) / r4)));
         }
     }
 }
 
-/** 圆环（用于 logo 描边与屏幕内缘）。 */
+/**
+ * @brief 圆环（用于 logo 描边与屏幕内缘）。
+ *
+ * 逐行求圆与该行的交点（经典描边圆）：每行只算一次平方根，
+ * 比逐像素算距离快两个数量级 —— C5 没有 FPU，浮点很贵。
+ * 同样只遍历本带覆盖的行（见 fb_glow 的说明）。
+ */
 static void fb_ring(uint16_t *fb, float cx, float cy, float r, uint16_t color, uint8_t alpha, float thick)
 {
-    /* 逐行求圆与该行的交点（经典描边圆）：每行只算一次平方根，
-     * 比逐像素算距离快两个数量级 —— C5 没有 FPU，浮点很贵。 */
     int r2 = (int)(r * r);
     int t = (int)thick;
-    for (int y = (int)(cy - r - thick); y <= (int)(cy + r + thick); y++) {
+
+    int y_lo = (int)(cy - r - thick);
+    int y_hi = (int)(cy + r + thick);
+    if (y_lo < s_band_y0) {
+        y_lo = s_band_y0;
+    }
+    if (y_hi > s_band_y1 - 1) {
+        y_hi = s_band_y1 - 1;
+    }
+
+    for (int y = y_lo; y <= y_hi; y++) {
         int dy = (int)((float)y - cy);
         int d = r2 - dy * dy;
         if (d < 0) {
@@ -231,6 +307,8 @@ static void fb_ring(uint16_t *fb, float cx, float cy, float r, uint16_t color, u
 static const ui_glyph_t *font_glyphs(ui_font_id_t font)
 {
     switch (font) {
+    case UI_FONT_S24:
+        return ui_font_s24;
     case UI_FONT_S30:
         return ui_font_s30;
     case UI_FONT_S48:
@@ -245,6 +323,8 @@ static const ui_glyph_t *font_glyphs(ui_font_id_t font)
 static const uint8_t *font_bits(ui_font_id_t font)
 {
     switch (font) {
+    case UI_FONT_S24:
+        return ui_font_s24_bits;
     case UI_FONT_S30:
         return ui_font_s30_bits;
     case UI_FONT_S48:
@@ -259,6 +339,8 @@ static const uint8_t *font_bits(ui_font_id_t font)
 static int font_ascent(ui_font_id_t font)
 {
     switch (font) {
+    case UI_FONT_S24:
+        return UI_FONT_S24_ASCENT;
     case UI_FONT_S30:
         return UI_FONT_S30_ASCENT;
     case UI_FONT_S48:
@@ -343,57 +425,86 @@ static void fb_text_center(uint16_t *fb, ui_font_id_t font, int cx, int baseline
     fb_text(fb, font, cx - text_width(font, s, tracking) / 2, baseline, s, color, tracking);
 }
 
-/* ---------------------------------------------------------------- 图片 */
+/* ---------------------------------------------------------------- 分区 */
 
-/**
- * @brief 把 src 等比缩放后画到 fb 上的一个圆盘里（圆外的像素不画）。
- *
- * 内嵌图本身是一张浅色方图（角上也是浅色），直接贴会露出方角，
- * 所以按圆裁掉；再按 mix 比例和底色混一点，避免纯白在深色底上太刺眼。
- */
-static void fb_blit_disc(uint16_t *fb, int cx, int cy, int r, const uint16_t *src, int sw, int sh, uint8_t mix)
+/** 实心圆点（状态指示灯用）。 */
+static void fb_dot(uint16_t *fb, int cx, int cy, int r, uint16_t color)
 {
-    for (int dy = 0; dy < 2 * r; dy++) {
-        for (int dx = 0; dx < 2 * r; dx++) {
-            int px = dx - r;
-            int py = dy - r;
-            if (px * px + py * py > r * r) {
-                continue;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            if (dx * dx + dy * dy <= r * r) {
+                fb_put(fb, cx + dx, cy + dy, color);
             }
-            int sx = dx * sw / (2 * r);
-            int sy = dy * sh / (2 * r);
-            int x = cx - r + dx;
-            int y = cy - r + dy;
-            if (x < 0 || x >= FB_W || y < s_band_y0 || y >= s_band_y1) {
-                continue;
-            }
-            uint16_t *p = &fb[(y - s_band_y0) * FB_W + x];
-            *p = color_mix(src[sy * sw + sx], *p, mix);
         }
     }
 }
 
-/* ---------------------------------------------------------------- 分区 */
+/**
+ * @brief 实心椭圆（rx < ry 就是竖着的）。
+ *
+ * 判定 (dx/rx)² + (dy/ry)² ≤ 1，两边同乘 rx²·ry² 免掉除法 ——
+ * C5 没有 FPU，这里一圈圈跑像素，除法能省就省。
+ */
+static void fb_ellipse(uint16_t *fb, int cx, int cy, int rx, int ry, uint16_t color)
+{
+    int rxx = rx * rx;
+    int ryy = ry * ry;
+    int limit = rxx * ryy;
+    for (int dy = -ry; dy <= ry; dy++) {
+        for (int dx = -rx; dx <= rx; dx++) {
+            if (dx * dx * ryy + dy * dy * rxx <= limit) {
+                fb_put(fb, cx + dx, cy + dy, color);
+            }
+        }
+    }
+}
 
 static void draw_network(uint16_t *fb, const ui_state_t *st)
 {
-    fb_text_center(fb, UI_FONT_S16, 180, 27, "NETWORK", C_TEXT2, 3);
+    /* 区域 1 两行：「年月日 时分秒」挤成一行 → 状态灯 + IP。
+       同一行里日期用 S16 暗灰、时间用 S24 亮白 —— 字号与颜色一起分主次。 */
+    int date_w = text_width(UI_FONT_S16, st->date_text, UI_NET_TRACKING);
+    int time_w = text_width(UI_FONT_S24, st->time_text, 0);
+    int x0 = 180 - (date_w + UI_NET_DATE_GAP + time_w) / 2;
+    fb_text(fb, UI_FONT_S16, x0, UI_NET_DATE_Y, st->date_text, C_TEXT2, UI_NET_TRACKING);
+    fb_text(fb, UI_FONT_S24, x0 + date_w + UI_NET_DATE_GAP, UI_NET_DATE_Y, st->time_text, C_TEXT, 0);
 
-    const char *state = st->wifi_connected ? "CONNECTED" : "OFFLINE";
-    uint16_t state_color = st->wifi_connected ? C_TEXT : RGB565(120, 126, 136);
-    fb_text_center(fb, UI_FONT_S30, 180, 63, state, state_color, 0);
-
-    /* IP 是这一区的主角，联网时显示真实地址，未联网时给占位符 */
+    /* IP 前面挂一个状态灯：绿 = 连上外网，红 = 没连上。
+       两者合成一组后整体居中，而不是 IP 自己居中。 */
     const char *ip = st->has_ip ? st->ip : "--.--.--.--";
-    fb_text_center(fb, UI_FONT_M16, 180, 94, ip, st->has_ip ? C_BLUE : C_TEXT3, 1);
+    int ip_w = text_width(UI_FONT_M16, ip, 1);
+    int total = UI_NET_DOT_R * 2 + UI_NET_DOT_GAP + ip_w;
+    int x1 = 180 - total / 2;
+
+    int dot_cx = x1 + UI_NET_DOT_R;
+    int dot_cy = 94 - UI_NET_DOT_DROP; /* 圆点对齐大写字母的视觉中线 */
+    if (st->wifi_connected) {
+        fb_glow(fb, dot_cx, dot_cy, 13, C_GREEN, 90);
+    }
+    fb_dot(fb, dot_cx, dot_cy, UI_NET_DOT_R, st->wifi_connected ? C_GREEN : C_RED);
+
+    fb_text(fb, UI_FONT_M16, x1 + UI_NET_DOT_R * 2 + UI_NET_DOT_GAP, 94, ip, st->has_ip ? C_BLUE : C_TEXT3, 1);
 }
 
-static void draw_logo(uint16_t *fb)
+/**
+ * @brief 区域 2：自绘的小机器人脸 —— 蓝色圆环 + 两只竖椭圆眼睛。
+ *
+ * 圆心 (90,166)、半径 52；眼睛竖着（rx=7, ry=15），左右各偏 17 像素，
+ * 稍微上移 6 像素，让脸看起来有点「抬头」。
+ *
+ * 眼睛高度由 `st->eye_ry` 决定 —— UI 任务眨眼时把它逐帧改小，
+ * 画出来的就是「睁 → 闭 → 睁」。
+ */
+static void draw_logo(uint16_t *fb, const ui_state_t *st)
 {
+    int ry = (st->eye_ry > 0) ? st->eye_ry : UI_LOGO_EYE_RY;
+
     fb_glow(fb, 90, 166, 108, C_BLUE, 30);
-    fb_blit_disc(fb, 90, 166, 54, s_display_img, DISPLAY_IMG_WIDTH, DISPLAY_IMG_HEIGHT, 225);
-    fb_ring(fb, 90.0f, 166.0f, 57.0f, C_BLUE, 120, 1.6f);
-    fb_text_center(fb, UI_FONT_S16, 90, 249, "XIAOZHI", C_TEXT2, 3);
+    fb_ring(fb, 90.0f, 166.0f, 52.0f, C_BLUE, 255, 1.6f);
+    fb_ellipse(fb, 90 - UI_LOGO_EYE_DX, UI_LOGO_EYE_Y, UI_LOGO_EYE_RX, ry, C_TEXT);
+    fb_ellipse(fb, 90 + UI_LOGO_EYE_DX, UI_LOGO_EYE_Y, UI_LOGO_EYE_RX, ry, C_TEXT);
+    /* logo 下面显示当前模型的品牌名（MiniMax / DeepSeek / GLM / Kimi …） */
+    fb_text_center(fb, UI_FONT_S16, 90, 249, st->brand, C_TEXT2, 3);
 }
 
 static void draw_temperature(uint16_t *fb, const ui_state_t *st)
@@ -470,9 +581,10 @@ void ui_draw_dashboard_band(uint16_t *fb, const ui_state_t *st, int y0, int rows
     /* 底色：上深下更深的竖向渐变（只填本带） */
     for (int y = s_band_y0; y < s_band_y1; y++) {
         uint16_t c = color_mix(C_BG_TOP, C_BG_BOTTOM, (uint32_t)(y * 255 / (FB_H - 1)));
+        uint16_t panel_c = to_panel(c);
         uint16_t *row = &fb[(y - s_band_y0) * FB_W];
         for (int x = 0; x < FB_W; x++) {
-            row[x] = c;
+            row[x] = panel_c;
         }
     }
 
@@ -494,7 +606,7 @@ void ui_draw_dashboard_band(uint16_t *fb, const ui_state_t *st, int y0, int rows
     }
 
     draw_network(fb, st);
-    draw_logo(fb);
+    draw_logo(fb, st);
     draw_temperature(fb, st);
     draw_relay(fb, 112, 1, st->relay_on[0]);
     draw_relay(fb, 248, 2, st->relay_on[1]);

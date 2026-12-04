@@ -44,10 +44,6 @@ void app_main(void)
     ESP_ERROR_CHECK(sensor_init());
     ESP_ERROR_CHECK(relay_init());
 
-    /* 屏幕交给 UI 任务：仪表盘页 10 秒（温度每 3 秒刷新）与小智页 3 秒轮播。
-     * 放在外设初始化之后，任务第一帧就能读到真实的继电器状态。 */
-    ESP_ERROR_CHECK(ui_start());
-
     /* 网络：APSTA（配网热点 + 手机热点）+ 本地 Web。
      *
      * 供电注意：WiFi 射频校准（phy_init）的瞬时电流尖峰会压塌 3.3V 轨导致棕断复位，
@@ -59,8 +55,8 @@ void app_main(void)
 
     /* 任务模块：定时/条件/流程三类任务 + 调度器。
      * 放在 net_init 之后 —— 任务表存在 NVS 里，NVS 要先初始化好。
-     * 时间源由 net 的 SNTP 提供（没校过时 net_time_now() 返回 -1，
-     * 那时定时任务建不了，条件任务不受影响）。 */
+     * 时间源由 net 提供：联网校时，或上电时从 RTC 快照接回上次的时间
+     * （都没成时 net_time_now() 返回 -1，那时定时任务建不了，条件任务不受影响）。 */
     ESP_ERROR_CHECK(task_init());
     task_set_now_cb(net_time_now);
 
@@ -69,6 +65,11 @@ void app_main(void)
      * 没有配 Key 也能启动，只是聊天那边会提示先配置。 */
     ESP_ERROR_CHECK(llm_init());
     ESP_ERROR_CHECK(agent_init());
+
+    /* 屏幕交给 UI 任务：仪表盘页 12 秒（每秒刷新）与小智页 3 秒轮播。
+     * 必须放在 net_init / llm_init 之后 —— 第一帧就要读时间（net）和模型名（llm，
+     * 存在 NVS 里），放前面会让开机的头一秒显示占位符。 */
+    ESP_ERROR_CHECK(ui_start());
 
     ESP_ERROR_CHECK(web_start());
 

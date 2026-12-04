@@ -901,6 +901,330 @@ static void test_describe_user(void)
     clear_all();
 }
 
+/**
+ * 改任务：只改给了的字段，其余沿用旧的，**位置不变**。
+ *
+ * 「位置不变」是这个功能的核心约定：用户说「把第 2 条改成 8 点」，
+ * 改完它还是第 2 条 —— 别的任务不许跟着挪。
+ * 而且**重启后也得是这样**（位置号要落盘）。
+ */
+static void test_modify(void)
+{
+    printf("改任务：只改给了的字段，位置不变\n");
+    clear_all();
+
+    /* 建三个需求（最后建的排最前）：运动(1) 休息(2) 喝水(3) */
+    uint32_t g[3];
+    const char *names[3] = {"喝水", "休息", "运动"};
+    for (int i = 0; i < 3; i++) {
+        g[i] = task_group_alloc();
+        task_req_t r = base_timer();
+        r.group_id = g[i];
+        snprintf(r.title, sizeof(r.title), "%s提醒", names[i]);
+        CHECK(task_add(&r, NULL) == ESP_OK, "第 %d 个需求应该能建", i + 1);
+    }
+    CHECK(task_group_seq_of(g[2]) == 1, "运动应该是第 1 号");
+    CHECK(task_group_seq_of(g[1]) == 2, "休息应该是第 2 号");
+    CHECK(task_group_seq_of(g[0]) == 3, "喝水应该是第 3 号");
+
+    /* 记下第 2 号那条改之前的到期时刻 */
+    task_card_t card;
+    CHECK(task_queue_at(1, &card) == ESP_OK, "应该能取到第 2 张卡");
+    task_t before;
+    CHECK(task_get(card.task_ids[0], &before) == ESP_OK, "应该能取到原来的规则");
+    int64_t due_before = before.due_at;
+
+    /* 只改标题 */
+    task_modify_t mod;
+    memset(&mod, 0, sizeof(mod));
+    snprintf(mod.title, sizeof(mod.title), "午休提醒");
+    mod.has_title = 1;
+    char reason[96] = "";
+    CHECK(task_modify_group(g[1], &mod, reason, sizeof(reason)) == ESP_OK,
+          "改第 2 号应该成功：%s", reason);
+
+    /* 改完之后这条的**组号变了**（是重建出来的一条），但**位置没变**。
+       所以下面都用「第 2 张卡的组号」来定位这条，不再用旧的 g[1]。 */
+    CHECK(task_queue_at(1, &card) == ESP_OK, "应该还能取到第 2 张卡");
+    uint32_t g_new = card.group_id;
+
+    /* ★ 位置没变 */
+    CHECK(task_group_seq_of(g_new) == 2, "改完还是第 2 号，实际 %d", task_group_seq_of(g_new));
+    CHECK(task_queue_count() == 3, "还是三条需求，实际 %d", task_queue_count());
+    CHECK(task_group_seq_of(g[2]) == 1, "第 1 号不该动，实际 %d", task_group_seq_of(g[2]));
+    CHECK(task_group_seq_of(g[0]) == 3, "第 3 号不该动，实际 %d", task_group_seq_of(g[0]));
+
+    /* 标题改了；没提的时间、动作沿用旧的 */
+    CHECK(strcmp(card.title, "午休提醒") == 0, "标题应该改了，实际「%s」", card.title);
+    task_t after;
+    CHECK(task_get(card.task_ids[0], &after) == ESP_OK, "应该能取到改完的规则");
+    CHECK(after.due_at == due_before, "没提时间，到期时刻应该原样保留（%lld vs %lld）",
+          (long long)after.due_at, (long long)due_before);
+    CHECK(after.action.relay_ch == 1, "没提动作，通道应该沿用，实际 %d",
+          after.action.relay_ch);
+
+    /* 改时间：给「每天几点」 */
+    memset(&mod, 0, sizeof(mod));
+    mod.has_daily = 1;
+    mod.daily_hour = 8;
+    mod.daily_min = 30;
+    CHECK(task_modify_group(g_new, &mod, reason, sizeof(reason)) == ESP_OK,
+          "改成每天 8:30 应该成功：%s", reason);
+    CHECK(task_queue_at(1, &card) == ESP_OK, "应该还能取到第 2 张卡");
+    g_new = card.group_id;
+    CHECK(task_group_seq_of(g_new) == 2, "改完还是第 2 号，实际 %d", task_group_seq_of(g_new));
+    CHECK(task_get(card.task_ids[0], &after) == ESP_OK, "应该能取到改完的规则");
+    CHECK(after.daily_hour == 8 && after.daily_min == 30, "每天几点应该改了，实际 %u:%u",
+          after.daily_hour, after.daily_min);
+    CHECK(after.period_sec == 86400, "每天一次应该是 86400 秒，实际 %d", after.period_sec);
+
+    /* 改动作：换一路继电器 */
+    memset(&mod, 0, sizeof(mod));
+    mod.has_act = 1;
+    mod.act.act = TASK_ACT_RELAY;
+    mod.act.relay_ch = 2;
+    mod.act.relay_on = true;
+    CHECK(task_modify_group(g_new, &mod, reason, sizeof(reason)) == ESP_OK,
+          "改成开继电器 2 应该成功：%s", reason);
+    CHECK(task_queue_at(1, &card) == ESP_OK, "应该还能取到第 2 张卡");
+    g_new = card.group_id;
+    CHECK(task_get(card.task_ids[0], &after) == ESP_OK, "应该能取到改完的规则");
+    CHECK(after.action.relay_ch == 2 && after.action.relay_on, "动作应该改了，实际 %d/%d",
+          after.action.relay_ch, after.action.relay_on);
+
+    /* 改出一个不合法的时间 → 拒绝，而且旧的那条原样不动 */
+    memset(&mod, 0, sizeof(mod));
+    mod.has_daily = 1;
+    mod.daily_hour = 30; /* 30 点不存在的 */
+    mod.daily_min = 0;
+    CHECK(task_modify_group(g_new, &mod, reason, sizeof(reason)) != ESP_OK,
+          "30 点应该被拒");
+    CHECK(task_queue_count() == 3, "被拒之后任务数不该变，实际 %d", task_queue_count());
+    CHECK(task_queue_at(1, &card) == ESP_OK, "被拒之后第 2 张卡还在");
+    CHECK(task_get(card.task_ids[0], &after) == ESP_OK, "被拒之后规则还在");
+    CHECK(after.action.relay_ch == 2, "被拒之后内容不该变，实际 %d", after.action.relay_ch);
+
+    /* 改一个不存在的需求 → 拒绝 */
+    CHECK(task_modify_group(9999, &mod, reason, sizeof(reason)) == ESP_ERR_NOT_FOUND,
+          "改不存在的需求应该被拒");
+
+    /* ★ 重启后顺序还是对的（位置号落盘了） */
+    int max = 0;
+    task_t *table = task_table(&max);
+    int n = task_count();
+    task_t backup[TASK_MAX];
+    memcpy(backup, table, (size_t)n * sizeof(task_t));
+    memset(table, 0, (size_t)n * sizeof(task_t));
+    memcpy(table, backup, (size_t)n * sizeof(task_t));
+    task_loaded(n);
+
+    CHECK(task_queue_count() == 3, "重启后还是三条需求，实际 %d", task_queue_count());
+    const char *want[3] = {"运动提醒", "午休提醒", "喝水提醒"};
+    for (int i = 0; i < 3; i++) {
+        task_card_t c2;
+        CHECK(task_queue_at(i, &c2) == ESP_OK, "重启后应该能取到第 %d 张卡", i + 1);
+        CHECK(strcmp(c2.title, want[i]) == 0,
+              "重启后第 %d 张卡应该是「%s」，实际「%s」", i + 1, want[i], c2.title);
+    }
+
+    clear_all();
+}
+
+/**
+ * 「只此一次」：daily + once = 下一个该点做一次，**不是天天做**。
+ *
+ * 「今晚10点关灯」是**一次**，「每天10点关灯」是**天天** ——
+ * 协议里本来只有 daily（每天几点），模型表达不了「今晚」，
+ * 于是「今晚10点」被建成每天10点（用户只想今天关一次，结果天天关）。
+ */
+static void test_once(void)
+{
+    printf("只此一次：daily + once 是下一个该点做一次\n");
+    clear_all();
+
+    /* 每天10点 —— 循环 */
+    task_req_t r = base_timer();
+    r.delay_minutes = 0; /* 「多久以后」和「每天几点」只能给一个 */
+    r.daily_hour = 10;
+    r.daily_min = 0;
+    uint32_t gid_daily = task_group_alloc();
+    r.group_id = gid_daily;
+    CHECK(task_add(&r, NULL) == ESP_OK, "每天10点应该能建");
+
+    /* 今晚10点 —— 只此一次 */
+    task_req_t o = base_timer();
+    o.delay_minutes = 0;
+    o.daily_hour = 22;
+    o.daily_min = 0;
+    o.once = 1;
+    uint32_t gid_once = task_group_alloc();
+    o.group_id = gid_once;
+    CHECK(task_add(&o, NULL) == ESP_OK, "只此一次的应该能建");
+
+    task_card_t card;
+    CHECK(task_queue_at(0, &card) == ESP_OK, "应该能取到第 1 张卡");
+    CHECK(card.group_id == gid_once, "只此一次的那条应该排最前（后建的在前）");
+
+    task_t t;
+    CHECK(task_get(card.task_ids[0], &t) == ESP_OK, "应该能取到规则");
+    CHECK(t.period_sec == 0, "只此一次的周期应该是 0，实际 %d", t.period_sec);
+    CHECK(task_is_once(&t), "只此一次的应该是一次性任务");
+    CHECK(t.daily_hour == 22 && t.daily_min == 0, "该记下是几点，实际 %u:%u", t.daily_hour,
+          t.daily_min);
+    /* 到期时刻 = 下一个 22:00（不是「今天 22:00」，也不是 22:00 + 24h） */
+    CHECK(t.due_at > 0, "到期时刻应该算出来了");
+
+    /* 每天10点那条：循环 */
+    CHECK(task_queue_at(1, &card) == ESP_OK, "应该能取到第 2 张卡");
+    CHECK(task_get(card.task_ids[0], &t) == ESP_OK, "应该能取到规则");
+    CHECK(t.period_sec == 86400, "每天的周期应该是 86400，实际 %d", t.period_sec);
+    CHECK(!task_is_once(&t), "每天的应该是循环任务");
+
+    /* 改「只此一次」那条的标题 —— once 不能被改丢（不然就变成天天做了） */
+    task_modify_t mod;
+    memset(&mod, 0, sizeof(mod));
+    snprintf(mod.title, sizeof(mod.title), "今晚关灯");
+    mod.has_title = 1;
+    char reason[96] = "";
+    CHECK(task_modify_group(gid_once, &mod, reason, sizeof(reason)) == ESP_OK,
+          "改标题应该成功：%s", reason);
+    CHECK(task_queue_at(0, &card) == ESP_OK, "应该还能取到第 1 张卡");
+    CHECK(task_get(card.task_ids[0], &t) == ESP_OK, "应该能取到改完的规则");
+    CHECK(t.period_sec == 0, "改完 once 不能丢，周期该是 0，实际 %d", t.period_sec);
+    CHECK(task_is_once(&t), "改完还是一次性任务");
+
+    clear_all();
+}
+
+/**
+ * 「明天几点」必须落在**明天**，不能是「下一个该时刻」。
+ *
+ * 2026-12-03 实测踩过：用户说「明天晚上九点」，模型给 daily="21:00" + once，
+ * 设备算「下一个 21:00」= **今天** 21:00（当时是 20:43）——
+ * 任务当天晚上就执行了，用户只想明天。
+ *
+ * `day_offset` 就是补这一段的：1 = 明天，2 = 后天。
+ */
+static void test_day_offset(void)
+{
+    printf("推迟几天：「明天几点」要落在明天\n");
+    clear_all();
+
+    /* 假墙钟是当地 16:00 —— 正好是「用户说今晚9点」的场景。
+       用 21 点（晚上9点），不是 9 点：9 点是上午，16 点说「9点」那是明天上午了。 */
+    task_req_t r = base_timer();
+    r.delay_minutes = 0;
+    r.daily_hour = 21;
+    r.daily_min = 0;
+    r.once = 1;
+    uint32_t gid_tonight = task_group_alloc();
+    r.group_id = gid_tonight;
+    CHECK(task_add(&r, NULL) == ESP_OK, "今晚9点应该能建");
+
+    /* 「明天9点」= days=1 */
+    task_req_t m = base_timer();
+    m.delay_minutes = 0;
+    m.daily_hour = 21;
+    m.daily_min = 0;
+    m.once = 1;
+    m.day_offset = 1;
+    uint32_t gid_tmr = task_group_alloc();
+    m.group_id = gid_tmr;
+    CHECK(task_add(&m, NULL) == ESP_OK, "明天9点应该能建");
+
+    task_card_t card;
+    task_t t;
+    /* 后建的排最前 → 第 1 张是「明天9点」，第 2 张是「今晚9点」 */
+    CHECK(task_queue_at(0, &card) == ESP_OK, "应该能取到第 1 张卡");
+    CHECK(card.group_id == gid_tmr, "第 1 张卡应该是明天9点那条");
+    CHECK(task_get(card.task_ids[0], &t) == ESP_OK, "应该能取到规则");
+    CHECK(t.day_offset == 1, "推迟天数应该记成 1，实际 %u", t.day_offset);
+
+    /* ★ 明天9点必须比今晚9点晚一天（假墙钟是 2026-01-01 08:00 UTC = 当地 16:00） */
+    CHECK(task_queue_at(1, &card) == ESP_OK, "应该能取到第 2 张卡");
+    CHECK(card.group_id == gid_tonight, "第 2 张卡应该是今晚9点那条");
+    task_t tonight;
+    CHECK(task_get(card.task_ids[0], &tonight) == ESP_OK, "应该能取到规则");
+    CHECK(t.due_at == tonight.due_at + 86400,
+          "明天9点应该比今晚9点晚整整一天（%lld vs %lld）", (long long)t.due_at,
+          (long long)tonight.due_at);
+
+    /* 改「明天9点」那条的标题 —— days 不能被改丢（否则明天变今天） */
+    task_modify_t mod;
+    memset(&mod, 0, sizeof(mod));
+    snprintf(mod.title, sizeof(mod.title), "明早九点");
+    mod.has_title = 1;
+    char reason[96] = "";
+    CHECK(task_modify_group(gid_tmr, &mod, reason, sizeof(reason)) == ESP_OK,
+          "改标题应该成功：%s", reason);
+    CHECK(task_queue_at(0, &card) == ESP_OK, "应该还能取到第 1 张卡");
+    CHECK(task_get(card.task_ids[0], &t) == ESP_OK, "应该能取到改完的规则");
+    CHECK(t.day_offset == 1, "改完 days 不能丢，实际 %u", t.day_offset);
+    CHECK(t.due_at == tonight.due_at + 86400, "改完还是明天，不能变成今天");
+
+    clear_all();
+}
+
+/**
+ * 到点核对：年月日时分秒都得对上，**才执行**。
+ *
+ * 老逻辑只有 `now >= due_at` —— 设备关机一夜再开机，
+ * 昨天该做的任务今天补做一遍；设备时间被校准往前跳，也会冲过 due_at。
+ */
+static void test_due_matched(void)
+{
+    printf("到点核对：同一天 + 宽限期内才算数\n");
+
+    task_t t;
+    memset(&t, 0, sizeof(t));
+    t.type = TASK_TYPE_TIMER;
+    t.state = TASK_ST_PENDING;
+    /* 目标：假墙钟当地 16:00 的 +10 分钟（当地 16:10） */
+    int64_t due = FAKE_NOW + 10 * 60;
+    t.due_at = due;
+
+    int64_t diff = 0;
+    /* 还没到点 */
+    CHECK(!task_due_matched(&t, due - 1, &diff), "还没到点不该执行");
+    /* 正好到点 */
+    CHECK(task_due_matched(&t, due, &diff), "正好到点应该执行");
+    CHECK(diff == 0, "差值应该是 0，实际 %lld", (long long)diff);
+    /* 晚了几秒 —— 宽限期内 */
+    CHECK(task_due_matched(&t, due + 5, &diff), "晚 5 秒应该还执行");
+    CHECK(task_due_matched(&t, due + TASK_DUE_GRACE_SEC, &diff),
+          "刚好卡在宽限期上限应该执行");
+    /* 晚了太久 —— 不执行（老逻辑在这儿就执行了） */
+    CHECK(!task_due_matched(&t, due + TASK_DUE_GRACE_SEC + 1, &diff),
+          "超过宽限期不该执行（错过就是错过，不补做）");
+    /* 隔了一天 —— 不执行（昨天的任务不该今天补做） */
+    CHECK(!task_due_matched(&t, due + 86400, &diff), "隔了一天不该执行");
+    /* 还没校时 */
+    CHECK(!task_due_matched(&t, -1, &diff), "没校时不该执行");
+
+    /* 排下一次：「每天几点」按时刻精确排，不从"现在"算（不然每天漂几秒） */
+    task_t daily;
+    memset(&daily, 0, sizeof(daily));
+    daily.type = TASK_TYPE_TIMER;
+    daily.daily_hour = 9;
+    daily.daily_min = 0;
+    daily.period_sec = 86400;
+    /* 当地 16:00 建「每天9点」→ 下一次是明天 9:00 */
+    int64_t next = task_next_due(&daily, FAKE_NOW);
+    int64_t local_next = next + TASK_TZ_OFFSET_SEC;
+    CHECK((local_next % 86400) == 9 * 3600, "下一次应该正好在 9:00:00，实际差 %lld 秒",
+          (long long)(local_next % 86400));
+    CHECK(local_next > FAKE_NOW + TASK_TZ_OFFSET_SEC, "下一次应该在将来");
+
+    /* 「每隔N分钟」按间隔排 */
+    task_t rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.type = TASK_TYPE_TIMER;
+    rep.period_sec = 1800;
+    rep.daily_hour = 0xFF; /* 「不用每天几点」—— 0 是合法的「每天0点」，别搞混 */
+    rep.daily_min = 0xFF;
+    CHECK(task_next_due(&rep, FAKE_NOW) == FAKE_NOW + 1800, "每隔30分钟应该按间隔排");
+}
+
 int main(void)
 {
     task_set_now_cb(fake_now);
@@ -927,6 +1251,10 @@ int main(void)
     test_group_seq();
     test_clear_all();
     test_queue();
+    test_modify();
+    test_once();
+    test_day_offset();
+    test_due_matched();
     test_describe_user();
 
     if (g_failures == 0) {

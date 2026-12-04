@@ -18,12 +18,14 @@
 #include <time.h>
 
 #include "captive_dns.h"
+#include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_rtc_time.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -254,6 +256,71 @@ static void arm_retry(void)
 /** 校过时间了吗。没校过时设备不知道现在几点。 */
 static volatile bool s_time_valid;
 
+/**
+ * @brief 上次校时的快照，放在 RTC 内存里。
+ *
+ * RTC 域在复位 / 重启 / panic 之后仍然有电，芯片的 RTC 定时器一直在走，
+ * 所以上电时能用「上次校时的时刻 + RTC 走过的秒数」把墙上时间接回来，
+ * 不必等联网。没开深睡，但复位本身不会清这片内存 —— 真正掉电才会丢。
+ *
+ * 字段全用 uint32_t：RTC 内存段只保证 4 字节对齐，64 位量放进去不保险。
+ */
+static RTC_NOINIT_ATTR struct {
+    uint32_t magic;     /*!< 快照标记，掉电后是随机值，认不出来就当没有快照 */
+    uint32_t epoch;     /*!< 上次校时得到的墙上时间（秒） */
+    uint32_t rtc_us_lo; /*!< 当时 esp_rtc_get_time_us() 的低 32 位 */
+    uint32_t rtc_us_hi; /*!< 当时 esp_rtc_get_time_us() 的高 32 位 */
+} s_time_snap;
+
+/** 快照标记，ASCII 的 "TIME"。 */
+#define TIME_SNAP_MAGIC 0x54494D45u
+
+/** 推算出的流逝时间超过这个上限就当快照不可信（30 天）。 */
+#define TIME_SNAP_MAX_AGE_US (30LL * 24 * 3600 * 1000000LL)
+
+/** 记下此刻的墙上时间，之后复位了能接回来。 */
+static void time_snap_save(int64_t epoch)
+{
+    uint64_t rtc_us = esp_rtc_get_time_us();
+    s_time_snap.magic = TIME_SNAP_MAGIC;
+    s_time_snap.epoch = (uint32_t)epoch;
+    s_time_snap.rtc_us_lo = (uint32_t)(rtc_us & UINT32_MAX);
+    s_time_snap.rtc_us_hi = (uint32_t)(rtc_us >> 32);
+}
+
+/**
+ * @brief 上电时用 RTC 快照把墙上时间接回来。
+ *
+ * 掉电、OTA 升级（IDF 会重置它自己那块 RTC 保留区）等情况下快照不可信，
+ * 这时什么都不做 —— 交给联网校时。
+ */
+static void time_snap_restore(void)
+{
+    if (s_time_snap.magic != TIME_SNAP_MAGIC) {
+        return; /* 掉过电，没有可用快照 */
+    }
+
+    uint64_t snap_us = ((uint64_t)s_time_snap.rtc_us_hi << 32) | s_time_snap.rtc_us_lo;
+    uint64_t now_us = esp_rtc_get_time_us();
+    if (now_us < snap_us) {
+        ESP_LOGW(TAG, "RTC 快照不可信：读数比快照还早，放弃恢复");
+        return;
+    }
+
+    int64_t elapsed_us = (int64_t)(now_us - snap_us);
+    if (elapsed_us > TIME_SNAP_MAX_AGE_US) {
+        ESP_LOGW(TAG, "RTC 快照不可信：已过去 %lld 秒，放弃恢复", (long long)(elapsed_us / 1000000));
+        return;
+    }
+
+    int64_t epoch = (int64_t)s_time_snap.epoch + elapsed_us / 1000000;
+    struct timeval tv = {.tv_sec = (time_t)epoch, .tv_usec = 0};
+    settimeofday(&tv, NULL);
+    s_time_valid = true;
+    ESP_LOGI(TAG, "时间沿用上次校时（已过去 %lld 秒），没联网也能用了",
+             (long long)(elapsed_us / 1000000));
+}
+
 /** 月份缩写 → 月份序号。 */
 static int month_from_name(const char *m)
 {
@@ -315,8 +382,10 @@ static bool parse_http_date(const char *s, int64_t *out_epoch)
  * 收包缓冲），而堆一紧，mbedTLS 的握手就握不上 —— 它要 **16.7KB 连续**堆。
  * 表现是「连不上模型服务（检查设备能不能上外网）」，网络其实好好的。
  * 换成 HTTP 之后请求发完就 cleanup，常驻开销接近 0。
+ *
+ * @return true 这次校准成功了
  */
-static void http_fetch_time(void)
+static bool http_fetch_time(void)
 {
     esp_http_client_config_t cfg = {
         .url = CONFIG_AGENT_TIME_URL,
@@ -329,10 +398,11 @@ static void http_fetch_time(void)
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == NULL) {
         ESP_LOGW(TAG, "校时：HTTP 客户端起不来");
-        return;
+        return false;
     }
     esp_http_client_set_header(client, "Connection", "close");
 
+    bool synced = false;
     if (esp_http_client_open(client, 0) == ESP_OK) {
         if (esp_http_client_fetch_headers(client) >= 0) {
             /* v6.1 里响应头要用 get_response_header（get_header 读的是请求头） */
@@ -344,6 +414,8 @@ static void http_fetch_time(void)
                     struct timeval tv = {.tv_sec = (time_t)epoch, .tv_usec = 0};
                     settimeofday(&tv, NULL);
                     s_time_valid = true;
+                    time_snap_save(epoch); /* 记下这一刻，复位后好接回来 */
+                    synced = true;
                     ESP_LOGI(TAG, "时间已校准（HTTP Date 头）：%s", date);
                 } else {
                     ESP_LOGW(TAG, "校时：Date 头解析不了「%s」", date);
@@ -356,6 +428,7 @@ static void http_fetch_time(void)
         ESP_LOGW(TAG, "校时：连不上 %s", CONFIG_AGENT_TIME_URL);
     }
     esp_http_client_cleanup(client);
+    return synced;
 }
 
 static void time_sync_task(void *arg);
@@ -374,14 +447,14 @@ static void time_retry_cb(void *arg)
 static void time_sync_task(void *arg)
 {
     (void)arg;
-    http_fetch_time();
-    if (!s_time_valid) {
-        /* 没校上就 5 分钟后再试一次 —— 设备时间不对，
-           服务器证书会被判定为「尚未生效」，握手必败。 */
+    bool synced = http_fetch_time();
+    if (!synced) {
+        /* 这次没校上就 5 分钟后再试 —— 时间不对（哪怕是从 RTC 快照接回来的
+           近似值），服务器证书都可能被判成「尚未生效」，握手必败。 */
         esp_timer_start_once(s_time_retry_timer, 5 * 60 * 1000000LL);
     }
     ESP_LOGI(TAG, "校时结束（当前时间 %lld，校时%s），剩余堆 %u",
-             (long long)time(NULL), s_time_valid ? "成功" : "失败",
+             (long long)time(NULL), synced ? "成功" : "失败",
              (unsigned)esp_get_free_heap_size());
     vTaskDelete(NULL);
 }
@@ -578,6 +651,10 @@ esp_err_t net_init(void)
        所以 UTC+8 写成 CST-8。 */
     setenv("TZ", "CST-8", 1);
     tzset();
+
+    /* 没联网也先把时间接回来：复位不会清 RTC，掉电才会。
+       放在这里是因为定时任务一开机就可能被创建，不能等到联网校时。 */
+    time_snap_restore();
 
     /* AP 的固定 IP 必须在 WiFi 启动前设好 */
     ESP_RETURN_ON_ERROR(ap_set_static_ip(), TAG, "配置 AP 静态 IP 失败");

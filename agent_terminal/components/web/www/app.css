@@ -220,6 +220,17 @@ body {
 .led.is-ok { background: var(--led-ok); }
 .led.is-bad { background: var(--led-bad); }
 
+/* 彩卡右上角的实时时间（任务页用）：
+   数字等宽 —— 秒数每 2 秒跳一次，不等宽的话整行会左右抖。
+   没对过时显示 --:--:--，别显示个假的 00:00:00。 */
+.hero-clock {
+  flex: none;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.5px;
+  opacity: 0.92;
+}
+
 .hero-sub {
   font-size: 14px;
   opacity: 0.85;

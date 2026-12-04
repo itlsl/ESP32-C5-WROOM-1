@@ -211,17 +211,31 @@ static esp_err_t status_get(httpd_req_t *req)
     char llm_reason_json[192];
     json_escape_into(llm_reason, llm_reason_json, sizeof(llm_reason_json));
 
+    /* 设备自己的时间（UTC+8，和任务到期时间用的是同一个时钟）。
+       任务页橙框右上角显示它 —— 还没对过时留空，别显示个 1970 年。
+       带年月日：任务栏上要能看出「哪一天几点」，不然「明天9点」这类
+       任务没法跟「今天9点」区分开。 */
+    char clock[32] = "";
+    int64_t now = net_time_now();
+    if (now > 0) {
+        time_t t = (time_t)(now + TASK_TZ_OFFSET_SEC);
+        struct tm tmv;
+        if (gmtime_r(&t, &tmv) != NULL) {
+            strftime(clock, sizeof(clock), "%Y-%m-%d %H:%M:%S", &tmv);
+        }
+    }
+
     char json[640];
     snprintf(json, sizeof(json),
              "{\"sta\":%s,\"ip\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,\"temp\":%s,"
              "\"relay1\":%d,\"relay2\":%d,\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\","
              "\"ap_on\":%s,\"state\":\"%s\",\"bl\":%u,\"bl_max\":%u,"
-             "\"llm_ok\":%s,\"llm_reason\":\"%s\"}",
+             "\"llm_ok\":%s,\"llm_reason\":\"%s\",\"time\":\"%s\"}",
              sta ? "true" : "false", ip, ssid, rssi, temp, relay_get(RELAY_1) ? 1 : 0,
              relay_get(RELAY_2) ? 1 : 0, CONFIG_AGENT_AP_SSID, CONFIG_AGENT_AP_IP,
              net_ap_enabled() ? "true" : "false", app_state_name(app_state()),
              bsp_backlight_get_duty(), BSP_BACKLIGHT_DUTY_MAX,
-             llm_ok ? "true" : "false", llm_reason_json);
+             llm_ok ? "true" : "false", llm_reason_json, clock);
 
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);

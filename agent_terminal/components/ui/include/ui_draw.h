@@ -15,9 +15,15 @@ extern "C" {
  * @brief 仪表盘要显示的一屏状态。
  */
 typedef struct {
-    bool wifi_connected;  /*!< WiFi 是否已连上 */
+    bool wifi_connected;  /*!< WiFi 是否已连上（决定 IP 前指示灯的红绿） */
     bool has_ip;          /*!< 是否拿到了 IP */
     char ip[16];          /*!< 本地 IP 文本，没拿到时是 "--.--.--.--" */
+    /* 下面两个缓冲按 snprintf 的最坏情况给足：编译器不知道 tm_* 的取值范围，
+       会按 int 的 11 位来算，放小了直接 -Werror=format-truncation。 */
+    char date_text[40];   /*!< 本地日期「2026-12-04」，没校过时是 "----/--/--" */
+    char time_text[40];   /*!< 本地时间「14:20:34」，没校过时是 "--:--:--" */
+    char brand[16];       /*!< 当前模型的品牌名（MiniMax / DeepSeek / GLM / Kimi …） */
+    int8_t eye_ry;        /*!< 眼睛当前高度（半轴），眨眼时由 UI 任务逐帧改小 */
     float temperature;    /*!< 温度（摄氏度） */
     bool temp_valid;     /*!< 温度读数是否有效（无效时显示 "--"） */
     bool relay_on[2];     /*!< 两路继电器通断 */

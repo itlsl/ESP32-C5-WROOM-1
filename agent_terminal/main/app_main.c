@@ -59,8 +59,8 @@ void app_main(void)
 
     /* 任务模块：定时/条件/流程三类任务 + 调度器。
      * 放在 net_init 之后 —— 任务表存在 NVS 里，NVS 要先初始化好。
-     * 时间源由 net 的 SNTP 提供（没校过时 net_time_now() 返回 -1，
-     * 那时定时任务建不了，条件任务不受影响）。 */
+     * 时间源由 net 提供：联网校时，或上电时从 RTC 快照接回上次的时间
+     * （都没成时 net_time_now() 返回 -1，那时定时任务建不了，条件任务不受影响）。 */
     ESP_ERROR_CHECK(task_init());
     task_set_now_cb(net_time_now);
 

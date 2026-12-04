@@ -182,16 +182,13 @@ def main():
                                 fill=GREEN if online else RED)
     draw_text(img, "M16", x0 + DOT_R * 2 + DOT_GAP, 94, ip, TEXT3 if ip.startswith("--") else BLUE, 1)
 
-    # 区域 2：logo
+    # 区域 2：自绘 logo —— 蓝色圆环 + 两只竖椭圆眼睛
     img = glow(img, 90, 166, 108, BLUE, 30)
-    logo = load_logo().resize((108, 108), Image.LANCZOS)
-    mask = Image.new("L", (108, 108), 0)
-    ImageDraw.Draw(mask).ellipse([0, 0, 107, 107], fill=255)
-    disc = Image.new("RGBA", (108, 108), (0, 0, 0, 0))
-    disc.paste(logo, (0, 0), mask)
-    disc.putalpha(Image.eval(disc.getchannel("A"), lambda a: a))
-    img.alpha_composite(disc, (90 - 54, 166 - 54))
-    img = ring(img, 90, 166, 57, BLUE, 120, 1.6)
+    img = ring(img, 90, 166, 52, BLUE, 255, 1.6)
+    EYE_RX, EYE_RY, EYE_DX, EYE_Y = 7, 15, 17, 160
+    d = ImageDraw.Draw(img)
+    for ex in (90 - EYE_DX, 90 + EYE_DX):
+        d.ellipse([ex - EYE_RX, EYE_Y - EYE_RY, ex + EYE_RX, EYE_Y + EYE_RY], fill=TEXT)
     draw_text_center(img, "S16", 90, 249, brand, TEXT2, 3)
 
     # 区域 3：温度

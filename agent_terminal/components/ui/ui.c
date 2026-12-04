@@ -1,6 +1,6 @@
 /**
  * @file ui.c
- * @brief UI 任务：采集状态 → 合成仪表盘 → 刷屏，与小智页轮播。
+ * @brief UI 任务：采集状态 → 合成仪表盘 → 刷屏。
  */
 #include "ui.h"
 
@@ -13,6 +13,7 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -24,10 +25,8 @@
 
 static const char *TAG = "ui";
 
-/* 轮播节奏 */
-#define UI_TERMINAL_HOLD_MS 12000 /* 终端仪表盘页显示时长 */
-#define UI_TEMP_REFRESH_MS 1000   /* 仪表盘刷新间隔：秒数要连续走，所以是 1 秒 */
-#define UI_XIAOZHI_HOLD_MS 3000   /* 小智全屏页显示时长 */
+/* 刷新节奏 */
+#define UI_TEMP_REFRESH_MS 1000 /* 仪表盘刷新间隔：秒数要连续走，所以是 1 秒 */
 
 #define UI_BAND_BYTES ((size_t)DISPLAY_WIDTH * UI_DRAW_BAND_ROWS * sizeof(uint16_t))
 
@@ -154,27 +153,44 @@ static void collect_state(ui_state_t *st)
     st->relay_on[1] = relay_get(RELAY_2);
 }
 
+/** 上一次整帧采集到的状态 —— 眨眼时直接复用，不重新读 NVS / 采 ADC。 */
+static ui_state_t s_state;
+
+/**
+ * @brief 合成并刷屏幕上的 [y0, y1) 这一段。
+ *
+ * 整帧就是 `draw_region(st, 0, DISPLAY_HEIGHT)`。眨眼时只刷眼睛所在的那 3 带 ——
+ * 每带合成时都会把整屏内容画一遍（窗口外丢弃），所以局部刷出来和整帧一致，
+ * 但合成+刷屏的工作量只有整帧的 1/12。
+ */
+static esp_err_t draw_region(const ui_state_t *st, int y0, int y1)
+{
+    esp_err_t err = ESP_OK;
+    for (int y = y0; y < y1; y += UI_DRAW_BAND_ROWS) {
+        int rows = UI_DRAW_BAND_ROWS;
+        if (y + rows > DISPLAY_HEIGHT) {
+            rows = DISPLAY_HEIGHT - y;
+        }
+        ui_draw_dashboard_band(s_band, st, y, rows);
+        err = display_push_band(y, rows, s_band);
+        if (err != ESP_OK) {
+            break;
+        }
+    }
+    return err;
+}
+
 /**
  * @brief 合成并刷一屏仪表盘。
  */
 static esp_err_t draw_dashboard(void)
 {
     ui_state_t st;
-    collect_state(&st);
+    collect_state(&s_state); /* 存一份给眨眼复用 */
+    st = s_state;
 
     int64_t t0 = esp_timer_get_time();
-    esp_err_t err = ESP_OK;
-    for (int y = 0; y < DISPLAY_HEIGHT; y += UI_DRAW_BAND_ROWS) {
-        int rows = UI_DRAW_BAND_ROWS;
-        if (y + rows > DISPLAY_HEIGHT) {
-            rows = DISPLAY_HEIGHT - y;
-        }
-        ui_draw_dashboard_band(s_band, &st, y, rows);
-        err = display_push_band(y, rows, s_band);
-        if (err != ESP_OK) {
-            break;
-        }
-    }
+    esp_err_t err = draw_region(&st, 0, DISPLAY_HEIGHT);
     int64_t t1 = esp_timer_get_time();
     if (t1 - t0 > 1000000) { /* 整帧超过 1 秒才打印，正常是几百毫秒以内 */
         ESP_LOGW(TAG, "整帧合成+刷屏耗时 %lldms", (long long)((t1 - t0) / 1000));
@@ -206,55 +222,103 @@ static esp_err_t draw_dashboard(void)
     return err;
 }
 
-/**
- * @brief 刷一屏小智图。
- */
-static esp_err_t draw_logo_page(void)
+/* 眨眼节奏：3~6 秒一次，四分之一概率连眨两下 —— 人就是这么眨的 */
+#define UI_BLINK_MIN_MS 3000
+#define UI_BLINK_MAX_MS 6000
+#define UI_BLINK_FRAME_MS 22 /* 每一帧之间的间隔，整次眨眼约 154ms */
+#define UI_BLINK_DOUBLE_PCT 25
+
+/* 眨眼时眼睛半轴高度的变化：闭得快（3 帧）→ 睁得慢（3 帧）—— 真人也是这样。
+ * 睁眼状态是 15，第一帧 12 已经明显在往下走。 */
+static const int8_t k_blink_frames[] = {12, 8, 4, 1, 3, 7, 11};
+#define UI_BLINK_FRAMES (sizeof(k_blink_frames) / sizeof(k_blink_frames[0]))
+
+/* 眨眼时只重画眼睛所在的 30 行（y 145~174，覆盖 ry=15 的完整眼睛），
+ * 合成进一块专用缓冲后**一次刷屏**。
+ *
+ * ★ 为什么不用整帧那套「10 行一带」：实测每带刷屏要 6.75ms，其中绝大部分是
+ *   `esp_lcd_panel_draw_bitmap` 重设地址窗口 + 等 DMA 完成的固定开销
+ *   （7200 字节 / 6.75ms ≈ 1MB/s，而 QSPI 80MHz×4 理论有 40MB/s）。
+ *   眨一次眼刷 4 带就是 27ms，帧间隔 45ms 时看着就卡。
+ *   合成 3 带 + 一次刷屏，实测每帧 3~5ms，帧间隔才敢压到 22ms。 */
+#define UI_BLINK_Y0 145
+#define UI_BLINK_ROWS 30
+
+/** 眨眼专用缓冲：30 行 × 360 × 2 = 21600 字节。 */
+static uint16_t s_blink_buf[DISPLAY_WIDTH * UI_BLINK_ROWS];
+
+/** 下一次眨眼的时刻（esp_timer 毫秒）。 */
+static int64_t s_next_blink_ms;
+
+/** 排下一次眨眼：随机间隔，偶尔连眨。 */
+static void blink_schedule(int64_t now_ms, bool again)
 {
-    for (int y = 0; y < DISPLAY_HEIGHT; y += UI_DRAW_BAND_ROWS) {
-        int rows = UI_DRAW_BAND_ROWS;
-        if (y + rows > DISPLAY_HEIGHT) {
-            rows = DISPLAY_HEIGHT - y;
-        }
-        ESP_RETURN_ON_ERROR(display_copy_logo_band(y, rows, s_band), TAG, "取内嵌图失败");
-        ESP_RETURN_ON_ERROR(display_push_band(y, rows, s_band), TAG, "刷分区失败");
+    int64_t gap = UI_BLINK_MIN_MS + (int64_t)(esp_random() % (UI_BLINK_MAX_MS - UI_BLINK_MIN_MS));
+    if (again) {
+        gap = UI_BLINK_FRAME_MS * UI_BLINK_FRAMES + 120; /* 连眨：上一次眨完立刻再眨 */
     }
-    return ESP_OK;
+    s_next_blink_ms = now_ms + gap;
+}
+
+/**
+ * @brief 眨一次眼：逐帧把眼睛压扁再放开，只刷眼睛所在的那几带。
+ *
+ * ★ **不重新采集状态** —— 眨眼只动眼睛，日期/时间/IP/温度/继电器全都不变，
+ * 直接复用上一次整帧的 `s_state`。`collect_state()` 里要读 NVS（模型名）
+ * 和采 ADC（温度），眨一次眼调 5 遍纯属浪费，那才是眨眼的真实瓶颈。
+ */
+static void blink_once(void)
+{
+    for (size_t i = 0; i < UI_BLINK_FRAMES; i++) {
+        ui_state_t st = s_state;
+        st.eye_ry = k_blink_frames[i];
+
+        /* 逐带合成进 s_blink_buf 的对应位置，然后一次刷屏 */
+        for (int b = 0; b < UI_BLINK_ROWS / UI_DRAW_BAND_ROWS; b++) {
+            int y = UI_BLINK_Y0 + b * UI_DRAW_BAND_ROWS;
+            ui_draw_dashboard_band(s_blink_buf + (size_t)b * UI_DRAW_BAND_ROWS * DISPLAY_WIDTH, &st, y,
+                                   UI_DRAW_BAND_ROWS);
+        }
+        display_push_band(UI_BLINK_Y0, UI_BLINK_ROWS, s_blink_buf);
+
+        vTaskDelay(pdMS_TO_TICKS(UI_BLINK_FRAME_MS));
+    }
 }
 
 static void ui_task(void *arg)
 {
     (void)arg;
 
+    blink_schedule(esp_timer_get_time() / 1000, false);
+
+    /* 仪表盘常驻，不再整屏轮播小智图 —— logo 已经缩小放在区域 2（模型名上方）。
+       整帧每秒一次；眨眼时插在两次整帧之间，只刷眼睛那几带。 */
     for (;;) {
-        /* 终端仪表盘页：显示 12 秒，每秒刷新一次（秒数要连续走） */
-        int64_t start = esp_timer_get_time() / 1000; /* 毫秒 */
-        for (;;) {
-            draw_dashboard();
+        draw_dashboard();
 
-            int64_t elapsed = esp_timer_get_time() / 1000 - start;
-            /* 下一次刷新就会越过 12 秒，就停在最后一次刷新点上 */
-            if (elapsed + UI_TEMP_REFRESH_MS >= UI_TERMINAL_HOLD_MS) {
-                break;
-            }
+        int64_t now = esp_timer_get_time() / 1000;
+        int64_t until_blink = s_next_blink_ms - now;
+        if (until_blink >= UI_TEMP_REFRESH_MS) {
             vTaskDelay(pdMS_TO_TICKS(UI_TEMP_REFRESH_MS));
+            continue;
+        }
+        if (until_blink > 0) {
+            vTaskDelay(pdMS_TO_TICKS(until_blink));
         }
 
-        /* 把这一页剩下的时间补满，再切到小智页 */
-        int64_t remain = UI_TERMINAL_HOLD_MS - (esp_timer_get_time() / 1000 - start);
-        if (remain > 0) {
-            vTaskDelay(pdMS_TO_TICKS(remain));
+        blink_once();
+        bool again = (esp_random() % 100) < UI_BLINK_DOUBLE_PCT;
+        if (again) {
+            vTaskDelay(pdMS_TO_TICKS(120));
+            blink_once();
         }
-
-        /* 小智页：显示 3 秒 */
-        draw_logo_page();
-        vTaskDelay(pdMS_TO_TICKS(UI_XIAOZHI_HOLD_MS));
+        blink_schedule(esp_timer_get_time() / 1000, false);
     }
 }
 
 esp_err_t ui_start(void)
 {
-    /* 分区缓冲**只申请一次并常驻**，两页共用。
+    /* 分区缓冲**只申请一次并常驻**。
      *
      * 一帧 360×40×2 = 28800 字节，比原来的 259200 字节整帧缓冲省 230KB，
      * 留给 WiFi / 音频。申请一次后不再释放，避免 ESP-IDF 堆的碎片问题。
@@ -266,8 +330,7 @@ esp_err_t ui_start(void)
         s_band = NULL;
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "UI 任务已启动（仪表盘 %dms / 温度 %dms / 小智页 %dms），分区缓冲 %u 字节，剩余堆 %u",
-             UI_TERMINAL_HOLD_MS, UI_TEMP_REFRESH_MS, UI_XIAOZHI_HOLD_MS,
-             (unsigned)UI_BAND_BYTES, (unsigned)esp_get_free_heap_size());
+    ESP_LOGI(TAG, "UI 任务已启动（仪表盘常驻，每 %dms 刷新），分区缓冲 %u 字节，剩余堆 %u",
+             UI_TEMP_REFRESH_MS, (unsigned)UI_BAND_BYTES, (unsigned)esp_get_free_heap_size());
     return ESP_OK;
 }

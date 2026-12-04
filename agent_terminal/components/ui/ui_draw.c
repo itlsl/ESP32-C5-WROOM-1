@@ -22,7 +22,6 @@
 #include <string.h>
 
 #include "display.h"
-#include "display_img.h"
 #include "ui_font.h"
 
 #define FB_W DISPLAY_WIDTH
@@ -59,6 +58,13 @@
 #define UI_NET_DATE_Y 62
 #define UI_NET_TRACKING 1
 #define UI_NET_DATE_GAP 8
+
+/* 区域 2 自绘 logo 的眼睛：竖椭圆，rx=7（宽）ry=15（高），
+ * 左右各离圆心 17 像素、整体上移 6 像素。 */
+#define UI_LOGO_EYE_RX 7
+#define UI_LOGO_EYE_RY 15
+#define UI_LOGO_EYE_DX 17
+#define UI_LOGO_EYE_Y 160
 
 /* IP 前状态灯的尺寸：半径 5（和继电器状态点一样大），与 IP 间距 10 像素，
  * 圆心比文字基线高 6 像素 —— 对齐等宽字体大写字母的视觉中线。 */
@@ -227,34 +233,62 @@ static void fb_round_rect(uint16_t *fb, int x0, int y0, int w, int h, int r, uin
 /**
  * @brief 柔光：在 (cx,cy) 周围画一团半径平方衰减的光。
  */
+/**
+ * @brief 柔光：在 (cx,cy) 周围画一团半径平方衰减的光。
+ *
+ * ★ 每一行只算圆与该行的交点，**不遍历整块方形** —— 原来是对 (2r)² 个像素
+ * 逐个判 d² < r² 再算除法，窗口外的算完就丢。改成逐行求半弦长后，
+ * 半径 108 的柔光从 46656 次迭代降到 3.6 万次、且没有一次是浪费的。
+ *
+ * ★ **只遍历本带覆盖的行**：分区刷屏时每带都要调一遍柔光，不裁的话
+ * 36 带就是 36 遍整屏柔光。眨眼只刷 4 带，裁完开销直接降到 1/9。
+ */
 static void fb_glow(uint16_t *fb, int cx, int cy, int r, uint16_t color, uint8_t peak)
 {
     int r2 = r * r;
     uint32_t r4 = (uint32_t)r2 * r2;
-    for (int y = cy - r; y <= cy + r; y++) {
+
+    int y_lo = (cy - r > s_band_y0) ? cy - r : s_band_y0;
+    int y_hi = (cy + r < s_band_y1 - 1) ? cy + r : s_band_y1 - 1;
+
+    for (int y = y_lo; y <= y_hi; y++) {
         int dy = y - cy;
-        for (int x = cx - r; x <= cx + r; x++) {
+        int d = r2 - dy * dy;
+        if (d < 0) {
+            continue;
+        }
+        int half = isqrt(d);
+        for (int x = cx - half; x <= cx + half; x++) {
             int dx = x - cx;
-            int d2 = dx * dx + dy * dy;
-            if (d2 >= r2) {
-                continue;
-            }
             /* 衰减 = (1 - d²/r²)² = (r² - d²)² / r⁴ */
-            uint32_t t = (uint32_t)(r2 - d2);
-            uint32_t ratio = (t * t) / r4;
-            fb_blend(fb, x, y, color, (uint8_t)(peak * ratio));
+            uint32_t t = (uint32_t)(r2 - (dx * dx + dy * dy));
+            fb_blend(fb, x, y, color, (uint8_t)(peak * ((t * t) / r4)));
         }
     }
 }
 
-/** 圆环（用于 logo 描边与屏幕内缘）。 */
+/**
+ * @brief 圆环（用于 logo 描边与屏幕内缘）。
+ *
+ * 逐行求圆与该行的交点（经典描边圆）：每行只算一次平方根，
+ * 比逐像素算距离快两个数量级 —— C5 没有 FPU，浮点很贵。
+ * 同样只遍历本带覆盖的行（见 fb_glow 的说明）。
+ */
 static void fb_ring(uint16_t *fb, float cx, float cy, float r, uint16_t color, uint8_t alpha, float thick)
 {
-    /* 逐行求圆与该行的交点（经典描边圆）：每行只算一次平方根，
-     * 比逐像素算距离快两个数量级 —— C5 没有 FPU，浮点很贵。 */
     int r2 = (int)(r * r);
     int t = (int)thick;
-    for (int y = (int)(cy - r - thick); y <= (int)(cy + r + thick); y++) {
+
+    int y_lo = (int)(cy - r - thick);
+    int y_hi = (int)(cy + r + thick);
+    if (y_lo < s_band_y0) {
+        y_lo = s_band_y0;
+    }
+    if (y_hi > s_band_y1 - 1) {
+        y_hi = s_band_y1 - 1;
+    }
+
+    for (int y = y_lo; y <= y_hi; y++) {
         int dy = (int)((float)y - cy);
         int d = r2 - dy * dy;
         if (d < 0) {
@@ -391,36 +425,6 @@ static void fb_text_center(uint16_t *fb, ui_font_id_t font, int cx, int baseline
     fb_text(fb, font, cx - text_width(font, s, tracking) / 2, baseline, s, color, tracking);
 }
 
-/* ---------------------------------------------------------------- 图片 */
-
-/**
- * @brief 把 src 等比缩放后画到 fb 上的一个圆盘里（圆外的像素不画）。
- *
- * 内嵌图本身是一张浅色方图（角上也是浅色），直接贴会露出方角，
- * 所以按圆裁掉；再按 mix 比例和底色混一点，避免纯白在深色底上太刺眼。
- */
-static void fb_blit_disc(uint16_t *fb, int cx, int cy, int r, const uint16_t *src, int sw, int sh, uint8_t mix)
-{
-    for (int dy = 0; dy < 2 * r; dy++) {
-        for (int dx = 0; dx < 2 * r; dx++) {
-            int px = dx - r;
-            int py = dy - r;
-            if (px * px + py * py > r * r) {
-                continue;
-            }
-            int sx = dx * sw / (2 * r);
-            int sy = dy * sh / (2 * r);
-            int x = cx - r + dx;
-            int y = cy - r + dy;
-            if (x < 0 || x >= FB_W || y < s_band_y0 || y >= s_band_y1) {
-                continue;
-            }
-            uint16_t *p = &fb[(y - s_band_y0) * FB_W + x];
-            *p = to_panel(color_mix(src[sy * sw + sx], from_panel(*p), mix));
-        }
-    }
-}
-
 /* ---------------------------------------------------------------- 分区 */
 
 /** 实心圆点（状态指示灯用）。 */
@@ -429,6 +433,26 @@ static void fb_dot(uint16_t *fb, int cx, int cy, int r, uint16_t color)
     for (int dy = -r; dy <= r; dy++) {
         for (int dx = -r; dx <= r; dx++) {
             if (dx * dx + dy * dy <= r * r) {
+                fb_put(fb, cx + dx, cy + dy, color);
+            }
+        }
+    }
+}
+
+/**
+ * @brief 实心椭圆（rx < ry 就是竖着的）。
+ *
+ * 判定 (dx/rx)² + (dy/ry)² ≤ 1，两边同乘 rx²·ry² 免掉除法 ——
+ * C5 没有 FPU，这里一圈圈跑像素，除法能省就省。
+ */
+static void fb_ellipse(uint16_t *fb, int cx, int cy, int rx, int ry, uint16_t color)
+{
+    int rxx = rx * rx;
+    int ryy = ry * ry;
+    int limit = rxx * ryy;
+    for (int dy = -ry; dy <= ry; dy++) {
+        for (int dx = -rx; dx <= rx; dx++) {
+            if (dx * dx * ryy + dy * dy * rxx <= limit) {
                 fb_put(fb, cx + dx, cy + dy, color);
             }
         }
@@ -462,11 +486,23 @@ static void draw_network(uint16_t *fb, const ui_state_t *st)
     fb_text(fb, UI_FONT_M16, x1 + UI_NET_DOT_R * 2 + UI_NET_DOT_GAP, 94, ip, st->has_ip ? C_BLUE : C_TEXT3, 1);
 }
 
+/**
+ * @brief 区域 2：自绘的小机器人脸 —— 蓝色圆环 + 两只竖椭圆眼睛。
+ *
+ * 圆心 (90,166)、半径 52；眼睛竖着（rx=7, ry=15），左右各偏 17 像素，
+ * 稍微上移 6 像素，让脸看起来有点「抬头」。
+ *
+ * 眼睛高度由 `st->eye_ry` 决定 —— UI 任务眨眼时把它逐帧改小，
+ * 画出来的就是「睁 → 闭 → 睁」。
+ */
 static void draw_logo(uint16_t *fb, const ui_state_t *st)
 {
+    int ry = (st->eye_ry > 0) ? st->eye_ry : UI_LOGO_EYE_RY;
+
     fb_glow(fb, 90, 166, 108, C_BLUE, 30);
-    fb_blit_disc(fb, 90, 166, 54, s_display_img, DISPLAY_IMG_WIDTH, DISPLAY_IMG_HEIGHT, 225);
-    fb_ring(fb, 90.0f, 166.0f, 57.0f, C_BLUE, 120, 1.6f);
+    fb_ring(fb, 90.0f, 166.0f, 52.0f, C_BLUE, 255, 1.6f);
+    fb_ellipse(fb, 90 - UI_LOGO_EYE_DX, UI_LOGO_EYE_Y, UI_LOGO_EYE_RX, ry, C_TEXT);
+    fb_ellipse(fb, 90 + UI_LOGO_EYE_DX, UI_LOGO_EYE_Y, UI_LOGO_EYE_RX, ry, C_TEXT);
     /* logo 下面显示当前模型的品牌名（MiniMax / DeepSeek / GLM / Kimi …） */
     fb_text_center(fb, UI_FONT_S16, 90, 249, st->brand, C_TEXT2, 3);
 }

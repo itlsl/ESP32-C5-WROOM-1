@@ -18,10 +18,14 @@ typedef enum {
     RELAY_COUNT,
 } relay_id_t;
 
-/** 初始化两路继电器（默认全部断开）。 */
+/**
+ * @brief 初始化两路继电器，并恢复上次断电/复位前的开关状态。
+ *
+ * 状态存在 NVS 里，没有记录（首次烧录）时两路都断开。
+ */
 esp_err_t relay_init(void);
 
-/** 设置某一路继电器通断。 */
+/** 设置某一路继电器通断（状态有变化才写 NVS）。 */
 esp_err_t relay_set(relay_id_t id, bool on);
 
 /**

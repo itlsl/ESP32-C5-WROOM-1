@@ -32,7 +32,7 @@ ESP32-C5 智能体终端：接入智能体做语音对话，同时控制板上�
 |---|---|---|
 | 状态灯 / 屏背光 | GPIO2 | 板载 LED1 与背光共用一路信号，无法分开开关 |
 | 显示屏 SPI | CS=GPIO3 SCK=GPIO0 RST=GPIO1 D0~D3=GPIO9/8/7/6 | **GPIO0 是 strapping 脚**，还被 BOOT 键占用 |
-| 继电器 1 / 2 | GPIO10 / GPIO15 | ULN2003 反相，高电平吸合 |
+| 继电器 1 / 2 | GPIO15 / GPIO10 | ULN2003 反相，高电平吸合；丝印 K2 接 IO10、K3 接 IO15，已在 `bsp_pins.h` 里对齐编号 |
 | 音频 I2S | MCLK=GPIO25 BCLK=GPIO11 LRCLK=GPIO24 DIN=GPIO23 DOUT=GPIO12 | ESP32 做 I2S 主机，ES8311 做从机 |
 | 功放使能 | GPIO5 | NS4150B CTRL，高电平工作 |
 | I2C | SDA=GPIO26 SCL=GPIO27 | ES8311 独占 |

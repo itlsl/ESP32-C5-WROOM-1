@@ -17,9 +17,10 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 SANS_PATH = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
 MONO_PATH = "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf"
-# 字号与固件一致：S16 / S30 / S48 / M16
+# 字号与固件一致：S16 / S24 / S30 / S48 / M16
 FONTS = {
     "S16": (SANS_PATH, 16),
+    "S24": (SANS_PATH, 24),
     "S30": (SANS_PATH, 30),
     "S48": (SANS_PATH, 48),
     "M16": (MONO_PATH, 16),
@@ -36,6 +37,7 @@ TEXT3 = (84, 90, 100)
 BLUE = (10, 132, 255)
 AMBER = (255, 159, 10)
 GREEN = (48, 209, 88)
+RED = (255, 69, 58)
 OFF = (72, 74, 80)
 TRACK = (28, 33, 42)
 
@@ -157,10 +159,28 @@ def main():
     d.line([(SEP_X, SEP_Y1), (SEP_X, H - 1)], fill=(255, 255, 255, 22))
     img = Image.alpha_composite(img, layer)
 
-    # 区域 1：网络
-    draw_text_center(img, "S16", 180, 27, "NETWORK", TEXT2, 3)
-    draw_text_center(img, "S30", 180, 63, "OFFLINE", (120, 126, 136), 0)
-    draw_text_center(img, "M16", 180, 94, ip, TEXT3 if ip.startswith("--") else BLUE, 1)
+    # 区域 1：「日期 时间」一行 → 状态灯 + IP
+    date = os.environ.get("DATE", "2026-12-04")
+    time = os.environ.get("TIME", "14:20:34")
+    online = os.environ.get("ONLINE", "1") == "1"
+    brand = os.environ.get("BRAND", "MiniMax")
+
+    DATE_Y, TRACKING, DATE_GAP = 62, 1, 8
+    date_w = text_width("S16", date, TRACKING)
+    time_w = text_width("S24", time, 0)
+    dx = 180 - (date_w + DATE_GAP + time_w) // 2
+    draw_text(img, "S16", dx, DATE_Y, date, TEXT2, TRACKING)
+    draw_text(img, "S24", dx + date_w + DATE_GAP, DATE_Y, time, TEXT, 0)
+
+    DOT_R, DOT_GAP, DOT_DROP = 5, 10, 6
+    ip_w = text_width("M16", ip, 1)
+    x0 = 180 - (DOT_R * 2 + DOT_GAP + ip_w) // 2
+    dot_cx, dot_cy = x0 + DOT_R, 94 - DOT_DROP
+    if online:
+        img = glow(img, dot_cx, dot_cy, 13, GREEN, 90)
+    ImageDraw.Draw(img).ellipse([dot_cx - DOT_R, dot_cy - DOT_R, dot_cx + DOT_R, dot_cy + DOT_R],
+                                fill=GREEN if online else RED)
+    draw_text(img, "M16", x0 + DOT_R * 2 + DOT_GAP, 94, ip, TEXT3 if ip.startswith("--") else BLUE, 1)
 
     # 区域 2：logo
     img = glow(img, 90, 166, 108, BLUE, 30)
@@ -172,7 +192,7 @@ def main():
     disc.putalpha(Image.eval(disc.getchannel("A"), lambda a: a))
     img.alpha_composite(disc, (90 - 54, 166 - 54))
     img = ring(img, 90, 166, 57, BLUE, 120, 1.6)
-    draw_text_center(img, "S16", 90, 249, "XIAOZHI", TEXT2, 3)
+    draw_text_center(img, "S16", 90, 249, brand, TEXT2, 3)
 
     # 区域 3：温度
     img = glow(img, 270, 152, 92, AMBER, 26)

@@ -3,10 +3,11 @@
  * @brief UI 点阵字体：按字号单独渲染的位图（由 tools/gen_font.py 生成）。
  *
  * 字号：
- * - S16：标签、状态文字（等宽 16px 单元格）
- * - S30：状态大字（30px）
- * - S48：温度大数字（48px）
- * - M16：IP 地址（Noto Sans Mono，等宽）
+ * - S16：无衬线 16px：标签、小字（16px）
+ * - S24：无衬线 24px：日期时间（24px）
+ * - S30：无衬线 30px：状态大字（30px）
+ * - S48：无衬线 48px：温度大数字（48px）
+ * - M16：等宽 16px：IP 地址（16px）
  *
  * 每种字号都是单独渲染的位图，**不做整数倍放大** —— 放大字形会发虚。
  */
@@ -27,9 +28,10 @@ extern "C" {
 /** 字体选择。 */
 typedef enum {
     UI_FONT_S16 = 0, /*!< 无衬线 16px：标签、小字 */
-    UI_FONT_S30 = 1, /*!< 无衬线 30px：状态大字 */
-    UI_FONT_S48 = 2, /*!< 无衬线 48px：温度大数字 */
-    UI_FONT_M16 = 3, /*!< 等宽 16px：IP 地址 */
+    UI_FONT_S24 = 1, /*!< 无衬线 24px：日期时间 */
+    UI_FONT_S30 = 2, /*!< 无衬线 30px：状态大字 */
+    UI_FONT_S48 = 3, /*!< 无衬线 48px：温度大数字 */
+    UI_FONT_M16 = 4, /*!< 等宽 16px：IP 地址 */
 } ui_font_id_t;
 
 /**
@@ -47,6 +49,8 @@ typedef struct {
 /** 各字号的基线位置（相对单元格顶部）与单元格高度。 */
 #define UI_FONT_S16_ASCENT 15
 #define UI_FONT_S16_CELL_H 19
+#define UI_FONT_S24_ASCENT 22
+#define UI_FONT_S24_CELL_H 28
 #define UI_FONT_S30_ASCENT 28
 #define UI_FONT_S30_CELL_H 35
 #define UI_FONT_S48_ASCENT 44
@@ -56,6 +60,8 @@ typedef struct {
 
 extern const ui_glyph_t ui_font_s16[UI_FONT_GLYPH_COUNT];
 extern const uint8_t ui_font_s16_bits[];
+extern const ui_glyph_t ui_font_s24[UI_FONT_GLYPH_COUNT];
+extern const uint8_t ui_font_s24_bits[];
 extern const ui_glyph_t ui_font_s30[UI_FONT_GLYPH_COUNT];
 extern const uint8_t ui_font_s30_bits[];
 extern const ui_glyph_t ui_font_s48[UI_FONT_GLYPH_COUNT];

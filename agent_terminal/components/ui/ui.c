@@ -5,7 +5,9 @@
 #include "ui.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "display.h"
 #include "esp_check.h"
@@ -14,6 +16,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "llm.h"
 #include "net.h"
 #include "relay.h"
 #include "sensor.h"
@@ -23,7 +26,7 @@ static const char *TAG = "ui";
 
 /* 轮播节奏 */
 #define UI_TERMINAL_HOLD_MS 12000 /* 终端仪表盘页显示时长 */
-#define UI_TEMP_REFRESH_MS 3000   /* 温度刷新间隔（仪表盘页内） */
+#define UI_TEMP_REFRESH_MS 1000   /* 仪表盘刷新间隔：秒数要连续走，所以是 1 秒 */
 #define UI_XIAOZHI_HOLD_MS 3000   /* 小智全屏页显示时长 */
 
 #define UI_BAND_BYTES ((size_t)DISPLAY_WIDTH * UI_DRAW_BAND_ROWS * sizeof(uint16_t))
@@ -43,6 +46,80 @@ static uint16_t s_band_buf[UI_BAND_BYTES / sizeof(uint16_t)];
 static uint16_t *s_band = s_band_buf;
 
 /**
+ * @brief 从模型名里挑出品牌名。
+ *
+ * 模型名形如「厂商-系列-规格」（MiniMax-M3.1-Flash、deepseek-chat、glm-4-flash），
+ * 取第一段再规范成厂商自己的写法。表里没有的按「首字母大写」兜底。
+ *
+ * @param model 完整模型名
+ * @param out   输出品牌名
+ * @param len   输出缓冲长度
+ */
+static void brand_from_model(const char *model, char *out, size_t len)
+{
+    static const struct {
+        const char *lower; /*!< 小写形式，用来比对 */
+        const char *shown; /*!< 厂商自己的写法 */
+    } known[] = {
+        {"minimax", "MiniMax"}, {"deepseek", "DeepSeek"}, {"glm", "GLM"},
+        {"kimi", "Kimi"},       {"qwen", "Qwen"},          {"doubao", "Doubao"},
+    };
+
+    /* 第一段：到第一个分隔符为止 */
+    size_t n = 0;
+    while (model[n] != '\0' && model[n] != '-' && model[n] != '_' && model[n] != ' ') {
+        n++;
+    }
+    if (n == 0) {
+        snprintf(out, len, "?");
+        return;
+    }
+    if (n >= len) {
+        n = len - 1;
+    }
+
+    char lower[16];
+    for (size_t i = 0; i < n; i++) {
+        lower[i] = (char)((model[i] >= 'A' && model[i] <= 'Z') ? model[i] + 32 : model[i]);
+    }
+    lower[n] = '\0';
+
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        if (strcmp(lower, known[i].lower) == 0) {
+            snprintf(out, len, "%s", known[i].shown);
+            return;
+        }
+    }
+
+    /* 不认识：首字母大写、其余小写 */
+    snprintf(out, len, "%s", lower);
+    out[0] = (char)(out[0] - 32);
+}
+
+/**
+ * @brief 把设备当前时间格式化成日期与时间两行文本。
+ *
+ * 时间来自 net：联网校准时准确，没网时由 RTC 快照接回，掉电后还没联网
+ * 就真的不知道 —— 那时给占位符，不显示 1970 年骗人。
+ */
+static void collect_time(ui_state_t *st)
+{
+    int64_t now = net_time_now();
+    if (now < 0) {
+        snprintf(st->date_text, sizeof(st->date_text), "----/--/--");
+        snprintf(st->time_text, sizeof(st->time_text), "--:--:--");
+        return;
+    }
+
+    time_t t = (time_t)now;
+    struct tm tm;
+    localtime_r(&t, &tm); /* TZ 已在 net_init 里设成 CST-8 */
+    snprintf(st->date_text, sizeof(st->date_text), "%04d-%02d-%02d",
+             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    snprintf(st->time_text, sizeof(st->time_text), "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
+/**
  * @brief 采集一屏要显示的状态。
  */
 static void collect_state(ui_state_t *st)
@@ -57,6 +134,16 @@ static void collect_state(ui_state_t *st)
     st->has_ip = (net_get_access_ip(st->ip, sizeof(st->ip)) == ESP_OK);
     if (!st->has_ip) {
         strcpy(st->ip, "0.0.0.0");
+    }
+
+    collect_time(st);
+
+    char url[128];
+    char model[64];
+    if (llm_get_endpoint(url, sizeof(url), model, sizeof(model)) == ESP_OK && model[0] != '\0') {
+        brand_from_model(model, st->brand, sizeof(st->brand));
+    } else {
+        snprintf(st->brand, sizeof(st->brand), "NO MODEL");
     }
 
     float temp;
@@ -94,14 +181,27 @@ static esp_err_t draw_dashboard(void)
     }
 
     if (err == ESP_OK) {
-        char temp_txt[16];
-        if (st.temp_valid) {
-            snprintf(temp_txt, sizeof(temp_txt), "%.1f", (double)st.temperature);
-        } else {
-            snprintf(temp_txt, sizeof(temp_txt), "--");
+        /* 现在每秒刷一帧，日志不能跟着每秒打 —— 只在显示内容真变了时才说一句。
+           温度缓变、秒数一直在走，都不算「变了」；IP / 继电器 / 品牌才算。 */
+        static char s_last_ip[16];
+        static char s_last_brand[16];
+        static int8_t s_last_relay = -1;
+        int8_t relay = (int8_t)((st.relay_on[0] ? 1 : 0) | (st.relay_on[1] ? 2 : 0));
+        if (relay != s_last_relay || strcmp(s_last_ip, st.ip) != 0 ||
+            strcmp(s_last_brand, st.brand) != 0) {
+            char temp_txt[16];
+            if (st.temp_valid) {
+                snprintf(temp_txt, sizeof(temp_txt), "%.1f", (double)st.temperature);
+            } else {
+                snprintf(temp_txt, sizeof(temp_txt), "--");
+            }
+            ESP_LOGI(TAG, "仪表盘：%s %s，%s℃，继电器 %d/%d，IP %s（%s）",
+                     st.date_text, st.time_text, temp_txt, st.relay_on[0] ? 1 : 0,
+                     st.relay_on[1] ? 1 : 0, st.ip, st.wifi_connected ? "已联网" : "未联网");
+            s_last_relay = relay;
+            snprintf(s_last_ip, sizeof(s_last_ip), "%s", st.ip);
+            snprintf(s_last_brand, sizeof(s_last_brand), "%s", st.brand);
         }
-        ESP_LOGI(TAG, "仪表盘已刷：%s℃，继电器 %d/%d，IP %s",
-                 temp_txt, st.relay_on[0] ? 1 : 0, st.relay_on[1] ? 1 : 0, st.ip);
     }
     return err;
 }
@@ -127,7 +227,7 @@ static void ui_task(void *arg)
     (void)arg;
 
     for (;;) {
-        /* 终端仪表盘页：显示 12 秒，温度在第 3、6、9 秒各刷新一次 */
+        /* 终端仪表盘页：显示 12 秒，每秒刷新一次（秒数要连续走） */
         int64_t start = esp_timer_get_time() / 1000; /* 毫秒 */
         for (;;) {
             draw_dashboard();

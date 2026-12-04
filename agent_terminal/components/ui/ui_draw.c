@@ -50,8 +50,21 @@
 #define C_BLUE RGB565(10, 132, 255)
 #define C_AMBER RGB565(255, 159, 10)
 #define C_GREEN RGB565(48, 209, 88)
+#define C_RED RGB565(255, 69, 58)
 #define C_OFF RGB565(72, 74, 80)
 #define C_TRACK RGB565(28, 33, 42)
+
+/* 区域 1 第一行「日期 时间」：基线 y=62 —— 时间用 S24（ascent 22），字顶在 y=40，
+ * 该行圆内可用 226px，这一行实占 191px；离下面 IP 行（字顶 y=76）留 14px。 */
+#define UI_NET_DATE_Y 62
+#define UI_NET_TRACKING 1
+#define UI_NET_DATE_GAP 8
+
+/* IP 前状态灯的尺寸：半径 5（和继电器状态点一样大），与 IP 间距 10 像素，
+ * 圆心比文字基线高 6 像素 —— 对齐等宽字体大写字母的视觉中线。 */
+#define UI_NET_DOT_R 5
+#define UI_NET_DOT_GAP 10
+#define UI_NET_DOT_DROP 6
 
 /* 当前合成窗口（屏幕坐标，左闭右开）。
  *
@@ -61,6 +74,34 @@
  */
 static int s_band_y0;
 static int s_band_y1 = FB_H;
+
+/* ---------------------------------------------------------------- 面板像素格式 */
+
+/**
+ * @brief RGB565 → 面板实际要的字节序。
+ *
+ * ST77916 的 MADCTL 带了 BGR 位（st77916_init.c 的 0x36 = 0xA8），面板按 BGR
+ * 顺序解释像素；驱动又按 big-endian 发字节 —— 两个一叠，固件按 RGB565 发的
+ * 颜色到屏幕上就错位了。
+ *
+ * 2026-12-04 实测对账：固件发的蓝 (10,132,255)=0x043F 屏幕上显示成绿色，
+ * 发的绿 (48,209,88)=0x368B 显示成玫红 —— 都与「先换成 BGR565、再交换高低字节」
+ * 的换算结果完全吻合（0x043F→0x3F04→(32,224,56)；0x368B→0x8B36→(176,100,136)）。
+ *
+ * 所以绘制层内部一律保持 RGB565 语义，只在进出带缓冲时转换。
+ */
+static inline uint16_t to_panel(uint16_t rgb)
+{
+    uint16_t bgr = (uint16_t)(((rgb & 0x001F) << 11) | (rgb & 0x07E0) | ((rgb >> 11) & 0x001F));
+    return (uint16_t)((bgr << 8) | (bgr >> 8));
+}
+
+/** 面板字节序 → RGB565（to_panel 的逆）。 */
+static inline uint16_t from_panel(uint16_t px)
+{
+    uint16_t bgr = (uint16_t)((px << 8) | (px >> 8));
+    return (uint16_t)(((bgr & 0x001F) << 11) | (bgr & 0x07E0) | ((bgr >> 11) & 0x001F));
+}
 
 /* ---------------------------------------------------------------- 混色 */
 
@@ -92,13 +133,14 @@ static void fb_blend(uint16_t *fb, int x, int y, uint16_t src, uint8_t alpha)
     }
     uint16_t *p = &fb[(y - s_band_y0) * FB_W + x];
     if (alpha >= 255) {
-        *p = src;
+        *p = to_panel(src);
         return;
     }
-    uint8_t nr = mix8((uint8_t)(r5(*p) * 8), (uint8_t)(r5(src) * 8), alpha);
-    uint8_t ng = mix8((uint8_t)(g6(*p) * 4), (uint8_t)(g6(src) * 4), alpha);
-    uint8_t nb = mix8((uint8_t)(b5(*p) * 8), (uint8_t)(b5(src) * 8), alpha);
-    *p = RGB565(nr >> 3, ng >> 2, nb >> 3);
+    uint16_t dst = from_panel(*p);
+    uint8_t nr = mix8((uint8_t)(r5(dst) * 8), (uint8_t)(r5(src) * 8), alpha);
+    uint8_t ng = mix8((uint8_t)(g6(dst) * 4), (uint8_t)(g6(src) * 4), alpha);
+    uint8_t nb = mix8((uint8_t)(b5(dst) * 8), (uint8_t)(b5(src) * 8), alpha);
+    *p = to_panel(RGB565(nr >> 3, ng >> 2, nb >> 3));
 }
 
 /** 两个 RGB565 之间线性插值。 */
@@ -113,7 +155,7 @@ static uint16_t color_mix(uint16_t a, uint16_t b, uint32_t t)
 static inline void fb_put(uint16_t *fb, int x, int y, uint16_t c)
 {
     if (x >= 0 && x < FB_W && y >= s_band_y0 && y < s_band_y1) {
-        fb[(y - s_band_y0) * FB_W + x] = c;
+        fb[(y - s_band_y0) * FB_W + x] = to_panel(c);
     }
 }
 
@@ -231,6 +273,8 @@ static void fb_ring(uint16_t *fb, float cx, float cy, float r, uint16_t color, u
 static const ui_glyph_t *font_glyphs(ui_font_id_t font)
 {
     switch (font) {
+    case UI_FONT_S24:
+        return ui_font_s24;
     case UI_FONT_S30:
         return ui_font_s30;
     case UI_FONT_S48:
@@ -245,6 +289,8 @@ static const ui_glyph_t *font_glyphs(ui_font_id_t font)
 static const uint8_t *font_bits(ui_font_id_t font)
 {
     switch (font) {
+    case UI_FONT_S24:
+        return ui_font_s24_bits;
     case UI_FONT_S30:
         return ui_font_s30_bits;
     case UI_FONT_S48:
@@ -259,6 +305,8 @@ static const uint8_t *font_bits(ui_font_id_t font)
 static int font_ascent(ui_font_id_t font)
 {
     switch (font) {
+    case UI_FONT_S24:
+        return UI_FONT_S24_ASCENT;
     case UI_FONT_S30:
         return UI_FONT_S30_ASCENT;
     case UI_FONT_S48:
@@ -368,32 +416,59 @@ static void fb_blit_disc(uint16_t *fb, int cx, int cy, int r, const uint16_t *sr
                 continue;
             }
             uint16_t *p = &fb[(y - s_band_y0) * FB_W + x];
-            *p = color_mix(src[sy * sw + sx], *p, mix);
+            *p = to_panel(color_mix(src[sy * sw + sx], from_panel(*p), mix));
         }
     }
 }
 
 /* ---------------------------------------------------------------- 分区 */
 
-static void draw_network(uint16_t *fb, const ui_state_t *st)
+/** 实心圆点（状态指示灯用）。 */
+static void fb_dot(uint16_t *fb, int cx, int cy, int r, uint16_t color)
 {
-    fb_text_center(fb, UI_FONT_S16, 180, 27, "NETWORK", C_TEXT2, 3);
-
-    const char *state = st->wifi_connected ? "CONNECTED" : "OFFLINE";
-    uint16_t state_color = st->wifi_connected ? C_TEXT : RGB565(120, 126, 136);
-    fb_text_center(fb, UI_FONT_S30, 180, 63, state, state_color, 0);
-
-    /* IP 是这一区的主角，联网时显示真实地址，未联网时给占位符 */
-    const char *ip = st->has_ip ? st->ip : "--.--.--.--";
-    fb_text_center(fb, UI_FONT_M16, 180, 94, ip, st->has_ip ? C_BLUE : C_TEXT3, 1);
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            if (dx * dx + dy * dy <= r * r) {
+                fb_put(fb, cx + dx, cy + dy, color);
+            }
+        }
+    }
 }
 
-static void draw_logo(uint16_t *fb)
+static void draw_network(uint16_t *fb, const ui_state_t *st)
+{
+    /* 区域 1 两行：「年月日 时分秒」挤成一行 → 状态灯 + IP。
+       同一行里日期用 S16 暗灰、时间用 S24 亮白 —— 字号与颜色一起分主次。 */
+    int date_w = text_width(UI_FONT_S16, st->date_text, UI_NET_TRACKING);
+    int time_w = text_width(UI_FONT_S24, st->time_text, 0);
+    int x0 = 180 - (date_w + UI_NET_DATE_GAP + time_w) / 2;
+    fb_text(fb, UI_FONT_S16, x0, UI_NET_DATE_Y, st->date_text, C_TEXT2, UI_NET_TRACKING);
+    fb_text(fb, UI_FONT_S24, x0 + date_w + UI_NET_DATE_GAP, UI_NET_DATE_Y, st->time_text, C_TEXT, 0);
+
+    /* IP 前面挂一个状态灯：绿 = 连上外网，红 = 没连上。
+       两者合成一组后整体居中，而不是 IP 自己居中。 */
+    const char *ip = st->has_ip ? st->ip : "--.--.--.--";
+    int ip_w = text_width(UI_FONT_M16, ip, 1);
+    int total = UI_NET_DOT_R * 2 + UI_NET_DOT_GAP + ip_w;
+    int x1 = 180 - total / 2;
+
+    int dot_cx = x1 + UI_NET_DOT_R;
+    int dot_cy = 94 - UI_NET_DOT_DROP; /* 圆点对齐大写字母的视觉中线 */
+    if (st->wifi_connected) {
+        fb_glow(fb, dot_cx, dot_cy, 13, C_GREEN, 90);
+    }
+    fb_dot(fb, dot_cx, dot_cy, UI_NET_DOT_R, st->wifi_connected ? C_GREEN : C_RED);
+
+    fb_text(fb, UI_FONT_M16, x1 + UI_NET_DOT_R * 2 + UI_NET_DOT_GAP, 94, ip, st->has_ip ? C_BLUE : C_TEXT3, 1);
+}
+
+static void draw_logo(uint16_t *fb, const ui_state_t *st)
 {
     fb_glow(fb, 90, 166, 108, C_BLUE, 30);
     fb_blit_disc(fb, 90, 166, 54, s_display_img, DISPLAY_IMG_WIDTH, DISPLAY_IMG_HEIGHT, 225);
     fb_ring(fb, 90.0f, 166.0f, 57.0f, C_BLUE, 120, 1.6f);
-    fb_text_center(fb, UI_FONT_S16, 90, 249, "XIAOZHI", C_TEXT2, 3);
+    /* logo 下面显示当前模型的品牌名（MiniMax / DeepSeek / GLM / Kimi …） */
+    fb_text_center(fb, UI_FONT_S16, 90, 249, st->brand, C_TEXT2, 3);
 }
 
 static void draw_temperature(uint16_t *fb, const ui_state_t *st)
@@ -470,9 +545,10 @@ void ui_draw_dashboard_band(uint16_t *fb, const ui_state_t *st, int y0, int rows
     /* 底色：上深下更深的竖向渐变（只填本带） */
     for (int y = s_band_y0; y < s_band_y1; y++) {
         uint16_t c = color_mix(C_BG_TOP, C_BG_BOTTOM, (uint32_t)(y * 255 / (FB_H - 1)));
+        uint16_t panel_c = to_panel(c);
         uint16_t *row = &fb[(y - s_band_y0) * FB_W];
         for (int x = 0; x < FB_W; x++) {
-            row[x] = c;
+            row[x] = panel_c;
         }
     }
 
@@ -494,7 +570,7 @@ void ui_draw_dashboard_band(uint16_t *fb, const ui_state_t *st, int y0, int rows
     }
 
     draw_network(fb, st);
-    draw_logo(fb);
+    draw_logo(fb, st);
     draw_temperature(fb, st);
     draw_relay(fb, 112, 1, st->relay_on[0]);
     draw_relay(fb, 248, 2, st->relay_on[1]);

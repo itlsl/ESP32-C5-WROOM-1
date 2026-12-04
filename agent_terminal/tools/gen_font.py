@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """生成 UI 点阵字体（components/ui/ui_font.c 与 include/ui_font.h）。
 
-两套字：
-- SANS：Liberation Sans（Helvetica 系，做标签/状态文字，干净接近 SF Pro 的观感）
-- MONO：Noto Sans Mono（做 IP 与温度数字，等宽，像仪器读数）
+每种字号单独渲染成 1bit 位图（不做放大，放大会发虚）。
+SANS：Liberation Sans Regular（标签、状态、时间、温度数字）。
+MONO：Noto Sans Mono Regular（IP 地址，等宽，像仪器读数）。
 
 渲染 ASCII 32~126 加 '°'，1bit/像素打包。字形带 x_off/y_off/advance，
 绘制时按整数倍放大，标签还可以额外加字距（tracking）。
@@ -15,18 +15,28 @@ import os
 from PIL import Image, ImageDraw, ImageFont
 
 OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "components", "ui")
-SIZE = 16
 CHARS = [chr(c) for c in range(32, 127)] + ["°"]  # ° 放在索引 95
 
-FONTS = {
-    "sans": "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    "mono": "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-}
+SANS = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+MONO = "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf"
+
+# 加字号只改这张表：名字决定 C 里的符号（ui_font_<名字>），其余自动跟上。
+FONTS = [
+    ("s16", SANS, 16, "无衬线 16px：标签、小字"),
+    ("s24", SANS, 24, "无衬线 24px：日期时间"),
+    ("s30", SANS, 30, "无衬线 30px：状态大字"),
+    ("s48", SANS, 48, "无衬线 48px：温度大数字"),
+    ("m16", MONO, 16, "等宽 16px：IP 地址"),
+]
+
+# 灰度阈值：像素亮度超过它才算字形的一部分。
+# 调它会改变笔画粗细 —— 现有 4 套字体是 110 生成的，改了所有字都会变。
+THRESHOLD = 110
 
 
-def build(path):
+def build(path, size):
     """渲染一套字体，返回 (字形表, 位图, 单元格高, 基线行)。"""
-    font = ImageFont.truetype(path, SIZE)
+    font = ImageFont.truetype(path, size)
     ascent, descent = font.getmetrics()
     cell_h = ascent + descent
 
@@ -52,7 +62,7 @@ def build(path):
                 val = 0
                 for bit in range(8):
                     px = x0 + byte * 8 + bit
-                    if px < x1 and img.getpixel((px, y0 + row)) > 110:
+                    if px < x1 and img.getpixel((px, y0 + row)) > THRESHOLD:
                         val |= 0x80 >> bit
                 bits.append(val)
         glyphs.append((w, h, x0, y0, row_bytes, adv, start))
@@ -68,17 +78,26 @@ def main():
         " * @file ui_font.c",
         " * @brief UI 点阵字体（由 tools/gen_font.py 生成，勿手改）。",
         " *",
-        " * SANS：Liberation Sans Regular（标签/状态）",
-        " * MONO：Noto Sans Mono Regular（IP/温度数字）",
-        " * 字符集 ASCII 32~126 + '°'，1bit/像素打包。",
+        " * 每种字号单独渲染成 1bit 位图（不做放大，放大会发虚）。",
+        " * S16/S24/S30/S48：Liberation Sans Regular；M16：Noto Sans Mono Regular。",
+        " * 字符集 ASCII 32~126 + '°'。",
         " */",
         '#include "ui_font.h"',
         "",
     ]
+
     header = [
         "/**",
         " * @file ui_font.h",
-        " * @brief UI 点阵字体：两套字形表 + 位图（由 tools/gen_font.py 生成）。",
+        " * @brief UI 点阵字体：按字号单独渲染的位图（由 tools/gen_font.py 生成）。",
+        " *",
+        " * 字号：",
+    ]
+    for name, _, size, use in FONTS:
+        header.append(" * - %s：%s（%dpx）" % (name.upper(), use, size))
+    header += [
+        " *",
+        " * 每种字号都是单独渲染的位图，**不做整数倍放大** —— 放大字形会发虚。",
         " */",
         "#pragma once",
         "",
@@ -96,8 +115,10 @@ def main():
         "",
         "/** 字体选择。 */",
         "typedef enum {",
-        "    UI_FONT_SANS = 0, /*!< 无衬线：标签、状态文字 */",
-        "    UI_FONT_MONO = 1, /*!< 等宽：IP、温度数字 */",
+    ]
+    for i, (name, _, _, use) in enumerate(FONTS):
+        header.append("    UI_FONT_%s = %d, /*!< %s */" % (name.upper(), i, use))
+    header += [
         "} ui_font_id_t;",
         "",
         "/**",
@@ -112,22 +133,24 @@ def main():
         "    uint8_t adv;      /*!< 前进宽度（像素） */",
         "} ui_glyph_t;",
         "",
+        "/** 各字号的基线位置（相对单元格顶部）与单元格高度。 */",
     ]
 
-    for name, path in FONTS.items():
-        glyphs, bits, cell_h, baseline = build(path)
+    for name, path, size, _ in FONTS:
+        glyphs, bits, cell_h, baseline = build(path, size)
+        up = name.upper()
+
         header += [
-            "/** %s 字体的单元格高度与基线行。 */" % name.upper(),
-            "#define UI_FONT_%s_CELL_H %d" % (name.upper(), cell_h),
-            "#define UI_FONT_%s_BASELINE %d" % (name.upper(), baseline),
-            "",
+            "#define UI_FONT_%s_ASCENT %d" % (up, baseline),
+            "#define UI_FONT_%s_CELL_H %d" % (up, cell_h),
         ]
+
         c_lines.append("const ui_glyph_t ui_font_%s[UI_FONT_GLYPH_COUNT] = {" % name)
         for i, (w, h, xo, yo, rb, adv, off) in enumerate(glyphs):
             ch = CHARS[i]
             disp = ch if ch != " " else "SP"
             c_lines.append(
-                "    {0x%04X, %2d, %2d, %3d, %3d, %2d}, /* %3d '%s' */"
+                "    {0x%04X, %3d, %3d, %3d, %3d, %3d}, /* %3d '%s' */"
                 % (off, w, h, xo, yo, adv, i, disp)
             )
         c_lines.append("};")
@@ -138,13 +161,14 @@ def main():
             c_lines.append("    " + " ".join("0x%02X," % b for b in chunk))
         c_lines.append("};")
         c_lines.append("")
-        print("%s: %d glyphs, %d bytes bitmap, cell_h=%d baseline=%d" % (name, len(glyphs), len(bits), cell_h, baseline))
+        print("%s: %dpx, %d glyphs, %d bytes bitmap, cell_h=%d baseline=%d"
+              % (name, size, len(glyphs), len(bits), cell_h, baseline))
 
+    header.append("")
+    for name, _, _, _ in FONTS:
+        header.append("extern const ui_glyph_t ui_font_%s[UI_FONT_GLYPH_COUNT];" % name)
+        header.append("extern const uint8_t ui_font_%s_bits[];" % name)
     header += [
-        "extern const ui_glyph_t ui_font_sans[UI_FONT_GLYPH_COUNT];",
-        "extern const uint8_t ui_font_sans_bits[];",
-        "extern const ui_glyph_t ui_font_mono[UI_FONT_GLYPH_COUNT];",
-        "extern const uint8_t ui_font_mono_bits[];",
         "",
         "#ifdef __cplusplus",
         "}",

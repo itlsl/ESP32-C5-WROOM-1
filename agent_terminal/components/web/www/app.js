@@ -461,8 +461,9 @@ function esc(s) {
 /**
  * 任务栏：一个用户需求 = 一张卡片。
  *
- * 卡片的标题是需求名，类型徽章标着「定时 / 条件 / 流程」，
- * 需求里的每个分支（规则）作为卡片里的一行。
+ * 卡片上只放「什么时候做」和「做什么」：类型徽章标着「定时 / 条件 / 流程」，
+ * 需求里的每个分支（规则）作为卡片里的一行，写成「具体时刻 + 动作」。
+ * 不显示用户原话 —— 「一分钟后关闭继电器」这种相对说法看了会犯迷糊。
  */
 function renderTasks(d) {
   const hero = $('taskHeroTitle');
@@ -484,15 +485,21 @@ function renderTasks(d) {
     const badges = kinds.map((ty) =>
       '<span class="task-badge task-badge-' + esc(ty) + '">' + esc(ty) + '</span>').join('');
     const rules = (t.rules || []).map((r) => {
-      const due = r.due ? ' · 下次 ' + esc(r.due) : '';
-      return '<li class="task-rule">' + esc(r.desc) + due + '</li>';
+      /* 定时/流程有具体时刻；条件任务没有时刻，就显示触发条件 */
+      const when = r.due ? r.due : (r.when_text || '');
+      /* 循环任务在时刻前面标一下规律（每天一次 / 每30分钟一次） */
+      const loop = (r.due && r.period_min > 0)
+        ? '<span class="task-loop">' + esc(r.when_text || '') + '</span>'
+        : '';
+      return '<li class="task-rule">' + loop
+        + '<span class="task-when">' + esc(when) + '</span>'
+        + '<span class="task-act">' + esc(r.act_text || r.desc) + '</span></li>';
     }).join('');
     return '<div class="task-item">'
       + '<div class="task-main">'
       + '<div class="task-title">' + badges
-      + '<span class="task-seq">' + (t.seq || 0) + '</span>' + esc(t.title) + '</div>'
+      + '<span class="task-seq">' + (t.seq || 0) + '</span></div>'
       + '<ul class="task-rules">' + rules + '</ul>'
-      + '<div class="task-src">来源：' + esc(t.source) + '</div>'
       + '</div>'
       + '<div class="task-ops">'
       + '<button class="task-btn" data-op="pause" data-id="' + t.id + '" data-paused="'

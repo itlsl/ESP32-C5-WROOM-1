@@ -619,6 +619,26 @@ void task_describe_one(const task_t *t, char *out, size_t len)
     snprintf(out, len, "%s → %s", when, act);
 }
 
+void task_describe_action(const task_t *t, char *out, size_t len)
+{
+    if (out == NULL || len == 0 || t == NULL) {
+        return;
+    }
+    if (t->type == TASK_TYPE_FLOW) {
+        describe_flow(t, out, len);
+        return;
+    }
+    describe_action(&t->action, out, len);
+}
+
+void task_describe_when(const task_t *t, char *out, size_t len)
+{
+    if (out == NULL || len == 0 || t == NULL) {
+        return;
+    }
+    describe_when(t, out, len);
+}
+
 bool task_is_once(const task_t *t)
 {
     if (t == NULL) {

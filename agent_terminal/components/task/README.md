@@ -324,6 +324,8 @@ esp_err_t task_get_at(int index, task_t *out);   /* 一次只搬一条 */
 int      task_list(task_t *out, int max);
 int      task_describe(char *out, size_t len);   /* 给模型看的文字清单（按组） */
 void     task_describe_one(const task_t *t, char *out, size_t len);
+void     task_describe_when(const task_t *t, char *out, size_t len);   /* 只要「什么时候做」 */
+void     task_describe_action(const task_t *t, char *out, size_t len); /* 只要「做什么」 */
 int      task_describe_user(char *out, size_t len);      /* 给用户看的清单（markdown） */
 void     task_describe_user_one(int index, char *out, size_t len); /* 给用户看的单条 */
 bool     task_is_once(const task_t *t);   /* 一次性（做完即走）还是循环 */

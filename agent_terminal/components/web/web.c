@@ -487,7 +487,7 @@ static esp_err_t relay_post(httpd_req_t *req)
 
 /* ---------------------------------------------------------------- 任务 */
 
-/** 把 epoch 秒格式化成「11-27 22:00」（本地时区）。 */
+/** 把 epoch 秒格式化成「2026-11-27 22:00」（本地时区）。 */
 static void format_due(int64_t epoch, char *out, size_t len)
 {
     out[0] = '\0';
@@ -499,7 +499,7 @@ static void format_due(int64_t epoch, char *out, size_t len)
     if (localtime_r(&t, &tmv) == NULL) {
         return;
     }
-    strftime(out, len, "%m-%d %H:%M", &tmv);
+    strftime(out, len, "%Y-%m-%d %H:%M", &tmv);
 }
 
 /**
@@ -533,7 +533,6 @@ static esp_err_t tasks_get(httpd_req_t *req)
         /* seq = 任务栏里的序号（第几号），给人看的；id 是内部组号 */
         cJSON_AddNumberToObject(item, "seq", g + 1);
         cJSON_AddStringToObject(item, "title", grp.title);
-        cJSON_AddStringToObject(item, "source", grp.source);
 
         /* 类型徽章：组里出现过哪几种类型 */
         cJSON *types = cJSON_AddArrayToObject(item, "types");
@@ -590,6 +589,14 @@ static esp_err_t tasks_get(httpd_req_t *req)
             char one[176]; /* 流程的步骤摘要比较长，别截断了 */
             task_describe_one(&t, one, sizeof(one));
             cJSON_AddStringToObject(rule, "desc", one);
+
+            /* 「什么时候做」和「做什么」分开给，前端好排成「时刻 + 动作」 */
+            char when_text[64];
+            char act_text[176];
+            task_describe_when(&t, when_text, sizeof(when_text));
+            task_describe_action(&t, act_text, sizeof(act_text));
+            cJSON_AddStringToObject(rule, "when_text", when_text);
+            cJSON_AddStringToObject(rule, "act_text", act_text);
 
             cJSON_AddItemToArray(rules, rule);
         }

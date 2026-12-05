@@ -896,19 +896,24 @@ select:focus-visible {
   line-height: 1.5;
 }
 
+/* 循环任务的规律小标（每天一次 / 每30分钟一次） */
+.task-loop {
+  margin-right: 6px;
+  font-size: 12px;
+  color: var(--stone);
+}
+
+/* 具体时刻：等宽，扫一眼能对齐 */
+.task-when {
+  margin-right: 8px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
 .task-meta { margin-top: 4px; font-size: 13px; color: var(--slate); }
 
 .task-sub { margin-top: 2px; font-size: 12px; color: var(--stone); }
-
-/* 来源那行可能很长，挤成一行加省略号 */
-.task-src {
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--stone);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 .task-ops {
   display: flex;

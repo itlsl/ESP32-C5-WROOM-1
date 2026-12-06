@@ -56,7 +56,7 @@ class El {
 
 /* id → 元素 */
 const ids = {};
-const VIEWS = ['live', 'session', 'task', 'settings', 'wifi', 'llm'];
+const VIEWS = ['live', 'session', 'task', 'settings', 'wifi', 'llm', 'password'];
 const TABS = ['live', 'session', 'task'];
 
 const viewEls = {};
@@ -93,7 +93,9 @@ const segEls = {};
 ['pageTitle', 'backBtn', 'settingsBtn', 'llmTestBtn', 'tabbar', 'netWifi', 'tempValue',
  'heroState', 'settingsSsid', 'blSlider', 'blValue', 'modelLed',
  'tempChart', 'tempMin', 'tempMax', 'wifiMsg', 'scanBtn', 'scanState', 'apList',
- 'toWifiBtn', 'toLlmBtn', 'taskList', 'taskHeroTitle'].forEach((id) => {
+ 'toWifiBtn', 'toLlmBtn', 'toPasswordBtn', 'logoutBtn', 'settingsPwd',
+ 'pw1', 'pw2', 'pw1Toggle', 'pw2Toggle', 'pwSave', 'pwMsg',
+ 'taskList', 'taskHeroTitle'].forEach((id) => {
   ids[id] = new El('div');
 });
 ids.blSlider.max = '30';
@@ -129,7 +131,12 @@ let llmOk = true;
 let taskTitle = '每天22点关灯';
 /* 最近一次写请求，测试用来验「点删除真的发了请求」 */
 let lastPost = null;
+/* 置 true 时所有请求都回 401 —— 用来验「会话失效自动跳登录页」 */
+let force401 = false;
 function fetchStub(url, opts) {
+  if (force401) {
+    return Promise.resolve({ ok: false, status: 401, json: () => Promise.resolve({}) });
+  }
   if (opts && opts.method === 'POST') {
     lastPost = url + ' ' + (opts.body || '');
     return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) });
@@ -186,10 +193,11 @@ const src = fs.readFileSync(process.argv[2], 'utf8');
 let refreshTick = null;
 const sandbox = {
   document,
-  window: { addEventListener() {} },
   location,
   history,
   fetch: fetchStub,
+  /* app.js 里有 window.addEventListener('hashchange', …) */
+  addEventListener() {},
   /* 把定时刷新回调收下来，测试里可以手动触发一次 */
   setInterval: (fn) => { refreshTick = fn; return 0; },
   clearInterval: () => {},
@@ -199,6 +207,10 @@ const sandbox = {
   NetScan: { closeForm() {} },
 };
 sandbox.globalThis = sandbox;
+/* window 就是全局对象本身 —— 浏览器里两者是同一个。
+   app.js 用 window.fetch 包了一层（401 跳登录页），桩里必须也一样，
+   否则包了也没人走。 */
+sandbox.window = sandbox;
 vm.createContext(sandbox);
 vm.runInContext(src, sandbox, { filename: 'app.js' });
 
@@ -329,6 +341,24 @@ CHECK(currentView() === 'task', '切过 Tab 再进设置，返回应回任务页
   await new Promise((r) => setTimeout(r, 10));
   CHECK(lastPost && lastPost.indexOf('/api/task/delete') === 0,
         '点删除要调 /api/task/delete，实际「' + lastPost + '」');
+
+  console.log('登录门禁：');
+  /* 会话失效（接口回 401）要自动跳登录页 —— 设备重启或改了密码之后就是这样 */
+  location.href = '';
+  force401 = true;
+  await refreshTick();
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(location.href === '/login', '接口回 401 应跳登录页，实际「' + location.href + '」');
+  force401 = false;
+  location.href = '';
+
+  console.log('管理密码页：');
+  ids.settingsBtn.click();
+  CHECK(currentView() === 'settings', '进设置页，当前是 ' + currentView());
+  ids.toPasswordBtn.click();
+  CHECK(currentView() === 'password', '进管理密码页，当前是 ' + currentView());
+  ids.backBtn.click();
+  CHECK(currentView() === 'settings', '管理密码返回应回设置页，实际是 ' + currentView());
 
   console.log(failures === 0 ? '\n全部通过' : '\n失败 ' + failures + ' 项');
   process.exit(failures === 0 ? 0 : 1);

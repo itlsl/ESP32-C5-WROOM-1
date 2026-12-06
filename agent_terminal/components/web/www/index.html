@@ -140,6 +140,48 @@
         <span class="nav-value" id="settingsModel">--</span>
         <svg class="ico arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
       </button>
+      <button class="nav-item" id="toPasswordBtn">
+        <span class="nav-label">管理密码</span>
+        <span class="nav-value" id="settingsPwd">--</span>
+        <svg class="ico arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
+      </button>
+    </div>
+
+    <div class="card">
+      <button class="btn btn-secondary" id="logoutBtn" type="button">退出登录</button>
+    </div>
+  </section>
+
+  <!-- 修改管理密码 -->
+  <section class="view" data-view="password" hidden>
+    <div class="card">
+      <div class="card-title">修改管理密码</div>
+
+      <div class="field">
+        <label class="field-label" for="pw1">
+          <span class="field-num">1</span>新密码<span class="field-tag">至少 4 位</span>
+        </label>
+        <div class="pw-wrap">
+          <input type="password" id="pw1" placeholder="新密码" autocomplete="new-password">
+          <button class="pw-toggle" type="button" id="pw1Toggle">显示</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="pw2">
+          <span class="field-num">2</span>确认新密码
+        </label>
+        <div class="pw-wrap">
+          <input type="password" id="pw2" placeholder="再输一遍" autocomplete="new-password">
+          <button class="pw-toggle" type="button" id="pw2Toggle">显示</button>
+        </div>
+      </div>
+
+      <div class="key-actions">
+        <button class="btn btn-primary" id="pwSave" type="button">保存新密码</button>
+      </div>
+      <div class="tip" id="pwMsg"></div>
+      <p class="note">用户名固定是 admin，改不了。改完所有设备都要重新登录，请记牢新密码。</p>
     </div>
   </section>
 

@@ -27,6 +27,7 @@
 #include "sdkconfig.h"
 #include "sensor.h"
 #include "taskmgr.h"
+#include "web_auth.h"
 
 static const char *TAG = "web";
 
@@ -53,6 +54,8 @@ extern const char chat_js_start[] asm("_binary_chat_js_start");
 extern const char chat_js_end[] asm("_binary_chat_js_end");
 extern const char chat_css_start[] asm("_binary_chat_css_start");
 extern const char chat_css_end[] asm("_binary_chat_css_end");
+extern const char login_html_start[] asm("_binary_login_html_start");
+extern const char login_html_end[] asm("_binary_login_html_end");
 
 /* ---------------------------------------------------------------- 工具 */
 
@@ -120,6 +123,89 @@ static int read_body(httpd_req_t *req, char *buf, size_t cap)
     return got;
 }
 
+/* ---------------------------------------------------------------- 登录门禁 */
+
+/**
+ * 这个路径是不是免登录。
+ *
+ * 免登录的只有三类：
+ *   - 登录相关的自己（/login、/logout、/api/auth）—— 否则未登录访问首页会自己跳自己
+ *   - 配网页（/provision*、/netscan.js、/api/scan、/wifi）—— 设备没连外网时
+ *     用户就是来配网的，这时候拦他登录没有意义（初始口令是公开的）
+ *   - 控制台的静态资源（/app.css 等）—— 只是样式脚本，不含任何设备信息
+ *
+ * 其余（控制台首页、继电器、任务、聊天、模型 Key、WiFi 密码回显）都要登录。
+ */
+static bool path_is_public(const char *uri)
+{
+    static const char *const public_paths[] = {
+        "/login",
+        "/logout",
+        "/api/auth",
+        /* 配网页 */
+        "/provision",
+        "/provision.css",
+        "/provision.js",
+        "/netscan.js",
+        "/api/scan",
+        "/wifi",
+        /* 控制台的静态资源 */
+        "/app.css",
+        "/app.js",
+        "/chat.css",
+        "/chat.js",
+    };
+
+    for (size_t i = 0; i < sizeof(public_paths) / sizeof(public_paths[0]); i++) {
+        if (strcmp(uri, public_paths[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 门禁：未登录就拦下来。
+ *
+ * 页面跳登录页，接口回 401（前端据此跳登录页）。
+ *
+ * @return true 表示已登录，可以继续处理
+ */
+static bool require_login(httpd_req_t *req)
+{
+    if (path_is_public(req->uri)) {
+        return true;
+    }
+    if (web_auth_check(req)) {
+        return true;
+    }
+
+    if (strncmp(req->uri, "/api/", 5) == 0) {
+        httpd_resp_set_status(req, "401 Unauthorized");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"unauthorized\",\"msg\":\"请先登录\"}");
+    } else {
+        httpd_resp_set_status(req, "302 Found");
+        httpd_resp_set_hdr(req, "Location", "/login");
+        httpd_resp_send(req, NULL, 0);
+    }
+    return false;
+}
+
+/**
+ * 给需要登录的 handler 套一层门禁。
+ *
+ * 门禁在 handler 之前跑：未登录就直接回 302 / 401，不进业务逻辑。
+ */
+#define AUTHED(fn)                                    \
+    static esp_err_t fn##_authed(httpd_req_t *req)    \
+    {                                                 \
+        if (!require_login(req)) {                    \
+            return ESP_OK;                            \
+        }                                             \
+        return fn(req);                               \
+    }
+
 /* ---------------------------------------------------------------- 路由 */
 
 /** 发静态资源：禁止缓存，改了样式刷新即可见。 */
@@ -136,6 +222,10 @@ static esp_err_t root_get(httpd_req_t *req)
     if (!net_sta_connected()) {
         return send_asset(req, provision_html_start, provision_html_end - provision_html_start,
                           "text/html; charset=utf-8");
+    }
+    /* 已连外网：首页是控制台，要登录 */
+    if (!require_login(req)) {
+        return ESP_OK;
     }
     return send_asset(req, index_html_start, index_html_end - index_html_start,
                       "text/html; charset=utf-8");
@@ -181,6 +271,12 @@ static esp_err_t js_get(httpd_req_t *req)
 
 static esp_err_t status_get(httpd_req_t *req)
 {
+    /* 设备没连外网时，配网页要靠这个接口看有没有连上 —— 那会儿还没登录，放行。
+       连上外网之后状态属于控制台的内容，要登录。 */
+    if (net_sta_connected() && !require_login(req)) {
+        return ESP_OK;
+    }
+
     char ip[16] = "";
     char ssid[33] = "";
     int rssi = 0;
@@ -957,13 +1053,125 @@ static esp_err_t llm_key_clear_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
+/* ---------------------------------------------------------------- 登录 */
+
+/** GET /login —— 登录页。 */
+static esp_err_t login_page_get(httpd_req_t *req)
+{
+    return send_asset(req, login_html_start, login_html_end - login_html_start,
+                      "text/html; charset=utf-8");
+}
+
+/**
+ * POST /login —— 校验用户名与口令。
+ *
+ * 成功时 web_auth_login() 已经把会话 Cookie 写进了响应头。
+ */
+static esp_err_t login_post(httpd_req_t *req)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"msg\":\"请求无效\"}");
+    }
+
+    char user[32] = "";
+    char pass[64] = "";
+    form_get(body, "u", user, sizeof(user));
+    form_get(body, "p", pass, sizeof(pass));
+
+    bool ok = web_auth_login(req, user, pass);
+
+    char json[96];
+    snprintf(json, sizeof(json), "{\"ok\":%s,\"msg\":\"%s\"}",
+             ok ? "true" : "false",
+             ok ? "" : "用户名或密码不对");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
+/** GET /logout —— 退出登录，跳回登录页。 */
+static esp_err_t logout_get(httpd_req_t *req)
+{
+    web_auth_logout(req);
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "/login");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+/**
+ * GET /api/auth —— 鉴权状态查询。
+ *
+ * 登录前也要能问，所以这个路径不在门禁里。只回两个布尔值，不含任何密钥。
+ */
+static esp_err_t api_auth_get(httpd_req_t *req)
+{
+    char json[80];
+    snprintf(json, sizeof(json), "{\"default_password\":%s,\"logged_in\":%s}",
+             web_auth_password_is_default() ? "true" : "false",
+             web_auth_check(req) ? "true" : "false");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
+/**
+ * POST /api/password —— 修改管理口令。
+ *
+ * 不要旧口令 —— 已登录本身就证明了身份。改完之后全部会话作废（含当前），
+ * 要重新用新口令登录。
+ */
+static esp_err_t api_password_post(httpd_req_t *req)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"msg\":\"请求无效\"}");
+    }
+
+    char new_pass[64] = "";
+    form_get(body, "new1", new_pass, sizeof(new_pass));
+
+    bool ok = web_auth_change_password(new_pass);
+
+    char json[96];
+    snprintf(json, sizeof(json), "{\"ok\":%s,\"msg\":\"%s\"}",
+             ok ? "true" : "false",
+             ok ? "" : "新密码太短（至少 4 位）");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
+/* 门禁包装：这些 handler 都要先过 require_login */
+AUTHED(creds_get)
+AUTHED(wifi_disconnect_post)
+AUTHED(backlight_post)
+AUTHED(relay_post)
+AUTHED(tasks_get)
+AUTHED(task_delete_post)
+AUTHED(task_pause_post)
+AUTHED(chat_post)
+AUTHED(chat_poll_get)
+AUTHED(llm_key_get)
+AUTHED(llm_key_post)
+AUTHED(llm_key_clear_post)
+AUTHED(llm_test_post)
+AUTHED(llm_test_get)
+
 /** 未注册路径统一 302 回首页，配上网关探测就会自动弹出配网页。 */
 static esp_err_t captive_redirect(httpd_req_t *req)
 {
-    /* 固定用热点 IP：请求的 Host 是手机的联网探测域名（gstatic 之类），
-       拿它拼 Location 会把用户送到外网去。 */
+    /* 没登录就先去登录页（已连外网时控制台是要登录的）；
+       没连外网时依旧去配网页 —— 用户连上热点就是来配网的。 */
     char location[96];
-    snprintf(location, sizeof(location), "http://%s/provision", CONFIG_AGENT_AP_IP);
+    if (net_sta_connected() && !web_auth_check(req)) {
+        snprintf(location, sizeof(location), "/login");
+    } else {
+        /* 固定用热点 IP：请求的 Host 是手机的联网探测域名（gstatic 之类），
+           拿它拼 Location 会把用户送到外网去。 */
+        snprintf(location, sizeof(location), "http://%s/provision", CONFIG_AGENT_AP_IP);
+    }
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", location);
     return httpd_resp_send(req, NULL, 0);
@@ -973,29 +1181,34 @@ static const httpd_uri_t s_routes[] = {
     {.uri = "/", .method = HTTP_GET, .handler = root_get},
     {.uri = "/app.css", .method = HTTP_GET, .handler = css_get},
     {.uri = "/app.js", .method = HTTP_GET, .handler = js_get},
+    {.uri = "/login", .method = HTTP_GET, .handler = login_page_get},
+    {.uri = "/login", .method = HTTP_POST, .handler = login_post},
+    {.uri = "/logout", .method = HTTP_GET, .handler = logout_get},
     {.uri = "/provision", .method = HTTP_GET, .handler = provision_get},
     {.uri = "/provision.css", .method = HTTP_GET, .handler = provision_css_get},
     {.uri = "/provision.js", .method = HTTP_GET, .handler = provision_js_get},
     {.uri = "/netscan.js", .method = HTTP_GET, .handler = netscan_js_get},
     {.uri = "/chat.js", .method = HTTP_GET, .handler = chat_js_get},
     {.uri = "/chat.css", .method = HTTP_GET, .handler = chat_css_get},
+    {.uri = "/api/auth", .method = HTTP_GET, .handler = api_auth_get},
+    {.uri = "/api/password", .method = HTTP_POST, .handler = api_password_post},
     {.uri = "/api/scan", .method = HTTP_GET, .handler = scan_get},
-    {.uri = "/api/creds", .method = HTTP_GET, .handler = creds_get},
+    {.uri = "/api/creds", .method = HTTP_GET, .handler = creds_get_authed},
     {.uri = "/api/status", .method = HTTP_GET, .handler = status_get},
-    {.uri = "/api/chat", .method = HTTP_POST, .handler = chat_post},
-    {.uri = "/api/chat/poll", .method = HTTP_GET, .handler = chat_poll_get},
-    {.uri = "/api/llm/key", .method = HTTP_GET, .handler = llm_key_get},
-    {.uri = "/api/llm/key", .method = HTTP_POST, .handler = llm_key_post},
-    {.uri = "/api/llm/key/clear", .method = HTTP_POST, .handler = llm_key_clear_post},
-    {.uri = "/api/llm/test", .method = HTTP_POST, .handler = llm_test_post},
-    {.uri = "/api/llm/test", .method = HTTP_GET, .handler = llm_test_get},
+    {.uri = "/api/chat", .method = HTTP_POST, .handler = chat_post_authed},
+    {.uri = "/api/chat/poll", .method = HTTP_GET, .handler = chat_poll_get_authed},
+    {.uri = "/api/llm/key", .method = HTTP_GET, .handler = llm_key_get_authed},
+    {.uri = "/api/llm/key", .method = HTTP_POST, .handler = llm_key_post_authed},
+    {.uri = "/api/llm/key/clear", .method = HTTP_POST, .handler = llm_key_clear_post_authed},
+    {.uri = "/api/llm/test", .method = HTTP_POST, .handler = llm_test_post_authed},
+    {.uri = "/api/llm/test", .method = HTTP_GET, .handler = llm_test_get_authed},
     {.uri = "/wifi", .method = HTTP_POST, .handler = wifi_post},
-    {.uri = "/wifi/disconnect", .method = HTTP_POST, .handler = wifi_disconnect_post},
-    {.uri = "/api/relay", .method = HTTP_POST, .handler = relay_post},
-    {.uri = "/api/backlight", .method = HTTP_POST, .handler = backlight_post},
-    {.uri = "/api/tasks", .method = HTTP_GET, .handler = tasks_get},
-    {.uri = "/api/task/delete", .method = HTTP_POST, .handler = task_delete_post},
-    {.uri = "/api/task/pause", .method = HTTP_POST, .handler = task_pause_post},
+    {.uri = "/wifi/disconnect", .method = HTTP_POST, .handler = wifi_disconnect_post_authed},
+    {.uri = "/api/relay", .method = HTTP_POST, .handler = relay_post_authed},
+    {.uri = "/api/backlight", .method = HTTP_POST, .handler = backlight_post_authed},
+    {.uri = "/api/tasks", .method = HTTP_GET, .handler = tasks_get_authed},
+    {.uri = "/api/task/delete", .method = HTTP_POST, .handler = task_delete_post_authed},
+    {.uri = "/api/task/pause", .method = HTTP_POST, .handler = task_pause_post_authed},
     {.uri = "/*", .method = HTTP_GET, .handler = captive_redirect},
     {.uri = "/*", .method = HTTP_HEAD, .handler = captive_redirect},
 };
@@ -1005,6 +1218,9 @@ esp_err_t web_start(void)
     if (s_server != NULL) {
         return ESP_OK;
     }
+
+    /* 口令与会话要在有请求之前就绪 */
+    web_auth_init();
 
     /* 轮询用的锁：保护静态的回复快照（多个连接可能同时轮询） */
     if (s_poll_lock == NULL) {
@@ -1016,9 +1232,9 @@ esp_err_t web_start(void)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    /* 路由条数已经 19 条（静态资源 + API + 强制门户），给到 32 留余量。
+    /* 路由条数已经 30 条（静态资源 + API + 登录 + 强制门户），给到 48 留余量。
        少了会在注册最后一条时报 ESP_ERR_HTTPD_HANDLERS_FULL，web 根本起不来。 */
-    config.max_uri_handlers = 32;
+    config.max_uri_handlers = 48;
     config.stack_size = 6144;
     config.max_open_sockets = 4;
     config.lru_purge_enable = true;

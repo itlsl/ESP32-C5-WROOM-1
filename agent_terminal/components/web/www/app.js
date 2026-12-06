@@ -2,6 +2,18 @@
 
 const $ = (id) => document.getElementById(id);
 
+/* 会话失效（接口回 401）就跳登录页 —— 设备重启或改了密码之后会话就没了。
+   在这里包一层 fetch，后面所有请求（包括 chat.js 里的）都自动带上这个判断，
+   不用每处都写 if (r.status === 401)。 */
+const rawFetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+  const res = await rawFetch(...args);
+  if (res.status === 401) {
+    location.href = '/login';
+  }
+  return res;
+};
+
 /* 进设置之前所在的顶层页（live / session / task），设置页的返回箭头用它。 */
 let settingsFrom = 'live';
 
@@ -14,6 +26,7 @@ const VIEWS = {
   settings: { title: '设置', back: () => settingsFrom },
   wifi: { title: '网络配置', back: 'settings' },
   llm: { title: '模型配置', back: 'settings' },
+  password: { title: '管理密码', back: 'settings' },
 };
 
 /* 温度曲线的采样窗口：页面每 2 秒刷新一次，60 个点就是最近两分钟 */
@@ -67,6 +80,9 @@ function applyView(name) {
   }
   if (name === 'task') {
     refreshTasks();
+  }
+  if (name === 'settings') {
+    refreshAuthState();
   }
 }
 
@@ -410,6 +426,20 @@ $('settingsBtn').addEventListener('click', () => {
 $('backBtn').addEventListener('click', back);
 $('toWifiBtn').addEventListener('click', () => go('wifi'));
 $('toLlmBtn').addEventListener('click', () => go('llm'));
+$('toPasswordBtn').addEventListener('click', () => go('password'));
+$('logoutBtn').addEventListener('click', () => { location.href = '/logout'; });
+
+/* 密码框的显示 / 隐藏 */
+[['pw1', 'pw1Toggle'], ['pw2', 'pw2Toggle']].forEach(([inputId, btnId]) => {
+  $(btnId).addEventListener('click', () => {
+    const input = $(inputId);
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    $(btnId).textContent = show ? '隐藏' : '显示';
+  });
+});
+
+$('pwSave').addEventListener('click', savePassword);
 
 document.querySelectorAll('.seg').forEach((seg) => {
   seg.querySelectorAll('.seg-btn').forEach((btn) => {
@@ -549,3 +579,70 @@ $('taskList').addEventListener('click', async (e) => {
   btn.disabled = false;
   refreshTasks();
 });
+
+/* ------------------------------------------------------------ 登录与密码 */
+
+/**
+ * 设置页「管理密码」那一行：显示还在用初始密码，还是已经改过。
+ *
+ * 初始密码是公开的（123456 谁都猜得到），所以这一行要让人一眼看出该改了。
+ */
+async function refreshAuthState() {
+  try {
+    const r = await fetch('/api/auth', { cache: 'no-store' });
+    const d = await r.json();
+    $('settingsPwd').textContent = d.default_password ? '初始密码' : '已修改';
+  } catch (e) {
+    $('settingsPwd').textContent = '--';
+  }
+}
+
+/**
+ * 保存新密码。
+ *
+ * 后端改完会作废全部会话，所以成功后要跳回登录页重新用新口令登录。
+ */
+async function savePassword() {
+  const msg = $('pwMsg');
+  const btn = $('pwSave');
+  const p1 = $('pw1').value;
+  const p2 = $('pw2').value;
+
+  msg.className = 'tip';
+  msg.textContent = '';
+  if (p1.length < 4) {
+    msg.textContent = '新密码至少 4 位';
+    msg.className = 'tip bad';
+    return;
+  }
+  if (p1 !== p2) {
+    msg.textContent = '两次输入的新密码不一致';
+    msg.className = 'tip bad';
+    return;
+  }
+
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'new1=' + encodeURIComponent(p1),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      btn.disabled = false;
+      msg.textContent = d.msg || '修改失败';
+      msg.className = 'tip bad';
+      return;
+    }
+    msg.textContent = '已修改，请用新密码重新登录';
+    msg.className = 'tip ok';
+    $('pw1').value = '';
+    $('pw2').value = '';
+    setTimeout(() => { location.href = '/login'; }, 1200);
+  } catch (e) {
+    btn.disabled = false;
+    msg.textContent = '请求失败，请重试';
+    msg.className = 'tip bad';
+  }
+}

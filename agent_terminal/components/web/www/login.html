@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff">
+  <title>登录 - 智能体终端</title>
+  <meta name="description" content="登录智能体终端的本地控制台：控制继电器、查看会话与任务、配置 WiFi 与模型。">
+  <link rel="stylesheet" href="/app.css?v=14">
+  <style>
+    /* 登录页只有一页一块卡，版式自己定；配色一律走 app.css 的令牌 */
+    .login-wrap {
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+
+    .login-box {
+      width: 100%;
+      max-width: 400px;
+    }
+
+    .login-title {
+      font-size: 32px;
+      font-weight: 600;
+      line-height: 1.15;
+      letter-spacing: -.02em;
+      margin: 0 0 6px;
+    }
+
+    .login-sub {
+      font-size: 15px;
+      color: var(--muted);
+      margin: 0 0 24px;
+    }
+
+    .login-warn {
+      padding: 12px 14px;
+      margin-bottom: 20px;
+      border: 1px solid var(--hairline);
+      border-radius: var(--r-md);
+      background: var(--surface);
+      font-size: 13px;
+      color: var(--danger);
+    }
+
+    .login-label {
+      display: block;
+      margin-bottom: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--slate);
+    }
+
+    .login-foot {
+      margin: 16px 0 0;
+      font-size: 13px;
+      line-height: 1.6;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+
+<div class="login-wrap">
+  <div class="login-box">
+    <h1 class="login-title">智能体终端</h1>
+    <p class="login-sub">请登录后控制继电器、查看会话与任务</p>
+
+    <div class="login-warn" id="warn" hidden>
+      当前仍在使用出厂初始密码 123456，谁都猜得到，请登录后立刻改掉。
+    </div>
+
+    <label class="login-label" for="u">用户名</label>
+    <input type="text" id="u" value="admin" readonly autocomplete="username">
+
+    <label class="login-label" for="p">密码</label>
+    <div class="pw-wrap">
+      <input type="password" id="p" placeholder="请输入管理密码" autocomplete="current-password">
+      <button class="pw-toggle" type="button" id="pwToggle">显示</button>
+    </div>
+
+    <button class="btn btn-primary" id="sb" type="button">登录</button>
+    <div class="tip" id="msg"></div>
+
+    <p class="login-foot">
+      用户名是 admin，初始密码是 123456。<br>
+      登录后请到「设置 → 管理密码」改成自己的密码。
+    </p>
+  </div>
+</div>
+
+<script>
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+
+/** 密码框的显示 / 隐藏。 */
+$('pwToggle').addEventListener('click', () => {
+  const input = $('p');
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  $('pwToggle').textContent = show ? '隐藏' : '显示';
+});
+
+async function login() {
+  const btn = $('sb');
+  const msg = $('msg');
+  btn.disabled = true;
+  msg.className = 'tip';
+  msg.textContent = '';
+
+  try {
+    const r = await fetch('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'u=' + encodeURIComponent($('u').value) + '&p=' + encodeURIComponent($('p').value),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      location.href = '/';
+      return;
+    }
+    btn.disabled = false;
+    msg.textContent = d.msg || '登录失败';
+    msg.className = 'tip bad';
+  } catch (e) {
+    btn.disabled = false;
+    msg.textContent = '请求失败，请重试';
+    msg.className = 'tip bad';
+  }
+}
+
+$('sb').addEventListener('click', login);
+$('p').addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') {
+    login();
+  }
+});
+
+/* 已经登录就别再看登录页了；同时问一句「是不是还在用初始密码」。 */
+fetch('/api/auth', { cache: 'no-store' })
+  .then((r) => r.json())
+  .then((d) => {
+    if (d.logged_in) {
+      location.href = '/';
+      return;
+    }
+    if (d.default_password) {
+      $('warn').hidden = false;
+    }
+  })
+  .catch(() => {});
+</script>
+</body>
+</html>

@@ -359,6 +359,8 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              "重复定时和条件任务一直留着。\n"
              "有先后顺序的一串动作用 create_flow（一步接一步，每步带 wait 秒数）。\n"
              "删任务用 delete_task，id 就是下面任务栏清单里的序号。\n"
+             "暂停/恢复用 set_task_paused，id 同样是序号，"
+             "paused=true 暂停、false 恢复（暂停的是整条需求，含它下面所有分支）。\n"
              "用户说「把任务都删了」「全部清空」时用 clear_tasks 一次清空，"
              "别一条条删 —— 一次对话只能发 4 个工具调用，逐条删会删漏。\n"
              "</task_rules>\n\n"
@@ -370,6 +372,8 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              "用户问某一条具体怎么做的：**照抄那一条**（流程任务就照抄它的每一步），"
              "同样别自己重新组织。\n"
              "用户要删某条时，按序号直接调 delete_task。\n"
+             "用户要暂停或恢复某条时，按序号调 set_task_paused"
+             "（paused=true 暂停、false 恢复）。\n"
              "用户要改某条时，按序号调 modify_task，**只给要改的那部分**"
              "（比如「改成 8 点」就只给 daily，别把整条任务重抄一遍）；"
              "改完这条还是第几号，不会挪位置。\n"
@@ -619,6 +623,42 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
             snprintf(out, len, "已把第 %u 号任务改成「%s」", (unsigned)ck->task_id, title);
         } else {
             snprintf(out, len, "第 %u 号任务已改好", (unsigned)ck->task_id);
+        }
+        break;
+    }
+    case TOOL_SET_TASK_PAUSED: {
+        /* 模型给的是**任务栏里的序号**（第几号）—— 先换成内部组号 */
+        uint32_t gid = 0;
+        esp_err_t err = task_group_id_at((int)ck->task_id, &gid);
+        if (err != ESP_OK) {
+            say_no_such_task(out, len, ck->task_id);
+            break;
+        }
+        /* 把名字取下来写进执行记录 —— 模型照抄这句就行 */
+        char title[TASK_TITLE_MAX] = "";
+        task_card_t card;
+        if (task_queue_at((int)ck->task_id - 1, &card) == ESP_OK) {
+            snprintf(title, sizeof(title), "%s", card.title);
+        }
+        /* 暂停的是**整条需求**（含它下面的所有分支）—— 网页上的按钮也是这个口径 */
+        err = task_set_group_paused(gid, ck->task_paused);
+        if (err == ESP_OK) {
+            if (title[0] != '\0') {
+                snprintf(out, len, ck->task_paused ? "已暂停第 %u 号任务「%s」"
+                                                  : "已恢复第 %u 号任务「%s」",
+                         (unsigned)ck->task_id, title);
+            } else {
+                snprintf(out, len, ck->task_paused ? "第 %u 号任务已暂停"
+                                                  : "第 %u 号任务已恢复",
+                         (unsigned)ck->task_id);
+            }
+        } else if (err == ESP_ERR_INVALID_STATE) {
+            snprintf(out, len, ck->task_paused
+                                ? "失败：这条流程任务正在执行中，跑完才能暂停"
+                                : "失败：这条任务本来就没在暂停，不用恢复");
+        } else {
+            snprintf(out, len, "失败：%s任务出错（%s）",
+                     ck->task_paused ? "暂停" : "恢复", esp_err_to_name(err));
         }
         break;
     }

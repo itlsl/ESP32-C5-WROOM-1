@@ -32,6 +32,7 @@ typedef enum {
     TOOL_MODIFY_TASK,   /**< 改任务栏里已有的一条任务（位置不变） */
     TOOL_DELETE_TASK,   /**< 删掉一条任务 */
     TOOL_CLEAR_TASKS,   /**< 清空整个任务栏 */
+    TOOL_SET_TASK_PAUSED, /**< 暂停 / 恢复一条任务 */
     TOOL_COUNT
 } tool_id_t;
 
@@ -51,6 +52,7 @@ typedef struct {
     bool relay_on;     /**< 通断（set_relay） */
     int duty;          /**< 背光百分比 0~100（set_backlight） */
     uint32_t task_id;  /**< 任务编号（delete_task） */
+    bool task_paused;  /**< 暂停还是恢复（set_task_paused）：true = 暂停 */
     task_req_t task;   /**< 建任务请求（create_task），已按 task_check() 判过 */
     task_modify_t modify; /**< 改任务的参数（modify_task）：只写模型给了的字段 */
 } tool_check_t;

@@ -538,6 +538,55 @@ static void test_group_pause(void)
     clear_all();
 }
 
+static void test_group_pause_with_running(void)
+{
+    printf("需求组：正在跑的流程不能暂停，也不该被「恢复」成从头再来\n");
+    clear_all();
+
+    uint32_t gid = task_group_alloc();
+    task_req_t r = base_timer();
+    r.group_id = gid;
+    uint32_t id1 = 0;
+    CHECK(task_add(&r, &id1) == ESP_OK, "应该能建");
+
+    /* 同一条需求里再加一条规则 */
+    task_req_t r2 = base_timer();
+    r2.group_id = gid;
+    snprintf(r2.title, sizeof(r2.title), "第二条规则");
+    uint32_t id2 = 0;
+    CHECK(task_add(&r2, &id2) == ESP_OK, "第二条规则应该能建");
+
+    /* 把第二条标成「正在执行中」—— 流程跑到某一步中间就是这个状态 */
+    int max = 0;
+    task_t *table = task_table(&max);
+    for (int i = 0; i < max; i++) {
+        if (table[i].id == id2) {
+            table[i].state = TASK_ST_RUNNING;
+            break;
+        }
+    }
+
+    /* 暂停：整组不动。**不能改一半** —— 改了一半还返回失败，
+       用户看到的是「既没暂停也没恢复」的半吊子状态 */
+    CHECK(task_set_group_paused(gid, true) == ESP_ERR_INVALID_STATE,
+          "有正在跑的规则时整组暂停应该失败");
+    task_t got;
+    CHECK(task_get(id1, &got) == ESP_OK, "应该还能取到");
+    CHECK(got.state == TASK_ST_PENDING, "别的规则不该被改成暂停，实际 %d", got.state);
+    CHECK(task_get(id2, &got) == ESP_OK, "应该还能取到");
+    CHECK(got.state == TASK_ST_RUNNING, "正在跑的状态不该变，实际 %d", got.state);
+
+    /* 恢复：正在跑的流程**不能**被改成 PENDING ——
+       调度器会把 PENDING 当成「刚到点」，从第 0 步重跑一遍，
+       那是重启，不是恢复 */
+    CHECK(task_set_group_paused(gid, false) == ESP_ERR_INVALID_STATE,
+          "没暂停的东西不该恢复成功");
+    CHECK(task_get(id2, &got) == ESP_OK, "应该还能取到");
+    CHECK(got.state == TASK_ST_RUNNING, "正在跑的状态还是原样，实际 %d", got.state);
+
+    clear_all();
+}
+
 static void test_group_overflow(void)
 {
     printf("需求组：老数据迁移时超出上限的老需求要丢掉\n");
@@ -1243,6 +1292,7 @@ int main(void)
     test_group();
     test_group_limits();
     test_group_pause();
+    test_group_pause_with_running();
     test_group_overflow();
     test_sort_by_id();
     test_describe_one();

@@ -13,6 +13,7 @@
 #include "esp_system.h"
 #include "driver/ledc.h"
 #include "esp_timer.h"
+#include "factory_reset.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "llm.h"
@@ -32,6 +33,11 @@ void app_main(void)
 
     /* 板级：LED、按键、共享 I2C 总线 */
     ESP_ERROR_CHECK(bsp_init());
+
+    /* 长按 BOOT 键恢复出厂 / 恢复初始口令。
+     * 必须放在 bsp_init() 之后（BOOT 键的 GPIO 是那里配的），
+     * 也要放在 web_start() 之前 —— 长按一旦触发，网页端要能立刻查到这个状态。 */
+    ESP_ERROR_CHECK(factory_reset_init());
 
     /* 显示屏 */
     if (display_init() == ESP_OK) {

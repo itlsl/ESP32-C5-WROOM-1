@@ -91,6 +91,19 @@ bool web_auth_change_password(const char *new_pass);
  */
 bool web_auth_password_is_default(void);
 
+/**
+ * @brief 把口令恢复成出厂初始口令（WEB_AUTH_DEFAULT_PASS）。
+ *
+ * 走的是长按 BOOT 键那条兜底通道：忘了口令进不去网页，
+ * 物理长按 BOOT 触发后由网页端调用本函数。
+ *
+ * 行为与「把口令改成初始口令」完全一致：写初始口令的哈希、置上
+ * 「仍在用初始口令」的标记（页面会提示尽快改掉）、作废全部会话。
+ *
+ * @return true 表示恢复成功
+ */
+bool web_auth_reset_to_default(void);
+
 #ifdef __cplusplus
 }
 #endif

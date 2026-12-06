@@ -92,3 +92,11 @@ CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2920
 # socket 总数：httpd 4 条 + 控制口 1 + 模型连接 1 + captive DNS 1 = 7，8 够用。
 CONFIG_LWIP_MAX_SOCKETS=8
 
+# ★ 烧录走 ROM 模式（不用 stub）
+# WSL + usbipd 透传下，stub 写入会「报成功但固件没换」——
+# esptool 的 diff + stub 那条路在这个链路上不可靠。
+# 关掉 stub 后 esptool 直接用 ROM 下载协议写，全程可见进度与校验结果。
+# esptool v5 里 --no-stub 是**全局**选项（要放在 write-flash 之前），
+# 所以这里用 sdkconfig 开关固化，省得每次手拼命令。
+CONFIG_ESPTOOLPY_NO_STUB=y
+

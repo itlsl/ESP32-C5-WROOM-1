@@ -64,7 +64,7 @@ esp_err_t bsp_backlight_set_duty(uint8_t duty_percent);
 /** 当前背光占空比（%）。 */
 uint8_t bsp_backlight_get_duty(void);
 
-/** BOOT 键当前是否被按下（GPIO0，板上有上拉）。 */
+/** BOOT 键当前是否被按下（GPIO28，板上有上拉，按下接地）。 */
 bool bsp_key_boot_pressed(void);
 
 /** 取共享的 I2C 总线句柄。bsp_init() 之后有效，返回 NULL 说明尚未初始化。 */

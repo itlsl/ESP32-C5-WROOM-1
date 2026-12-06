@@ -387,3 +387,11 @@ bool web_auth_password_is_default(void)
     xSemaphoreGive(s_lock);
     return def;
 }
+
+bool web_auth_reset_to_default(void)
+{
+    /* 「恢复初始口令」就是「把口令改成那个特定的值」，行为完全一致：
+       写初始口令的哈希、置上「仍在用初始口令」的标记、作废全部会话。
+       所以直接复用 change_password，不另写一份几乎一样的代码。 */
+    return web_auth_change_password(WEB_AUTH_DEFAULT_PASS);
+}

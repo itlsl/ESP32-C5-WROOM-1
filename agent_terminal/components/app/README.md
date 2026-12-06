@@ -12,6 +12,7 @@
 ```c
 esp_err_t   app_init(void);
 app_state_t app_state(void);
+void        app_state_set(app_state_t state);   /* 迁移入口，等唤醒词接上 */
 const char *app_state_name(app_state_t state);  /* "待机"/"聆听"/… */
 ```
 
@@ -19,12 +20,13 @@ const char *app_state_name(app_state_t state);  /* "待机"/"聆听"/… */
 
 ## 依赖
 
-`bsp`（按键）、`freertos`（任务）。后续会依赖 `audio` `net` `relay` `sensor` `display`。
+`freertos`（任务）。后续会依赖 `audio` `net` `relay` `sensor` `display`。
 
 ## 当前状态
 
-骨架：状态机任务已建，迁移由 BOOT 键手动触发，用于验证流转与日志。
-接上唤醒词与音频链路后，改成事件驱动。
+骨架：状态机任务已建，但没有触发源 —— BOOT 键已经让给 `factory_reset`
+（开机后长按 8 秒 = 请求恢复出厂），没法再拿它手动切状态。
+迁移入口留成 `app_state_set()`，等唤醒词检测接上。
 
 ## 踩过的坑
 

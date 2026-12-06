@@ -27,6 +27,7 @@ const VIEWS = {
   wifi: { title: '网络配置', back: 'settings' },
   llm: { title: '模型配置', back: 'settings' },
   password: { title: '管理密码', back: 'settings' },
+  factory: { title: '恢复出厂设置', back: 'settings' },
 };
 
 /* 温度曲线的采样窗口：页面每 2 秒刷新一次，60 个点就是最近两分钟 */
@@ -83,6 +84,9 @@ function applyView(name) {
   }
   if (name === 'settings') {
     refreshAuthState();
+  }
+  if (name === 'factory') {
+    checkRecovery();
   }
 }
 
@@ -579,6 +583,92 @@ $('taskList').addEventListener('click', async (e) => {
   btn.disabled = false;
   refreshTasks();
 });
+
+/* ---------------------------------------------- 长按 BOOT 的恢复通道 */
+
+/**
+ * 问一下设备有没有检测到长按 BOOT。
+ *
+ * 不管当前在哪个视图都查 —— 「在任何界面都能恢复出厂」是硬要求。
+ * 查到了就把顶部的全局提示栏亮出来，同时更新设置页和恢复出厂页的状态。
+ */
+async function checkRecovery() {
+  try {
+    const r = await fetch('/api/factory-reset', { cache: 'no-store' });
+    const d = await r.json();
+    const pending = !!d.pending;
+
+    $('recoverBar').hidden = !pending;
+    $('settingsFactory').textContent = pending ? '已就绪' : '随时可用';
+  } catch (e) {
+    /* 设备可能正在重启，问不到就等下一轮 */
+  }
+}
+
+/**
+ * 在全局提示栏和恢复出厂页各显示一条消息。
+ *
+ * 两个地方都写：用户可能在任意视图上点的按钮，结果得看得见。
+ */
+function showRecoverMsg(text, ok) {
+  const bar = $('recoverMsg');
+  bar.textContent = text;
+  bar.className = ok ? 'recover-bar-msg ok' : 'recover-bar-msg bad';
+
+  const msg = $('factoryMsg');
+  msg.textContent = text;
+  msg.className = ok ? 'tip ok' : 'tip bad';
+}
+
+/**
+ * 执行一次恢复操作。
+ *
+ * @param {string}  action       cancel / password / factory
+ * @param {boolean} needPending  true = 必须先在设备上长按 BOOT（未登录的登录页用）
+ *                              false = 已登录，登录本身就是身份证明
+ */
+async function doRecover(action, needPending) {
+  if (action === 'factory' &&
+      !confirm('完整恢复出厂会清掉 WiFi 凭据、任务栏、模型 Key 和背光亮度，设备随后重启。确定继续？')) {
+    return;
+  }
+
+  try {
+    const r = await fetch(needPending ? '/api/factory-reset' : '/api/factory-reset/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'action=' + encodeURIComponent(action),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      showRecoverMsg(d.msg || '操作失败', false);
+      return;
+    }
+    if (action === 'factory') {
+      showRecoverMsg('恢复出厂中。请松开设备上的 BOOT 键，设备会自动重启。', true);
+    } else if (action === 'password') {
+      showRecoverMsg('密码已恢复为 123456。', true);
+      $('recoverBar').hidden = true;
+      /* 口令一改，全部会话作废，这个页面马上会收到 401 被踢到登录页 */
+      setTimeout(() => { location.href = '/login'; }, 1200);
+    } else {
+      $('recoverBar').hidden = true;
+    }
+  } catch (e) {
+    showRecoverMsg('请求失败，请重试', false);
+  }
+}
+
+$('toFactoryBtn').addEventListener('click', () => go('factory'));
+/* 顶部提示栏是「物理长按」触发的，仍然要求 pending */
+$('recoverPwdBtn').addEventListener('click', () => doRecover('password', true));
+$('recoverFactoryBtn').addEventListener('click', () => doRecover('factory', true));
+$('recoverCancelBtn').addEventListener('click', () => doRecover('cancel', true));
+/* 设置页里已登录，不用再碰设备 */
+$('factoryPwdBtn').addEventListener('click', () => doRecover('password', false));
+$('factoryAllBtn').addEventListener('click', () => doRecover('factory', false));
+
+setInterval(checkRecovery, 2000);
 
 /* ------------------------------------------------------------ 登录与密码 */
 

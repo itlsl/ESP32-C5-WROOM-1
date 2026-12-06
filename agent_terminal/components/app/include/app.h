@@ -26,6 +26,14 @@ esp_err_t app_init(void);
 /** 当前会话状态。 */
 app_state_t app_state(void);
 
+/**
+ * @brief 迁移到指定状态。
+ *
+ * 触发源以后是唤醒词检测（还没接），所以现在没有内部调用者 ——
+ * 状态机的迁移入口先留在这儿。
+ */
+void app_state_set(app_state_t state);
+
 /** 会话状态的中文名（"待机"/"聆听"/…），用于上层的状态展示。 */
 const char *app_state_name(app_state_t state);
 

@@ -154,6 +154,32 @@ static esp_err_t creds_clear(void)
     return err;
 }
 
+/**
+ * @brief 彻底清掉已保存的 WiFi 凭据，回到「从未配过网」的状态。
+ *
+ * 与 creds_clear() 的区别：那个是「用户主动断开」，会打上「不要自动连」
+ * 的标记（WIFI_KEY_ON = "0"）；这个是恢复出厂，标记也要一起删掉 ——
+ * 否则重启后设备仍然不自动连接，而出厂状态应该是用默认凭据自动连上的。
+ *
+ * 驱动那份 STA 配置不用管：net_init() 里已经用 esp_wifi_set_storage
+ * (WIFI_STORAGE_RAM) 把凭据改成只存内存，驱动不会再往 flash 里写一份。
+ */
+esp_err_t net_clear_credentials(void)
+{
+    nvs_handle_t h;
+    ESP_RETURN_ON_ERROR(nvs_open(WIFI_NAMESPACE, NVS_READWRITE, &h), TAG, "打开 NVS 失败");
+    /* 键不存在时 nvs_erase_key 报错，这里忽略 */
+    nvs_erase_key(h, WIFI_KEY_SSID);
+    nvs_erase_key(h, WIFI_KEY_PASS);
+    nvs_erase_key(h, WIFI_KEY_ON);
+    esp_err_t err = nvs_commit(h);
+    nvs_close(h);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "已清除 WiFi 凭据");
+    }
+    return err;
+}
+
 /* ---------------------------------------------------------------- 定时器 */
 
 /** 退避重连：断线事件负责重新装载定时器，这里只发起连接。 */

@@ -19,6 +19,7 @@
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "factory_reset.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "llm.h"
@@ -128,11 +129,14 @@ static int read_body(httpd_req_t *req, char *buf, size_t cap)
 /**
  * 这个路径是不是免登录。
  *
- * 免登录的只有三类：
+ * 免登录的只有四类：
  *   - 登录相关的自己（/login、/logout、/api/auth）—— 否则未登录访问首页会自己跳自己
  *   - 配网页（/provision*、/netscan.js、/api/scan、/wifi）—— 设备没连外网时
  *     用户就是来配网的，这时候拦他登录没有意义（初始口令是公开的）
  *   - 控制台的静态资源（/app.css 等）—— 只是样式脚本，不含任何设备信息
+ *   - 恢复出厂的确认通道（/api/factory-reset）—— 忘了口令的人正停在登录页，
+ *     这个提示框必须出现在那一页上。安全性靠「只有物理长按 BOOT 才能触发」，
+ *     不靠登录。
  *
  * 其余（控制台首页、继电器、任务、聊天、模型 Key、WiFi 密码回显）都要登录。
  */
@@ -142,6 +146,7 @@ static bool path_is_public(const char *uri)
         "/login",
         "/logout",
         "/api/auth",
+        "/api/factory-reset",
         /* 配网页 */
         "/provision",
         "/provision.css",
@@ -1143,6 +1148,94 @@ static esp_err_t api_password_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, json);
 }
 
+/**
+ * GET /api/factory-reset —— 查询「长按 BOOT」是否已触发。
+ *
+ * 登录前也要能问（见 path_is_public），忘了口令的人正停在登录页。
+ * 只回一个布尔值，不含任何设备信息。
+ */
+static esp_err_t api_factory_reset_get(httpd_req_t *req)
+{
+    char json[48];
+    snprintf(json, sizeof(json), "{\"pending\":%s}",
+             factory_reset_pending() ? "true" : "false");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
+/**
+ * POST /api/factory-reset —— 执行长按 BOOT 触发的操作。
+ *
+ * 表单字段 action：cancel / password / factory。
+ *
+ * 这个接口不要求登录 —— 它就是「忘了口令」的救命通道，要登录就自相矛盾了。
+ * 安全性靠 factory_reset_pending()：那个标志只有物理长按 BOOT 8 秒才能置位，
+ * 也就是必须有人站在设备旁边，而且 60 秒后就失效。
+ *
+ * @param require_pending 是否要求「已经长按过 BOOT」。
+ *                        true  = 未登录的登录页用，必须物理在场
+ *                        false = 已登录的控制台用，登录本身就证明了身份
+ */
+static esp_err_t factory_reset_post_common(httpd_req_t *req, bool require_pending)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"msg\":\"请求无效\"}");
+    }
+
+    char action[16] = "";
+    form_get(body, "action", action, sizeof(action));
+
+    bool ok = false;
+    const char *msg = "";
+
+    if (strcmp(action, "cancel") == 0) {
+        factory_reset_clear_pending();
+        ok = true;
+    } else if (require_pending && !factory_reset_pending()) {
+        msg = "已超时，请重新长按设备上的 BOOT 键";
+    } else if (strcmp(action, "password") == 0) {
+        /* 只动口令：立即生效，不重启，WiFi 和其它设置都不碰 */
+        ok = web_auth_reset_to_default();
+        msg = ok ? "" : "恢复初始口令失败";
+        /* 一次长按只给一次机会：用掉了就作废这次触发，
+           否则同一次长按还能接着点「恢复出厂设置」。 */
+        if (ok) {
+            factory_reset_clear_pending();
+        }
+    } else if (strcmp(action, "factory") == 0) {
+        /* 口令先恢复（web_auth 管的命名空间），其余由 factory_reset 清，
+           清完等 BOOT 松开再重启。 */
+        ok = web_auth_reset_to_default();
+        if (ok) {
+            ok = (factory_reset_apply() == ESP_OK);
+        }
+        msg = ok ? "" : "恢复出厂设置失败";
+    } else {
+        msg = "未知操作";
+    }
+
+    char json[160];
+    snprintf(json, sizeof(json), "{\"ok\":%s,\"msg\":\"%s\"}",
+             ok ? "true" : "false", msg);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
+/** 未登录用：必须先在设备上长按 BOOT 8 秒。 */
+static esp_err_t api_factory_reset_post(httpd_req_t *req)
+{
+    return factory_reset_post_common(req, true);
+}
+
+/** 已登录用：登录本身就是身份证明，不用再碰设备。 */
+static esp_err_t api_factory_reset_apply_post(httpd_req_t *req)
+{
+    return factory_reset_post_common(req, false);
+}
+
 /* 门禁包装：这些 handler 都要先过 require_login */
 AUTHED(creds_get)
 AUTHED(wifi_disconnect_post)
@@ -1158,6 +1251,7 @@ AUTHED(llm_key_post)
 AUTHED(llm_key_clear_post)
 AUTHED(llm_test_post)
 AUTHED(llm_test_get)
+AUTHED(api_factory_reset_apply_post)
 
 /** 未注册路径统一 302 回首页，配上网关探测就会自动弹出配网页。 */
 static esp_err_t captive_redirect(httpd_req_t *req)
@@ -1191,6 +1285,9 @@ static const httpd_uri_t s_routes[] = {
     {.uri = "/chat.js", .method = HTTP_GET, .handler = chat_js_get},
     {.uri = "/chat.css", .method = HTTP_GET, .handler = chat_css_get},
     {.uri = "/api/auth", .method = HTTP_GET, .handler = api_auth_get},
+    {.uri = "/api/factory-reset", .method = HTTP_GET, .handler = api_factory_reset_get},
+    {.uri = "/api/factory-reset", .method = HTTP_POST, .handler = api_factory_reset_post},
+    {.uri = "/api/factory-reset/apply", .method = HTTP_POST, .handler = api_factory_reset_apply_post_authed},
     {.uri = "/api/password", .method = HTTP_POST, .handler = api_password_post},
     {.uri = "/api/scan", .method = HTTP_GET, .handler = scan_get},
     {.uri = "/api/creds", .method = HTTP_GET, .handler = creds_get_authed},
@@ -1232,8 +1329,9 @@ esp_err_t web_start(void)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    /* 路由条数已经 30 条（静态资源 + API + 登录 + 强制门户），给到 48 留余量。
-       少了会在注册最后一条时报 ESP_ERR_HTTPD_HANDLERS_FULL，web 根本起不来。 */
+    /* 路由条数已经 35 条（静态资源 + API + 登录 + 恢复出厂 + 强制门户），
+       给到 48 留余量。少了会在注册最后一条时报 ESP_ERR_HTTPD_HANDLERS_FULL，
+       web 根本起不来。 */
     config.max_uri_handlers = 48;
     config.stack_size = 6144;
     config.max_open_sockets = 4;

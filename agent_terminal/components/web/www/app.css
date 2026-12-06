@@ -950,6 +950,47 @@ select:focus-visible {
 
 .task-btn-danger { color: var(--danger); }
 
+/* --------------------------------------------- 长按 BOOT 的全局提示栏 */
+/* 不管当前在哪个视图，只要检测到长按 BOOT 就浮在顶栏下面。 */
+.recover-bar {
+  position: sticky;
+  top: var(--topbar-h);
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.recover-bar-text {
+  flex: 1;
+  min-width: 150px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--slate);
+}
+
+/* .btn 默认是整行的大按钮，这里要挤在一行里 */
+.recover-bar .btn {
+  width: auto;
+  height: 32px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
+/* 操作结果：占满一行，显示在按钮下面 */
+.recover-bar-msg {
+  flex-basis: 100%;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--danger);
+}
+
+.recover-bar-msg.ok { color: var(--success-text); }
+
 /* ------------------------------------------------------------ 动效降级 */
 @media (prefers-reduced-motion: reduce) {
   *,

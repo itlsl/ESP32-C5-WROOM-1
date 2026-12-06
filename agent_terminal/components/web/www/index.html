@@ -11,7 +11,7 @@
   <!-- DM Sans 非阻塞加载：局域网上打不开字体站时不影响首屏，回退到 Inter / 系统字体 -->
   <link rel="stylesheet" media="print" onload="this.media='all'"
         href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="/app.css?v=14">
+  <link rel="stylesheet" href="/app.css?v=15">
   <link rel="stylesheet" href="/chat.css?v=2">
 </head>
 <body>
@@ -31,8 +31,16 @@
   <button class="btn btn-quiet topbar-btn is-off" id="llmTestBtn" type="button">测试</button>
 </header>
 
-<main class="content">
+<!-- 长按 BOOT 的兜底通道：不管当前在哪个视图，检测到长按就浮出这条提示栏 -->
+<div class="recover-bar" id="recoverBar" hidden>
+  <span class="recover-bar-text">检测到你长按了设备上的 BOOT 键</span>
+  <button class="btn btn-secondary recover-bar-btn" id="recoverPwdBtn" type="button">恢复初始密码</button>
+  <button class="btn btn-secondary recover-bar-btn" id="recoverFactoryBtn" type="button">恢复出厂</button>
+  <button class="btn btn-quiet recover-bar-btn" id="recoverCancelBtn" type="button">取消</button>
+  <span class="recover-bar-msg" id="recoverMsg"></span>
+</div>
 
+<main class="content">
   <!-- 1 实时数据与继电器 -->
   <section class="view" data-view="live">
     <div class="hero hero-blue">
@@ -145,6 +153,11 @@
         <span class="nav-value" id="settingsPwd">--</span>
         <svg class="ico arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
       </button>
+      <button class="nav-item" id="toFactoryBtn">
+        <span class="nav-label">恢复出厂设置</span>
+        <span class="nav-value" id="settingsFactory">--</span>
+        <svg class="ico arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
+      </button>
     </div>
 
     <div class="card">
@@ -243,6 +256,24 @@
     </div>
   </section>
 
+  <!-- 恢复出厂 -->
+  <section class="view" data-view="factory" hidden>
+    <div class="card">
+      <div class="card-title">恢复出厂设置</div>
+
+      <p class="note">
+        你已经登录了，直接点下面的按钮即可，不用碰设备。<br>
+        「只恢复初始密码」把管理密码改回 123456，别的设置都不动、不重启。<br>
+        「完整恢复出厂」会清掉 WiFi 凭据、任务栏、模型 Key 和背光亮度，
+        随后设备自动重启。
+      </p>
+
+      <button class="btn btn-secondary" id="factoryPwdBtn" type="button">只恢复初始密码</button>
+      <button class="btn btn-secondary" id="factoryAllBtn" type="button">完整恢复出厂</button>
+      <div class="tip" id="factoryMsg"></div>
+    </div>
+  </section>
+
   <!-- 网络配置 -->
   <section class="view" data-view="wifi" hidden>
     <div class="card card-flush">
@@ -279,7 +310,7 @@
 </nav>
 
 <script src="/netscan.js?v=2"></script>
-<script src="/app.js?v=15"></script>
+<script src="/app.js?v=17"></script>
 <script src="/chat.js?v=3"></script>
 </body>
 </html>

@@ -25,20 +25,25 @@ static const gpio_num_t s_relay_pins[RELAY_COUNT] = {
 
 static bool s_relay_state[RELAY_COUNT];
 
-/* 每路一个吸合超时定时器：到点强制断开。
- * 只在 CONFIG_RELAY_MAX_ON_SEC > 0 时才建 —— 默认「不限时」，不占定时器。 */
-#if CONFIG_RELAY_MAX_ON_SEC > 0
-static esp_timer_handle_t s_on_timer[RELAY_COUNT];
-#endif
+/**
+ * @brief 每路继电器「从什么时候开始吸合的」（微秒）。
+ *
+ * 0 = 没吸合。吸合超时靠它判断 —— 见 relay_tick()。
+ * 原来这里挂的是 esp_timer，但定时器回调里写 NVS 不安全
+ * （nvs_commit 可能要擦页，会把 esp_timer 任务堵住几十毫秒），
+ * 而超时**必须**落盘才能避免「重启→又吸回去→再超时」的死循环。
+ * 所以改成由调度线程每秒调 relay_tick() 来判。
+ */
+static uint64_t s_on_since_us[RELAY_COUNT];
 
-/** 吸合到上限：强制断开。 */
-static void on_max_on_reached(void *arg)
-{
-    relay_id_t id = (relay_id_t)(uintptr_t)arg;
-    ESP_LOGW(TAG, "继电器 %d 吸合超过 %d 秒，强制断开", (int)id + 1,
-             CONFIG_RELAY_MAX_ON_SEC);
-    relay_set(id, false);
-}
+/**
+ * @brief 每一路「吸合起始时刻」有没有效。
+ *
+ * 单独一个标志，不靠「时刻是不是 0」来判断 ——
+ * esp_timer_get_time() 在极早期有可能正好返回 0，
+ * 那样就会把「吸合了但没计时」误当成「没吸合」，超时保护直接失效。
+ */
+static bool s_on_since_valid[RELAY_COUNT];
 
 /** 只动手硬件和内存状态，不落盘 —— 开机恢复上次状态时用，免得又写一遍 flash。 */
 static void relay_apply(relay_id_t id, bool on)
@@ -46,16 +51,16 @@ static void relay_apply(relay_id_t id, bool on)
     /* ULN2003 是反相驱动：输入高 → 输出拉低 → 线圈通电 → 继电器吸合 */
     gpio_set_level(s_relay_pins[id], on ? 1 : 0);
     s_relay_state[id] = on;
-    ESP_LOGI(TAG, "继电器 %d -> %s", (int)id + 1, on ? "吸合" : "断开");
-
 #if CONFIG_RELAY_MAX_ON_SEC > 0
-    /* 吸合就重新计时；断开就取消 */
-    esp_timer_stop(s_on_timer[id]);
     if (on) {
-        esp_timer_start_once(s_on_timer[id],
-                             (uint64_t)CONFIG_RELAY_MAX_ON_SEC * 1000000ULL);
+        s_on_since_us[id] = esp_timer_get_time();
+        s_on_since_valid[id] = true;
+    } else {
+        s_on_since_us[id] = 0;
+        s_on_since_valid[id] = false;
     }
 #endif
+    ESP_LOGI(TAG, "继电器 %d -> %s", (int)id + 1, on ? "吸合" : "断开");
 }
 
 /** 读回上次断电/复位前的状态位图。没有记录或读取失败都返回 0（全断开）。 */
@@ -122,22 +127,14 @@ esp_err_t relay_init(void)
     }
 
 #if CONFIG_RELAY_MAX_ON_SEC > 0
-    for (int i = 0; i < RELAY_COUNT; i++) {
-        esp_timer_create_args_t args = {
-            .callback = on_max_on_reached,
-            .arg = (void *)(uintptr_t)i,
-            .name = "relay_max_on",
-        };
-        ESP_ERROR_CHECK(esp_timer_create(&args, &s_on_timer[i]));
-    }
-    ESP_LOGW(TAG, "继电器最大连续通电时长：%d 秒（到点强制断开）",
+    ESP_LOGW(TAG, "继电器最大连续通电时长：%d 秒（到点强制断开，由调度线程判定）",
              CONFIG_RELAY_MAX_ON_SEC);
 #else
     ESP_LOGI(TAG, "继电器通电时长不限（要上限改 CONFIG_RELAY_MAX_ON_SEC）");
 #endif
 
-    /* 恢复上次断电/复位前的开关状态。定时器建好之后才能恢复，
-     * 这样恢复吸合的那一路同样受吸合时长上限管。 */
+    /* 恢复上次断电/复位前的开关状态。
+     * 恢复出来的吸合同样受吸合时长上限管 —— relay_apply() 会记下起始时刻。 */
     uint8_t saved = relay_state_load();
     for (int i = 0; i < RELAY_COUNT; i++) {
         if (saved & (1U << i)) {
@@ -179,4 +176,31 @@ esp_err_t relay_set_all(bool on)
         }
     }
     return err;
+}
+
+uint8_t relay_tick(void)
+{
+#if CONFIG_RELAY_MAX_ON_SEC > 0
+    uint8_t timed_out = 0;
+    uint64_t now = esp_timer_get_time();
+    uint64_t limit_us = (uint64_t)CONFIG_RELAY_MAX_ON_SEC * 1000000ULL;
+
+    for (int i = 0; i < RELAY_COUNT; i++) {
+        if (!s_relay_state[i] || !s_on_since_valid[i]) {
+            continue;
+        }
+        if (now - s_on_since_us[i] < limit_us) {
+            continue;
+        }
+        ESP_LOGW(TAG, "继电器 %d 吸合超过 %d 秒，强制断开", i + 1,
+                 CONFIG_RELAY_MAX_ON_SEC);
+        /* 走 relay_set 而不是 relay_apply：要落盘 ——
+           不落盘的话重启后继电器又吸回去，下次再吸、再超时、再重启。 */
+        relay_set((relay_id_t)i, false);
+        timed_out |= (uint8_t)(1U << i);
+    }
+    return timed_out;
+#else
+    return 0;
+#endif
 }

@@ -1,0 +1,513 @@
+/**
+ * @file arb.c
+ * @brief 资源仲裁：多个任务抢同一个输出时，谁赢、谁让。
+ *
+ * 为什么需要它：设备上能被任务改写的输出只有三个（两路继电器 + 背光），
+ * 任务却有十五条。两条任务同时要动同一路继电器时，如果「谁后扫描到谁执行」，
+ * 结果就取决于任务在表里的位置 —— 删一条、重启一次，行为可能就变了。
+ * 用户看到的是「有时候开有时候关」，完全没法预期。
+ *
+ * 所以改成**两段式**（跟 PLC 的扫描周期一个思路）：
+ *   1. 收集：这一秒里所有到期的任务，各自带一个「我要动哪个资源、动成什么值」
+ *      的意图（arb_intent_t）。收集阶段只动内存，不碰硬件。
+ *   2. 仲裁：同一个资源上的多个意图，按固定规则挑出一个赢家，其余让开。
+ *   3. 执行：只执行赢家。
+ *
+ * 仲裁规则（依次应用）：
+ *   - **强序**：按 (触发时刻, 需求组号) 比。同一时刻 → 组号大的赢
+ *     （组号单调递增，后说的需求组号更大 → 后说的赢）。结果与任务在表里的
+ *     位置无关，重启后也一样。
+ *   - **幂等**：目标值跟资源当前值一样 → 不用动（不重复动作，也不写 flash）。
+ *   - **熔断**：一段时间里同一资源反复翻转 → 冻结它，别再打摆。
+ *
+ * 这个文件是**纯逻辑**：不碰硬件、不碰 FreeRTOS、不碰 NVS，
+ * 所以能在主机上做单元测试（见 test/）。
+ */
+#include "taskmgr.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "arb.h"
+
+/* ---------------------------------------------------------------- 资源账本 */
+
+/**
+ * @brief 一个输出资源的状态。
+ *
+ * 只存在 RAM 里，**不落盘、不进 task_t** ——
+ * task_commit 每执行一次任务就写一次 NVS，仲裁状态跟着落盘等于每秒烧一次 flash。
+ */
+typedef struct {
+    uint8_t last_value;   /**< 上次写入的值（用来数翻转） */
+    uint8_t has_value;    /**< 是否已经知道初值 */
+    uint8_t flips;        /**< 翻转窗口内翻了几次 */
+    uint8_t frozen;       /**< 1 = 已熔断冻结 */
+    int64_t flip_since;   /**< 翻转窗口的起点 */
+    int64_t frozen_at;    /**< 冻结的时刻 */
+    uint32_t owner_group; /**< 最后一次写它的是哪个需求组（0 = 没人） */
+    int64_t last_write_at;/**< 上次写入的时刻 */
+} arb_res_state_t;
+
+static arb_res_state_t s_res[ARB_RES_COUNT];
+
+/* ---------------------------------------------------------------- 意图表 */
+
+/** 这一轮收集到的意图。 */
+static arb_intent_t s_intents[ARB_INTENT_MAX];
+static int s_intent_count;
+
+/* ---------------------------------------------------------------- 工具 */
+
+/** 资源的名字（给用户看的）。 */
+const char *arb_res_name(uint8_t res)
+{
+    switch (res) {
+    case ARB_RES_RELAY_1:
+        return "继电器 1";
+    case ARB_RES_RELAY_2:
+        return "继电器 2";
+    case ARB_RES_BACKLIGHT:
+        return "背光";
+    default:
+        return "未知资源";
+    }
+}
+
+/** 一个动作会动到哪些资源。 */
+static bool action_touches(const task_action_t *a, uint8_t res)
+{
+    switch (a->act) {
+    case TASK_ACT_RELAY:
+        if (res == ARB_RES_RELAY_1) {
+            return a->relay_ch == RELAY_CH_ALL || a->relay_ch == 1;
+        }
+        if (res == ARB_RES_RELAY_2) {
+            return a->relay_ch == RELAY_CH_ALL || a->relay_ch == 2;
+        }
+        return false;
+    case TASK_ACT_BACKLIGHT:
+        return res == ARB_RES_BACKLIGHT;
+    default:
+        return false; /* 提醒不碰硬件，没有资源冲突 */
+    }
+}
+
+/** 一个任务会动到哪些资源（流程任务看每一步）。 */
+bool arb_task_touches(const task_t *t, uint8_t res)
+{
+    if (t == NULL) {
+        return false;
+    }
+    if (t->type == TASK_TYPE_FLOW) {
+        for (int i = 0; i < t->step_count && i < TASK_STEP_MAX; i++) {
+            if (action_touches(&t->steps[i].act, res)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return action_touches(&t->action, res);
+}
+
+/* ---------------------------------------------------------------- 收集 */
+
+/** 清空意图表。每轮收集开始前调一次。 */
+void arb_reset(void)
+{
+    s_intent_count = 0;
+}
+
+/**
+ * @brief 收一条意图。
+ *
+ * @return 0 = 收下了；-1 = 意图表满了（这一条被丢掉，调用方要打日志）
+ */
+int arb_push(const arb_intent_t *in)
+{
+    if (in == NULL) {
+        return -1;
+    }
+    if (s_intent_count >= ARB_INTENT_MAX) {
+        return -1;
+    }
+    s_intents[s_intent_count++] = *in;
+    return 0;
+}
+
+/** 这一轮收了几条意图。 */
+int arb_count(void)
+{
+    return s_intent_count;
+}
+
+/** 意图表还剩几个空位。 */
+int arb_free_slots(void)
+{
+    return ARB_INTENT_MAX - s_intent_count;
+}
+
+/** 取第 i 条意图（i 从 0 起）。 */
+const arb_intent_t *arb_intent_at(int i)
+{
+    if (i < 0 || i >= s_intent_count) {
+        return NULL;
+    }
+    return &s_intents[i];
+}
+
+/* ---------------------------------------------------------------- 仲裁 */
+
+/**
+ * @brief 两个意图谁赢。
+ *
+ * 依次比：触发时刻 → 需求组号 → 任务编号。
+ * 组号单调递增，所以「后说的需求」组号更大 → 同一时刻它赢。
+ * 同一个需求里的两条规则（比如「低于25开」「高于28关」）组号相同，
+ * 落到任务编号上 —— 编号也是单调递增的，后建的赢。
+ */
+static bool intent_beats(const arb_intent_t *a, const arb_intent_t *b)
+{
+    if (a->due_at != b->due_at) {
+        return a->due_at > b->due_at;
+    }
+    if (a->group_id != b->group_id) {
+        return a->group_id > b->group_id;
+    }
+    return a->task_id > b->task_id;
+}
+
+/**
+ * @brief 这条任务这一轮抢到了没有？
+ *
+ * 抢到的定义：它要的**至少一个**资源归它了。
+ * 「提醒」没有资源，永远算抢到。
+ *
+ * 输家的状态怎么走，由调用方决定（见 task_sched.c 的 apply_lost）——
+ * 定时任务算「这一轮没成」，条件任务和流程任务继续等。
+ *
+ * @param task_id 任务编号
+ * @param dec     arb_resolve() 的决策表
+ */
+bool arb_task_won(uint32_t task_id, const arb_decision_t *dec)
+{
+    for (int i = 0; i < s_intent_count; i++) {
+        const arb_intent_t *in = &s_intents[i];
+        if (in->task_id != task_id) {
+            continue;
+        }
+        /* 提醒不占资源，永远算赢 */
+        if (in->res == ARB_RES_NONE) {
+            return true;
+        }
+        /* 注意：看的是「赢家是谁」，不是「有没有真的动」——
+           赢家和当前值一样时会被幂等跳过（没什么要改的），
+           但它确实赢了，状态该照常推进，不能当成输家。 */
+        if (in->res < ARB_RES_COUNT && dec[in->res].task_id == task_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief 仲裁：每个资源挑出一个赢家。
+ *
+ * @param now 现在（epoch 秒）
+ * @param cur 各资源当前的值（继电器 0/1、背光 0~100；调用方填）
+ * @param out 决策表（ARB_RES_COUNT 项）
+ * @return 有几个资源真的要动
+ */
+int arb_resolve(int64_t now, const uint8_t *cur, arb_decision_t *out)
+{
+    int n = 0;
+
+    for (int r = 0; r < ARB_RES_COUNT; r++) {
+        out[r].apply = 0;
+        out[r].skip = ARB_SKIP_NONE;
+        out[r].res = (uint8_t)r;
+        out[r].value = 0;
+        out[r].task_id = 0;
+        out[r].group_id = 0;
+
+        arb_res_state_t *s = &s_res[r];
+
+        /* 刚知道这个资源当前是多少（第一次用它） */
+        if (!s->has_value) {
+            s->has_value = 1;
+            s->last_value = (cur != NULL) ? cur[r] : 0;
+        }
+
+        /* 熔断了？到冷却时间就放开 */
+        if (s->frozen) {
+            if (now - s->frozen_at >= ARB_FREEZE_SEC) {
+                s->frozen = 0;
+                s->flips = 0;
+                s->flip_since = now;
+            } else {
+                out[r].skip = ARB_SKIP_FROZEN;
+                continue;
+            }
+        }
+
+        /* 找这个资源上的赢家 */
+        const arb_intent_t *best = NULL;
+        for (int i = 0; i < s_intent_count; i++) {
+            if (s_intents[i].res != (uint8_t)r) {
+                continue;
+            }
+            if (best == NULL || intent_beats(&s_intents[i], best)) {
+                best = &s_intents[i];
+            }
+        }
+        if (best == NULL) {
+            continue; /* 这一轮没人要动这个资源 */
+        }
+
+        out[r].task_id = best->task_id;
+        out[r].group_id = best->group_id;
+        out[r].due_at = best->due_at;
+        out[r].value = best->value;
+
+        /* 幂等：值没变就别动（也不写 flash） */
+        if (cur != NULL && cur[r] == best->value) {
+            out[r].skip = ARB_SKIP_SAME;
+            continue;
+        }
+
+        out[r].apply = 1;
+        n++;
+    }
+    return n;
+}
+
+/**
+ * @brief 记一次真实写入（更新翻转计数与熔断状态）。
+ *
+ * 只统计**真的翻了**的情况：写了个不一样的值才算一次翻转。
+ * 连续写同一个值不算 —— 那样只是重复下发，不会打摆。
+ *
+ * @return true = 刚刚触发了熔断（调用方要通知用户）
+ */
+bool arb_record_write(uint8_t res, uint8_t value, int64_t now)
+{
+    if (res >= ARB_RES_COUNT) {
+        return false;
+    }
+    arb_res_state_t *s = &s_res[res];
+
+    if (!s->has_value) {
+        s->has_value = 1;
+        s->last_value = value;
+        return false;
+    }
+    if (value == s->last_value) {
+        return false; /* 没变，不算翻转 */
+    }
+
+    if (now - s->flip_since > ARB_FLIP_WINDOW_SEC) {
+        s->flip_since = now;
+        s->flips = 0;
+    }
+    s->flips++;
+    s->last_value = value;
+    s->owner_group = 0; /* 归属由调用方在 arb_note_owner 里补 */
+    s->last_write_at = now;
+
+    if (s->flips >= ARB_FLIP_MAX && !s->frozen) {
+        s->frozen = 1;
+        s->frozen_at = now;
+        return true;
+    }
+    return false;
+}
+
+/** 记下「这次是哪个需求组写的」。 */
+void arb_note_owner(uint8_t res, uint32_t group_id, int64_t now)
+{
+    if (res >= ARB_RES_COUNT) {
+        return;
+    }
+    s_res[res].owner_group = group_id;
+    s_res[res].last_write_at = now;
+}
+
+/** 某个资源是不是被熔断了。 */
+bool arb_frozen(uint8_t res)
+{
+    if (res >= ARB_RES_COUNT) {
+        return false;
+    }
+    return s_res[res].frozen != 0;
+}
+
+/** 把所有资源解冻（改任务、删任务时调 —— 冲突的根源可能已经没了）。 */
+void arb_unfreeze_all(void)
+{
+    for (int r = 0; r < ARB_RES_COUNT; r++) {
+        s_res[r].frozen = 0;
+        s_res[r].flips = 0;
+        s_res[r].flip_since = 0;
+        /* 连「当前值是多少」也忘掉 —— 下次仲裁时按实际读数重新认 */
+        s_res[r].has_value = 0;
+    }
+}
+
+/* ---------------------------------------------------------------- 配置期冲突 */
+
+/**
+ * @brief 任务最早会在哪一分钟触发。
+ *
+ * @return 0~1439 = 一天里的第几分钟；-1 = 全天候（每隔一段时间就触发一次，
+ *         什么时候都可能跟人撞）
+ */
+static int task_fire_minute(const task_t *t)
+{
+    if (t->daily_hour != 0xFF) {
+        return t->daily_hour * 60 + t->daily_min;
+    }
+    if (t->type == TASK_TYPE_TIMER && t->period_sec > 0) {
+        return -1; /* 「每隔 N 分钟」—— 全天候 */
+    }
+    if (t->due_at > 0) {
+        return (int)(((t->due_at + TASK_TZ_OFFSET_SEC) / 60) % 1440);
+    }
+    return -1;
+}
+
+/**
+ * @brief 一次性任务的到期时刻（没有就返回 0）。
+ *
+ * 「今天 09:00 一次」和「明天 09:00 一次」**时刻一样、日子不同** ——
+ * 只比「第几分钟」会漏判，所以一次性任务要比完整的到期时刻。
+ */
+static int64_t task_oneshot_due(const task_t *t)
+{
+    if (t->daily_hour != 0xFF) {
+        return 0; /* 「每天几点」是循环的，不是某一天 */
+    }
+    if (t->type != TASK_TYPE_TIMER && t->type != TASK_TYPE_FLOW) {
+        return 0;
+    }
+    if (t->period_sec > 0) {
+        return 0; /* 周期任务 —— 全天候 */
+    }
+    return (t->due_at > 0) ? t->due_at : 0;
+}
+
+/**
+ * @brief 两条条件任务的阈值区间有没有重叠。
+ *
+ * 「高于 28 才做」和「低于 25 才做」—— 中间 25~28 度谁都不做，不冲突，
+ * 这正是恒温器的两条规则，不该被当成打架。
+ * 「高于 28」和「高于 26」—— 26.5 度时两条都成立，会打架。
+ */
+static bool cond_overlap(const task_t *a, const task_t *b)
+{
+    if (a->cond_above && b->cond_above) {
+        return true; /* 都「高于」→ 总有同时成立的时候 */
+    }
+    if (!a->cond_above && !b->cond_above) {
+        return true; /* 都「低于」→ 同上 */
+    }
+    if (a->cond_above) {
+        /* a: 高于 Ta，b: 低于 Tb → 存在同时成立的值 iff Ta < Tb */
+        return a->cond_temp < b->cond_temp;
+    }
+    return b->cond_temp < a->cond_temp;
+}
+
+/**
+ * @brief 两条任务会不会抢同一个输出。
+ *
+ * @return true = 会抢
+ */
+bool arb_tasks_conflict(const task_t *a, const task_t *b)
+{
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    if (a->group_id == b->group_id) {
+        return false; /* 同一条需求的几个分支，不算互相打架 */
+    }
+
+    bool a_cond = (a->type == TASK_TYPE_COND);
+    bool b_cond = (b->type == TASK_TYPE_COND);
+
+    if (a_cond && b_cond) {
+        if (!cond_overlap(a, b)) {
+            return false;
+        }
+    } else if (a_cond || b_cond) {
+        /* 条件任务在它满足的时候随时可能触发 → 跟什么都算撞 */
+    } else {
+        /* 两个都是「只此一次」：比完整的到期时刻 ——
+           「今天09:00一次」和「明天09:00一次」时刻一样但不是同一天，不算撞。 */
+        int64_t da = task_oneshot_due(a);
+        int64_t db = task_oneshot_due(b);
+        if (da > 0 && db > 0) {
+            int64_t diff = (da > db) ? (da - db) : (db - da);
+            if (diff > 60) {
+                return false; /* 差超过一分钟，撞不上 */
+            }
+        } else {
+            int ma = task_fire_minute(a);
+            int mb = task_fire_minute(b);
+            if (ma >= 0 && mb >= 0 && ma != mb) {
+                return false; /* 不同的分钟，撞不上 */
+            }
+            /* 有一个是全天候周期任务 → 撞 */
+        }
+    }
+
+    for (int r = 0; r < ARB_RES_COUNT; r++) {
+        if (arb_task_touches(a, (uint8_t)r) && arb_task_touches(b, (uint8_t)r)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief 找出会跟新任务抢同一个输出的既有任务。
+ *
+ * 在**建任务的当下**查 —— 用户刚说了一句就告诉他「这条跟那条打架」，
+ * 比等几分钟真的打起来再解释强得多。
+ *
+ * @param new_task 新任务
+ * @param table    既有任务表（调用方持有锁）
+ * @param count    表里的条数
+ * @param out      输出：冲突任务的标题（可传 NULL）
+ * @param out_len  输出缓冲长度
+ * @param out_res  输出：冲突的是哪个资源（可传 NULL）
+ * @return 冲突任务的编号；没有冲突返回 0
+ */
+uint32_t arb_find_conflict(const task_t *new_task, const task_t *table, int count,
+                           char *out, size_t out_len, int *out_res)
+{
+    if (new_task == NULL || table == NULL) {
+        return 0;
+    }
+    for (int i = 0; i < count; i++) {
+        if (!arb_tasks_conflict(new_task, &table[i])) {
+            continue;
+        }
+        /* 找出具体撞的是哪个资源，好告诉用户 */
+        int res = -1;
+        for (int r = 0; r < ARB_RES_COUNT; r++) {
+            if (arb_task_touches(new_task, (uint8_t)r) &&
+                arb_task_touches(&table[i], (uint8_t)r)) {
+                res = r;
+                break;
+            }
+        }
+        if (out != NULL && out_len > 0) {
+            snprintf(out, out_len, "%s", table[i].title);
+        }
+        if (out_res != NULL) {
+            *out_res = res;
+        }
+        return table[i].id;
+    }
+    return 0;
+}

@@ -9,7 +9,11 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "arb.h"
+#include "esp_log.h"
 #include "task_internal.h"
+
+static const char *TAG = "task";
 
 /* ---------------------------------------------------------------- 状态 */
 
@@ -60,6 +64,94 @@ static task_now_cb_t s_now_cb;
 /** 执行完毕的通知出口。 */
 static task_notify_cb_t s_notify_cb;
 static void *s_notify_ctx;
+
+/**
+ * @brief 待落盘的任务：改过的要存，删掉的要删。
+ *
+ * NVS 写一次要几毫秒到几十毫秒（可能要擦页），**不能拿着任务表的锁写** ——
+ * 那会让网页和会话线程一起卡住。所以改动的任务编号先记在这儿，
+ * 出了锁再统一写（task_flush_pending）。
+ *
+ * 清单本身由任务表的锁保护：记的时候一定持着锁。
+ */
+static uint32_t s_pend_save[TASK_MAX];
+static int s_pend_save_count;
+static uint32_t s_pend_remove[TASK_MAX];
+static int s_pend_remove_count;
+
+/**
+ * @brief 往待落盘清单里加一条（同一个 id 只留一份）。
+ *
+ * 去重是有必要的：调度线程一轮里可能对同一条任务标记好几次
+ * （改了状态、又标记删除），不去重就会重复写 NVS —— 一次 nvs_commit
+ * 可能是几毫秒到几十毫秒，重复写既慢又磨 flash。
+ */
+static bool pend_add(uint32_t *list, int *count, int max, uint32_t id)
+{
+    for (int i = 0; i < *count; i++) {
+        if (list[i] == id) {
+            return true; /* 已经有了 */
+        }
+    }
+    if (*count >= max) {
+        return false;
+    }
+    list[(*count)++] = id;
+    return true;
+}
+
+/** 记一条「这条任务改了，要落盘」（调用方持有锁）。 */
+void task_mark_save(uint32_t id)
+{
+    if (!pend_add(s_pend_save, &s_pend_save_count,
+                  (int)(sizeof(s_pend_save) / sizeof(s_pend_save[0])), id)) {
+        /* 清单满了 —— 这条改动就丢在内存里了，重启后没了。
+           绝不能一声不响：用户改了任务发现重启后又变回去，会以为设备有鬼。 */
+        ESP_LOGE(TAG, "待落盘清单满了，任务 %u 的改动这次没写进 NVS", (unsigned)id);
+    }
+}
+
+/** 记一条「这条任务没了，NVS 里也要删」（调用方持有锁）。 */
+void task_mark_remove(uint32_t id)
+{
+    if (!pend_add(s_pend_remove, &s_pend_remove_count,
+                  (int)(sizeof(s_pend_remove) / sizeof(s_pend_remove[0])), id)) {
+        ESP_LOGE(TAG, "待落盘清单满了，任务 %u 的删除没写进 NVS", (unsigned)id);
+    }
+}
+
+/**
+ * @brief 把攒着的改动写进 NVS。
+ *
+ * **必须在没拿任务表锁的时候调** —— NVS 写要几毫秒到几十毫秒。
+ */
+void task_flush_pending(void)
+{
+    uint32_t saves[TASK_MAX];
+    uint32_t removes[TASK_MAX];
+    int ns;
+    int nr;
+
+    task_lock();
+    ns = s_pend_save_count;
+    nr = s_pend_remove_count;
+    memcpy(saves, s_pend_save, (size_t)ns * sizeof(uint32_t));
+    memcpy(removes, s_pend_remove, (size_t)nr * sizeof(uint32_t));
+    s_pend_save_count = 0;
+    s_pend_remove_count = 0;
+    task_unlock();
+
+    /* 先存后删：一条任务这一轮既被改又被删，存完再删才是最终状态 */
+    for (int i = 0; i < ns; i++) {
+        task_t snap;
+        if (task_snapshot(saves[i], &snap)) {
+            task_store_save(&snap);
+        }
+    }
+    for (int i = 0; i < nr; i++) {
+        task_store_remove(removes[i]);
+    }
+}
 
 /* ---------------------------------------------------------------- 小工具 */
 
@@ -465,16 +557,25 @@ int task_slot_count(void)
 
 int task_count(void)
 {
-    return s_count;
+    task_lock();
+    int n = s_count;
+    task_unlock();
+    return n;
 }
 
 esp_err_t task_get_at(int index, task_t *out)
 {
-    if (out == NULL || index < 0 || index >= s_count) {
-        return ESP_ERR_NOT_FOUND;
+    if (out == NULL) {
+        return ESP_ERR_INVALID_ARG;
     }
-    *out = s_tasks[index];
-    return ESP_OK;
+    task_lock();
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    if (index >= 0 && index < s_count) {
+        *out = s_tasks[index];
+        err = ESP_OK;
+    }
+    task_unlock();
+    return err;
 }
 
 esp_err_t task_get(uint32_t id, task_t *out)
@@ -482,13 +583,17 @@ esp_err_t task_get(uint32_t id, task_t *out)
     if (out == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+    task_lock();
+    esp_err_t err = ESP_ERR_NOT_FOUND;
     for (int i = 0; i < s_count; i++) {
         if (s_tasks[i].id == id) {
             *out = s_tasks[i];
-            return ESP_OK;
+            err = ESP_OK;
+            break;
         }
     }
-    return ESP_ERR_NOT_FOUND;
+    task_unlock();
+    return err;
 }
 
 int task_list(task_t *out, int max)
@@ -496,8 +601,10 @@ int task_list(task_t *out, int max)
     if (out == NULL || max <= 0) {
         return 0;
     }
+    task_lock();
     int n = (s_count < max) ? s_count : max;
     memcpy(out, s_tasks, (size_t)n * sizeof(task_t));
+    task_unlock();
     return n;
 }
 
@@ -864,17 +971,18 @@ void task_describe_user_one(int index, char *out, size_t len)
         return;
     }
     out[0] = '\0';
+    task_lock();
     card_parts_t p;
     card_parts(index, &p);
-    if (p.title[0] == '\0') {
-        return;
+    if (p.title[0] != '\0') {
+        if (p.is_flow) {
+            /* 流程任务：一步一步列出来 */
+            snprintf(out, len, "「%s」（%s · %s）%s", p.title, p.types, p.state, p.body);
+        } else {
+            snprintf(out, len, "「%s」（%s · %s）· %s", p.title, p.types, p.state, p.line);
+        }
     }
-    if (p.is_flow) {
-        /* 流程任务：一步一步列出来 */
-        snprintf(out, len, "「%s」（%s · %s）%s", p.title, p.types, p.state, p.body);
-    } else {
-        snprintf(out, len, "「%s」（%s · %s）· %s", p.title, p.types, p.state, p.line);
-    }
+    task_unlock();
 }
 
 /**
@@ -899,6 +1007,7 @@ int task_describe_user(char *out, size_t len)
     out[0] = '\0';
     size_t o = 0;
 
+    task_lock();
     for (int i = 0; i < s_queue_count; i++) {
         card_parts_t p;
         card_parts(i, &p);
@@ -920,7 +1029,9 @@ int task_describe_user(char *out, size_t len)
         o += (size_t)n;
         out[o] = '\0';
     }
-    return s_queue_count;
+    int count = s_queue_count;
+    task_unlock();
+    return count;
 }
 
 
@@ -940,6 +1051,7 @@ int task_describe(char *out, size_t len)
     }
     out[0] = '\0';
     size_t o = 0;
+    task_lock();
 
     /* 按队列顺序输出 —— 队列第几张卡片就是任务栏的第几号 */
     for (int g = 0; g < s_queue_count; g++) {
@@ -991,7 +1103,9 @@ int task_describe(char *out, size_t len)
             out[o] = '\0';
         }
     }
-    return s_queue_count;
+    int count = s_queue_count;
+    task_unlock();
+    return count;
 }
 
 /**
@@ -1010,7 +1124,7 @@ static void reclaim(void)
         memmove(&s_tasks[i], &s_tasks[i + 1],
                 (size_t)(s_count - i - 1) * sizeof(task_t));
         s_count--;
-        task_store_remove(dead);
+        task_mark_remove(dead);
         return;
     }
 }
@@ -1157,21 +1271,22 @@ static esp_err_t add_rule(task_req_t *req, uint32_t group_id, uint32_t pos, uint
     slot->pos = pos;
     s_count++;
 
-    task_store_save(slot);
+    task_mark_save(slot->id);
     if (out_id != NULL) {
         *out_id = slot->id;
     }
     return ESP_OK;
 }
 
-esp_err_t task_add(task_req_t *req, uint32_t *out_id)
+/**
+ * @brief 建任务（**调用方持有锁**）。
+ *
+ * @param conflict  输出：跟别的任务撞上了就填一句人话（没撞就是空）
+ * @param conflict_len conflict 缓冲长度
+ */
+static esp_err_t task_add_locked(task_req_t *req, uint32_t *out_id,
+                                 char *conflict, size_t conflict_len)
 {
-    char reason[72];
-    esp_err_t err = task_check(req, reason, sizeof(reason));
-    if (err != ESP_OK) {
-        return err;
-    }
-
     /* 组号没给就自己开一个 —— 单独建的一条任务自成一组 */
     if (req->group_id == 0) {
         req->group_id = task_group_alloc();
@@ -1209,7 +1324,7 @@ esp_err_t task_add(task_req_t *req, uint32_t *out_id)
     }
 
     uint32_t rule_id = 0;
-    err = add_rule(req, req->group_id, pos, &rule_id);
+    esp_err_t err = add_rule(req, req->group_id, pos, &rule_id);
     if (err != ESP_OK) {
         /* 规则没建成 —— 刚给新需求占的队列格子还回去 */
         if (s_queue[idx].task_count == 0) {
@@ -1223,10 +1338,59 @@ esp_err_t task_add(task_req_t *req, uint32_t *out_id)
     if (out_id != NULL) {
         *out_id = rule_id;
     }
+
+    /* 冲突检测：刚建的任务跟表里已有的任务抢不抢同一个输出。
+     *
+     * 撞上了**不拦** —— 用户同时留「定时开」和「温度高就关」是常事，
+     * 拦了他就没法用了。但要告诉他一声：真撞上时按什么规则算，
+     * 他心里有数。用完仲裁器（arb.c）算，跟运行时的判定是同一套规则。 */
+    if (conflict != NULL && conflict_len > 0 && s_count > 0) {
+        const task_t *fresh = &s_tasks[s_count - 1];
+        char other[TASK_TITLE_MAX];
+        int res = -1;
+        uint32_t other_id =
+            arb_find_conflict(fresh, s_tasks, s_count, other, sizeof(other), &res);
+        if (other_id != 0) {
+            snprintf(conflict, conflict_len,
+                     "⚠️ 注意：任务「%s」和任务「%s」都要动%s，时间上可能撞上。"
+                     "真撞上时按「触发时刻、后说的需求」定先后，一般是后说的赢。",
+                     other, fresh->title,
+                     (res >= 0) ? arb_res_name((uint8_t)res) : "同一个输出");
+        }
+    }
     return ESP_OK;
 }
 
-esp_err_t task_delete(uint32_t id)
+esp_err_t task_add(task_req_t *req, uint32_t *out_id)
+{
+    char reason[72];
+    esp_err_t err = task_check(req, reason, sizeof(reason));
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    char conflict[320] = {0};
+
+    task_lock();
+    err = task_add_locked(req, out_id, conflict, sizeof(conflict));
+    task_unlock();
+    task_flush_pending(); /* NVS 写在锁外 */
+
+    /* 任务变了 —— 之前那个「互相顶」可能已经不存在了，把熔断解开 */
+    arb_unfreeze_all();
+
+    /* 冲突提示**出了锁再发**：通知回调会去拿会话线程的锁，
+       而会话线程建提示词时又会拿任务表的锁 —— 两把锁反着拿会死锁。 */
+    if (conflict[0] != '\0') {
+        task_notify(conflict);
+    }
+    return err;
+}
+
+/**
+ * @brief 删掉一条任务（**只动内存，不碰 NVS**）。调用方必须持有锁。
+ */
+static esp_err_t task_delete_locked(uint32_t id)
 {
     for (int i = 0; i < s_count; i++) {
         if (s_tasks[i].id != id) {
@@ -1236,7 +1400,7 @@ esp_err_t task_delete(uint32_t id)
         memmove(&s_tasks[i], &s_tasks[i + 1],
                 (size_t)(s_count - i - 1) * sizeof(task_t));
         s_count--;
-        task_store_remove(id);
+        task_mark_remove(id);
         /* 这条需求底下没规则了 → 卡片也撤掉（任务栏少一张卡） */
         if (group_rule_count(gid) == 0) {
             int idx = queue_find(gid);
@@ -1249,15 +1413,38 @@ esp_err_t task_delete(uint32_t id)
     return ESP_ERR_NOT_FOUND;
 }
 
+esp_err_t task_delete(uint32_t id)
+{
+    task_lock();
+    esp_err_t err = task_delete_locked(id);
+    task_unlock();
+    task_flush_pending(); /* NVS 写在锁外：写一次要几毫秒到几十毫秒 */
+
+    /* 任务没了 —— 之前那个「互相顶」可能已经不存在了，把熔断解开 */
+    arb_unfreeze_all();
+    return err;
+}
+
+esp_err_t task_delete_deferred(uint32_t id)
+{
+    task_lock();
+    esp_err_t err = task_delete_locked(id);
+    task_unlock();
+    return err;
+}
+
 esp_err_t task_set_paused(uint32_t id, bool paused)
 {
+    task_lock();
+    esp_err_t err = ESP_ERR_NOT_FOUND;
     for (int i = 0; i < s_count; i++) {
         if (s_tasks[i].id != id) {
             continue;
         }
         /* 流程任务跑到一半不能暂停 —— 它正站在某一步的中间 */
         if (s_tasks[i].state == TASK_ST_RUNNING) {
-            return ESP_ERR_INVALID_STATE;
+            err = ESP_ERR_INVALID_STATE;
+            break;
         }
         s_tasks[i].state = paused ? TASK_ST_PAUSED : TASK_ST_PENDING;
         /* 恢复时重新武装条件任务 —— 不然暂停期间一直满足的条件，
@@ -1266,10 +1453,14 @@ esp_err_t task_set_paused(uint32_t id, bool paused)
             s_tasks[i].cond_since = 0;
             s_tasks[i].cond_fired = 0;
         }
-        task_commit(id);
-        return ESP_OK;
+        err = ESP_OK;
+        break;
     }
-    return ESP_ERR_NOT_FOUND;
+    task_unlock();
+    if (err == ESP_OK) {
+        task_commit(id); /* 落盘在锁外 */
+    }
+    return err;
 }
 
 /* ---------------------------------------------------------------- 需求组 */
@@ -1284,12 +1475,17 @@ uint32_t task_group_alloc(void)
  */
 int task_group_count(void)
 {
-    return s_queue_count;
+    task_lock();
+    int n = s_queue_count;
+    task_unlock();
+    return n;
 }
 
 int task_group_seq_of(uint32_t group_id)
 {
+    task_lock();
     int idx = queue_find(group_id);
+    task_unlock();
     return (idx < 0) ? 0 : idx + 1;
 }
 
@@ -1298,11 +1494,14 @@ esp_err_t task_group_id_at(int seq, uint32_t *out_gid)
     if (out_gid == NULL || seq < 1) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (seq > s_queue_count) {
-        return ESP_ERR_NOT_FOUND;
+    task_lock();
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    if (seq <= s_queue_count) {
+        *out_gid = s_queue[seq - 1].group_id;
+        err = ESP_OK;
     }
-    *out_gid = s_queue[seq - 1].group_id;
-    return ESP_OK;
+    task_unlock();
+    return err;
 }
 
 esp_err_t task_group_at(int index, task_group_t *out)
@@ -1310,49 +1509,60 @@ esp_err_t task_group_at(int index, task_group_t *out)
     if (out == NULL || index < 0) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (index >= s_queue_count) {
-        return ESP_ERR_NOT_FOUND;
-    }
-    const task_card_t *card = &s_queue[index];
+    task_lock();
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    if (index < s_queue_count) {
+        const task_card_t *card = &s_queue[index];
 
-    memset(out, 0, sizeof(*out));
-    out->group_id = card->group_id;
-    out->task_count = card->task_count;
-    memcpy(out->task_ids, card->task_ids, sizeof(out->task_ids));
-    memcpy(out->title, card->title, sizeof(out->title));
-    memcpy(out->source, card->source, sizeof(out->source));
+        memset(out, 0, sizeof(*out));
+        out->group_id = card->group_id;
+        out->task_count = card->task_count;
+        memcpy(out->task_ids, card->task_ids, sizeof(out->task_ids));
+        memcpy(out->title, card->title, sizeof(out->title));
+        memcpy(out->source, card->source, sizeof(out->source));
 
-    /* 类型和状态**现算**：规则被暂停了，卡片就该显示「已暂停」，
-       卡片里不存这两样，免得两处对不上。 */
-    for (int i = 0; i < card->task_count; i++) {
-        for (int j = 0; j < s_count; j++) {
-            if (s_tasks[j].id != card->task_ids[i]) {
-                continue;
+        /* 类型和状态**现算**：规则被暂停了，卡片就该显示「已暂停」，
+           卡片里不存这两样，免得两处对不上。 */
+        for (int i = 0; i < card->task_count; i++) {
+            for (int j = 0; j < s_count; j++) {
+                if (s_tasks[j].id != card->task_ids[i]) {
+                    continue;
+                }
+                out->type_mask |= (uint8_t)(1u << s_tasks[j].type);
+                out->state_mask |= (uint8_t)(1u << s_tasks[j].state);
+                break;
             }
-            out->type_mask |= (uint8_t)(1u << s_tasks[j].type);
-            out->state_mask |= (uint8_t)(1u << s_tasks[j].state);
-            break;
         }
+        err = ESP_OK;
     }
-    return ESP_OK;
+    task_unlock();
+    return err;
 }
 
 esp_err_t task_delete_group(uint32_t group_id)
 {
+    uint32_t ids[TASK_RULES_PER_GROUP_MAX];
+    int n = 0;
+
+    task_lock();
     int idx = queue_find(group_id);
     if (idx < 0) {
+        task_unlock();
         return ESP_ERR_NOT_FOUND;
     }
     /* 先把卡片摘下来，再删它挂着的规则 —— 反过来的话，
-       task_delete() 里「组空了就把卡片抽掉」会跟这里重复动作。 */
-    uint32_t ids[TASK_RULES_PER_GROUP_MAX];
-    int n = s_queue[idx].task_count;
+       task_delete_locked() 里「组空了就把卡片抽掉」会跟这里重复动作。 */
+    n = s_queue[idx].task_count;
     memcpy(ids, s_queue[idx].task_ids, sizeof(ids));
     queue_remove_at(idx);
 
     for (int i = 0; i < n; i++) {
-        task_delete(ids[i]);
+        task_delete_locked(ids[i]);
     }
+    task_unlock();
+
+    /* NVS 写在锁外 */
+    task_flush_pending();
     return ESP_OK;
 }
 
@@ -1397,13 +1607,10 @@ static void old_task_to_req(const task_t *old, task_req_t *req)
     }
 }
 
-esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
-                             char *reason, size_t reason_len)
+static esp_err_t task_modify_group_locked(uint32_t group_id, const task_modify_t *mod,
+                                           char *reason, size_t reason_len,
+                                           char *conflict, size_t conflict_len)
 {
-    if (mod == NULL) {
-        say(reason, reason_len, "改任务的参数是空的");
-        return ESP_ERR_INVALID_ARG;
-    }
 
     /* 老需求在队列里的位置 —— 改完之后新需求要放回这儿 */
     int idx = queue_find(group_id);
@@ -1522,7 +1729,7 @@ esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
     memcpy(old_ids, s_queue[idx].task_ids, sizeof(old_ids));
     queue_remove_at(idx);
     for (int i = 0; i < n; i++) {
-        task_delete(old_ids[i]);
+        task_delete_locked(old_ids[i]);
     }
 
     /* ③ 新卡片插回原来的位置 —— 任务栏里第几条没变 */
@@ -1535,7 +1742,49 @@ esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
     card.task_ids[card.task_count++] = new_rule;
     queue_insert_at(idx, &card);
 
+    /* 冲突检测：改完的新任务跟别的任务抢不抢同一个输出（跟建任务时同一套规则） */
+    if (conflict != NULL && conflict_len > 0 && s_count > 0) {
+        const task_t *fresh = &s_tasks[s_count - 1];
+        char other[TASK_TITLE_MAX];
+        int res = -1;
+        uint32_t other_id =
+            arb_find_conflict(fresh, s_tasks, s_count, other, sizeof(other), &res);
+        if (other_id != 0) {
+            snprintf(conflict, conflict_len,
+                     "⚠️ 注意：任务「%s」和任务「%s」都要动%s，时间上可能撞上。"
+                     "真撞上时按「触发时刻、后说的需求」定先后，一般是后说的赢。",
+                     other, fresh->title,
+                     (res >= 0) ? arb_res_name((uint8_t)res) : "同一个输出");
+        }
+    }
     return ESP_OK;
+}
+
+esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
+                             char *reason, size_t reason_len)
+{
+    if (mod == NULL) {
+        say(reason, reason_len, "改任务的参数是空的");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char conflict[320] = {0};
+
+    task_lock();
+    esp_err_t err = task_modify_group_locked(group_id, mod, reason, reason_len,
+                                              conflict, sizeof(conflict));
+    task_unlock();
+    task_flush_pending(); /* NVS 写在锁外 */
+
+    /* 任务变了 —— 之前那个「互相顶」可能已经不存在了，把熔断解开 */
+    arb_unfreeze_all();
+
+    /* 冲突提示**出了锁再发**：通知回调会去拿会话线程的锁，
+       而会话线程建提示词时又会拿任务表的锁 —— 两把锁反着拿会死锁。 */
+    if (conflict[0] != '\0') {
+        task_notify(conflict);
+    }
+    return err;
 }
 
 /**
@@ -1548,18 +1797,28 @@ esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
  */
 void task_clear_all(int *out_groups, int *out_rules)
 {
-    int groups = s_queue_count;
-    int rules = s_count;
+    uint32_t dead[TASK_MAX];
+    int n = 0;
+    int groups;
+    int rules;
+
+    task_lock();
+    groups = s_queue_count;
+    rules = s_count;
 
     for (int i = s_count - 1; i >= 0; i--) {
-        uint32_t dead = s_tasks[i].id;
+        dead[n++] = s_tasks[i].id;
         memmove(&s_tasks[i], &s_tasks[i + 1],
                 (size_t)(s_count - i - 1) * sizeof(task_t));
         s_count--;
-        task_store_remove(dead);
+        task_mark_remove(dead[i]);
     }
     s_queue_count = 0;
     memset(s_queue, 0, sizeof(s_queue));
+    task_unlock();
+
+    /* NVS 写在锁外 */
+    task_flush_pending();
 
     /* 组号不复用（s_next_group 不动）—— 复用会让日志里的组号对不上 */
     if (out_groups != NULL) {
@@ -1570,7 +1829,7 @@ void task_clear_all(int *out_groups, int *out_rules)
     }
 }
 
-esp_err_t task_set_group_paused(uint32_t group_id, bool paused)
+static esp_err_t task_set_group_paused_locked(uint32_t group_id, bool paused)
 {
     int idx = queue_find(group_id);
     if (idx < 0) {
@@ -1629,21 +1888,68 @@ esp_err_t task_set_group_paused(uint32_t group_id, bool paused)
                 s_tasks[j].cond_since = 0;
                 s_tasks[j].cond_fired = 0;
             }
-            task_commit(rid);
+            task_mark_save(rid);
             break;
         }
     }
     return ESP_OK;
 }
 
-void task_commit(uint32_t id)
+esp_err_t task_set_group_paused(uint32_t group_id, bool paused)
 {
+    task_lock();
+    esp_err_t err = task_set_group_paused_locked(group_id, paused);
+    task_unlock();
+    if (err == ESP_OK) {
+        task_flush_pending(); /* NVS 写在锁外 */
+    }
+    return err;
+}
+
+bool task_snapshot(uint32_t id, task_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    bool found = false;
+    task_lock();
     for (int i = 0; i < s_count; i++) {
         if (s_tasks[i].id == id) {
-            task_store_save(&s_tasks[i]);
-            return;
+            *out = s_tasks[i];
+            found = true;
+            break;
         }
     }
+    task_unlock();
+    return found;
+}
+
+bool task_title_of(uint32_t id, char *out, size_t len)
+{
+    if (out == NULL || len == 0) {
+        return false;
+    }
+    bool found = false;
+    task_lock();
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].id == id) {
+            snprintf(out, len, "%s", s_tasks[i].title);
+            found = true;
+            break;
+        }
+    }
+    task_unlock();
+    return found;
+}
+
+void task_commit(uint32_t id)
+{
+    /* 落盘在锁外：NVS 写一次要几毫秒到几十毫秒，
+       不能拿着任务表的锁写 —— 那会让网页和会话线程一起卡住。 */
+    task_lock();
+    task_mark_save(id);
+    task_unlock();
+    task_flush_pending();
 }
 
 task_t *task_table(int *max)
@@ -1723,7 +2029,7 @@ static void drop_overflow_groups(void)
                 memmove(&s_tasks[j], &s_tasks[j + 1],
                         (size_t)(s_count - j - 1) * sizeof(task_t));
                 s_count--;
-                task_store_remove(dead);
+                task_mark_remove(dead);
                 continue;
             }
             j++;
@@ -2015,7 +2321,17 @@ void task_set_notify_cb(task_notify_cb_t cb, void *ctx)
 
 void task_notify(const char *text)
 {
-    if (s_notify_cb != NULL && text != NULL && text[0] != '\0') {
-        s_notify_cb(text, s_notify_ctx);
+    if (s_notify_cb == NULL || text == NULL || text[0] == '\0') {
+        return;
     }
+    /* ⚠️ 拿着任务表的锁发通知 = 死锁。
+     *
+     * 通知回调会去拿会话线程的锁，而会话线程建提示词时又会拿任务表的锁 ——
+     * 两把锁反着拿，两个线程一起卡死。所以这里直接拦下来。
+     * （会话线程那边是「s_lock → task_lock」，所以任务表锁绝不能反过来拿 s_lock。） */
+    if (task_lock_held_by_me()) {
+        ESP_LOGE(TAG, "拿着任务表的锁发通知会死锁，已拦下：%s", text);
+        return;
+    }
+    s_notify_cb(text, s_notify_ctx);
 }

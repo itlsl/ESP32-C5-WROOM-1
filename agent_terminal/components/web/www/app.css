@@ -548,6 +548,20 @@ select:focus-visible {
 
 .btn-secondary:active { background: var(--surface); }
 
+/* 危险操作（清数据）用红色，和普通操作区分开 */
+.btn-danger { background: var(--danger); color: #fff; }
+.btn-danger:active { background: #9a3434; }
+
+/* 恢复出厂页：两个按钮并排，中间留缝 */
+.factory-actions {
+  display: flex;
+  gap: 12px;
+}
+.factory-actions .btn {
+  width: auto;
+  flex: 1;
+}
+
 /* ------------------------------------------------------------ 热点列表 */
 /* 控制台的「配置网络」和配网页共用这一套组件 */
 

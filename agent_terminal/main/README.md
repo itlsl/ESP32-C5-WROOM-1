@@ -4,6 +4,10 @@
 
 ## 初始化顺序
 
+0. `esp_ota_mark_app_valid_cancel_rollback()` —— **必须是第一件事**。
+   新固件起来了，告诉 bootloader「我活了」，别回滚到旧分区。
+   放这么前面是因为：放后面的话 `app_main` 之前就崩掉的话没人喊，
+   bootloader 会认定新固件不行。详见 `components/web/README.md` 的「固件升级（OTA）」。
 1. `bsp_init()` —— LED、BOOT 键、共享 I2C 总线（温度模块在这条线上）
 2. `display_init()` —— 显示屏（面板 + 背光通路）
 3. `sensor_init()` / `relay_init()`
@@ -12,7 +16,7 @@
 6. `net_init()` + `net_start()` —— WiFi APSTA（配网热点 + 外部热点）与 captive DNS
 7. `task_init()` —— 定时/条件/流程任务 + 调度器（要 NVS 先就绪）
 8. `llm_init()` + `agent_init()` —— 模型客户端与智能体会话编排
-9. `web_start()` —— HTTP :80（配网 / 状态 / 继电器 / 聊天）
+9. `web_start()` —— HTTP :80（配网 / 状态 / 继电器 / 聊天 / 固件升级）
 10. `display_backlight_set(true)` —— 背光（放在 WiFi 之后，避免电流叠加触发棕断）
 11. `app_init()` —— 建状态机任务
 12. 点亮状态灯

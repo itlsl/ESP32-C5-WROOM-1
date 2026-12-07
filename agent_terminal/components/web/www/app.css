@@ -1016,3 +1016,43 @@ select:focus-visible {
     scroll-behavior: auto !important;
   }
 }
+
+/* ------------------------------------------------------------ 固件升级 */
+/* 选固件的按钮：浏览器默认的 file input 在手机上很难点，统一成一块可点的区域 */
+.ota-file {
+  width: 100%;
+  padding: 12px;
+  border: 1px dashed var(--hairline);
+  border-radius: 12px;
+  background: var(--surface);
+  font-size: 14px;
+  color: var(--steel);
+}
+
+/* 上传进度条：原生 <progress> 各浏览器默认样式不一样，统一成细长条 */
+.ota-bar {
+  width: 100%;
+  height: 8px;
+  margin: 4px 0 16px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  overflow: hidden;
+}
+
+.ota-bar::-webkit-progress-bar {
+  border-radius: 999px;
+  background: var(--surface-soft);
+}
+
+.ota-bar::-webkit-progress-value {
+  border-radius: 999px;
+  background: var(--primary);
+}
+
+.ota-bar::-moz-progress-bar {
+  border-radius: 999px;
+  background: var(--primary);
+}

@@ -16,9 +16,12 @@
 #include "app.h"
 #include "bsp.h"
 #include "cJSON.h"
+#include "esp_app_format.h"
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
 #include "factory_reset.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -1236,6 +1239,165 @@ static esp_err_t api_factory_reset_apply_post(httpd_req_t *req)
     return factory_reset_post_common(req, false);
 }
 
+/* ---------------------------------------------------------------- 固件 OTA */
+
+/* 固件是边收边写 flash 的，不能整块读进内存：
+   当前固件 1.2MB，整块读进来会把堆吃光。 */
+#define OTA_CHUNK_SIZE 4096
+
+/* 升级成功后等这么久再重启，让浏览器把响应先收完。
+   不能在 handler 里直接 esp_restart()：响应还没发出去，浏览器会以为
+   上传失败，而固件其实已经切好了 —— 用户会以为升级没成，再传一次。 */
+#define OTA_RESTART_DELAY_MS 1500
+
+/** 升级成功后延时重启。 */
+static void ota_restart_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(OTA_RESTART_DELAY_MS));
+    ESP_LOGI(TAG, "新固件已就绪，重启");
+    esp_restart();
+}
+
+/** 回一个 500 + JSON 错误，前端直接显示 msg。 */
+static void ota_reply_error(httpd_req_t *req, const char *msg)
+{
+    char json[160];
+    snprintf(json, sizeof(json), "{\"ok\":false,\"msg\":\"%s\"}", msg);
+    httpd_resp_set_status(req, "500 Internal Server Error");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, json);
+}
+
+/**
+ * GET /api/ota —— 当前版本、编译时间、正在跑哪个分区、下次升级写哪个分区。
+ */
+static esp_err_t ota_info_get(httpd_req_t *req)
+{
+    const esp_app_desc_t *app = esp_app_get_description();
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+
+    char json[360];
+    snprintf(json, sizeof(json),
+             "{\"version\":\"%s\",\"built\":\"%s %s\",\"project\":\"%s\","
+             "\"running\":\"%s\",\"next\":\"%s\",\"next_size\":%u}",
+             app->version, app->date, app->time, app->project_name,
+             running ? running->label : "?",
+             next ? next->label : "",
+             next ? (unsigned)next->size : 0u);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, json);
+    return ESP_OK;
+}
+
+/**
+ * POST /api/ota —— 接收一个 app 固件（.bin）并写进另一个 app 分区。
+ *
+ * 请求体就是固件本身（application/octet-stream），边收边写 flash，
+ * 不整块读进内存 —— 固件 1.2MB，整块读进来会把内存吃光。
+ *
+ * 流程：esp_ota_begin（擦目标分区）→ 循环 recv + esp_ota_write →
+ * esp_ota_end（校验镜像）→ esp_ota_set_boot_partition → 延时重启。
+ *
+ * 任何一步失败都**不改启动分区**，设备继续跑现在的固件：
+ * 写一半断电、传错文件、校验不过，都只是这次升级作废，不会变砖。
+ */
+static esp_err_t ota_upload_post(httpd_req_t *req)
+{
+    int total = req->content_len;
+    if (total <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "空请求体");
+        return ESP_OK;
+    }
+
+    const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
+    if (target == NULL) {
+        ESP_LOGE(TAG, "没有可用的升级分区（分区表里缺 ota_1？）");
+        ota_reply_error(req, "没有可用的升级分区");
+        return ESP_OK;
+    }
+    if ((size_t)total > target->size) {
+        ESP_LOGE(TAG, "固件 %d 字节，超过升级分区 %u 字节", total, (unsigned)target->size);
+        ota_reply_error(req, "固件比升级分区还大");
+        return ESP_OK;
+    }
+
+    ESP_LOGI(TAG, "开始 OTA：%d 字节 → 分区 %s（容量 %u 字节）",
+             total, target->label, (unsigned)target->size);
+
+    char *buf = malloc(OTA_CHUNK_SIZE);
+    if (buf == NULL) {
+        ota_reply_error(req, "内存不足");
+        return ESP_OK;
+    }
+
+    esp_ota_handle_t handle = 0;
+    esp_err_t err = esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin 失败: %s", esp_err_to_name(err));
+        free(buf);
+        ota_reply_error(req, "升级分区擦除失败");
+        return ESP_OK;
+    }
+
+    /* 擦 1.9MB 分区要好几秒，这期间 flash 缓存被挂起、别的任务跑不动。
+       任务看门狗已放宽到 10 秒（sdkconfig.defaults 有说明），
+       正常够用；万一超时被重启，启动分区还没改，
+       设备会继续跑旧固件 —— 升级作废但不变砖。 */
+    int received = 0;
+    while (received < total) {
+        int want = total - received;
+        if (want > OTA_CHUNK_SIZE) {
+            want = OTA_CHUNK_SIZE;
+        }
+
+        int n = httpd_req_recv(req, buf, want);
+        if (n <= 0) {
+            if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+                continue;   /* 客户端只是慢，接着等 */
+            }
+            ESP_LOGE(TAG, "接收中断（已收 %d/%d 字节）", received, total);
+            esp_ota_abort(handle);
+            free(buf);
+            ota_reply_error(req, "接收中断");
+            return ESP_OK;
+        }
+
+        err = esp_ota_write(handle, buf, n);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_ota_write 失败: %s", esp_err_to_name(err));
+            esp_ota_abort(handle);
+            free(buf);
+            ota_reply_error(req, "写入 flash 失败");
+            return ESP_OK;
+        }
+        received += n;
+    }
+    free(buf);
+
+    err = esp_ota_end(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_end 失败: %s", esp_err_to_name(err));
+        ota_reply_error(req, "固件校验失败，不是有效的 app 固件");
+        return ESP_OK;
+    }
+
+    err = esp_ota_set_boot_partition(target);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_set_boot_partition 失败: %s", esp_err_to_name(err));
+        ota_reply_error(req, "切换启动分区失败");
+        return ESP_OK;
+    }
+
+    ESP_LOGI(TAG, "OTA 完成：已写入 %d 字节，下次启动分区 = %s", total, target->label);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"ok\":true}");
+
+    xTaskCreate(ota_restart_task, "ota_restart", 2048, NULL, 5, NULL);
+    return ESP_OK;
+}
+
 /* 门禁包装：这些 handler 都要先过 require_login */
 AUTHED(creds_get)
 AUTHED(wifi_disconnect_post)
@@ -1252,6 +1414,8 @@ AUTHED(llm_key_clear_post)
 AUTHED(llm_test_post)
 AUTHED(llm_test_get)
 AUTHED(api_factory_reset_apply_post)
+AUTHED(ota_info_get)
+AUTHED(ota_upload_post)
 
 /** 未注册路径统一 302 回首页，配上网关探测就会自动弹出配网页。 */
 static esp_err_t captive_redirect(httpd_req_t *req)
@@ -1306,6 +1470,8 @@ static const httpd_uri_t s_routes[] = {
     {.uri = "/api/tasks", .method = HTTP_GET, .handler = tasks_get_authed},
     {.uri = "/api/task/delete", .method = HTTP_POST, .handler = task_delete_post_authed},
     {.uri = "/api/task/pause", .method = HTTP_POST, .handler = task_pause_post_authed},
+    {.uri = "/api/ota", .method = HTTP_GET, .handler = ota_info_get_authed},
+    {.uri = "/api/ota", .method = HTTP_POST, .handler = ota_upload_post_authed},
     {.uri = "/*", .method = HTTP_GET, .handler = captive_redirect},
     {.uri = "/*", .method = HTTP_HEAD, .handler = captive_redirect},
 };
@@ -1329,7 +1495,7 @@ esp_err_t web_start(void)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    /* 路由条数已经 35 条（静态资源 + API + 登录 + 恢复出厂 + 强制门户），
+    /* 路由条数已经 37 条（静态资源 + API + 登录 + 恢复出厂 + OTA + 强制门户），
        给到 48 留余量。少了会在注册最后一条时报 ESP_ERR_HTTPD_HANDLERS_FULL，
        web 根本起不来。 */
     config.max_uri_handlers = 48;

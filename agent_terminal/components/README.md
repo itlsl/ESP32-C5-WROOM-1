@@ -9,7 +9,7 @@
 | [sensor](sensor/README.md) | 温度采集（CN1 上的 NTC，ADC1） | 完成，未标定 |
 | [relay](relay/README.md) | 两路继电器 | 完成 |
 | [net](net/README.md) | WiFi APSTA（配网热点 + 外部连接）+ 凭据管理 + captive DNS | 完成，WebSocket 待接 |
-| [web](web/README.md) | 本地 Web 控制台：状态 / 继电器 / 配网 / **智能体聊天**（HTTP :80，手机端 MiniMax 设计系统） | 完成 |
+| [web](web/README.md) | 本地 Web 控制台：状态 / 继电器 / 配网 / **智能体聊天** / **固件 OTA 升级**（HTTP :80，手机端 MiniMax 设计系统） | 完成 |
 | [llm](llm/README.md) | MiniMax 模型客户端：HTTPS + SSE 流式解析 + Key 存 NVS | 完成 |
 | [agent](agent/README.md) | 智能体会话编排：设备状态快照 + 历史 + 提问与取回 + **工具调用（白名单与参数判定 = 安全边界）** | 完成 |
 | [task](task/README.md) | 任务：定时 / 条件 / 流程三类，**按需求分组显示**，NVS 持久化 + 1 秒调度 | 完成 |
@@ -41,7 +41,7 @@
                         │           │
                ┌────────┴──────┐    │
                │      web      │    │  HTTP :80 → net / relay / sensor / app / agent
-               └────────┬──────┘    │
+               └────────┬──────┘    │  固件 OTA（app_update：双 app 分区）
                         │           │
                ┌────────┴──────┐    │
                │     agent     │    │  会话编排：状态快照 + 历史 + 提问

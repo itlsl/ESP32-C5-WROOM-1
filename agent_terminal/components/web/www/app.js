@@ -27,6 +27,7 @@ const VIEWS = {
   wifi: { title: '网络配置', back: 'settings' },
   llm: { title: '模型配置', back: 'settings' },
   password: { title: '管理密码', back: 'settings' },
+  ota: { title: '固件升级', back: 'settings' },
   factory: { title: '恢复出厂设置', back: 'settings' },
 };
 
@@ -84,6 +85,10 @@ function applyView(name) {
   }
   if (name === 'settings') {
     refreshAuthState();
+    refreshOtaInfo();
+  }
+  if (name === 'ota') {
+    refreshOtaInfo();
   }
   if (name === 'factory') {
     checkRecovery();
@@ -736,3 +741,106 @@ async function savePassword() {
     msg.className = 'tip bad';
   }
 }
+
+/* ------------------------------------------------------------ 固件升级 */
+
+/**
+ * 拉取固件信息：当前版本、编译时间、运行分区、写入分区。
+ *
+ * 设置页的「固件升级」那一行也用这个值 —— 显示版本号，
+ * 一眼能看出设备上跑的是哪一版。
+ */
+async function refreshOtaInfo() {
+  try {
+    const r = await fetch('/api/ota', { cache: 'no-store' });
+    const d = await r.json();
+    $('otaVersion').textContent = d.version || '--';
+    $('otaBuilt').textContent = d.built || '--';
+    $('otaRunning').textContent = d.running || '--';
+    $('otaNext').textContent = d.next ? `${d.next}（${(d.next_size / 1024 / 1024).toFixed(2)}MB）` : '--';
+    $('settingsOta').textContent = d.version || '--';
+  } catch (e) {
+    $('otaVersion').textContent = '--';
+    $('settingsOta').textContent = '--';
+  }
+}
+
+/**
+ * 上传固件。
+ *
+ * 用 XHR 而不是 fetch —— fetch 拿不到上传进度，
+ * 1.2MB 的固件在慢速 WiFi 上要传好几秒，没进度条用户会以为卡死了。
+ *
+ * @param {File} file 固件文件
+ * @returns {Promise} 升级成功 resolve，失败 reject（错误信息在 err.message）
+ */
+function uploadFirmware(file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/ota');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        $('otaBar').value = (e.loaded * 100) / e.total;
+      }
+    };
+    xhr.onload = () => {
+      let d = {};
+      try {
+        d = JSON.parse(xhr.responseText);
+      } catch (err) {
+        /* 回的不是 JSON（比如 500 错误页），按状态码报错 */
+      }
+      if (xhr.status === 200 && d.ok) {
+        resolve(d);
+      } else {
+        reject(new Error(d.msg || `升级失败（HTTP ${xhr.status}）`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('上传中断，请重试'));
+    xhr.onabort = () => reject(new Error('上传已取消'));
+
+    xhr.send(file);
+  });
+}
+
+/**
+ * 走一遍升级：选文件 → 上传 → 等设备重启。
+ */
+async function doOta() {
+  const msg = $('otaMsg');
+  const btn = $('otaUploadBtn');
+  const file = $('otaFile').files[0];
+
+  msg.className = 'tip';
+  if (!file) {
+    msg.textContent = '先选一个固件文件';
+    msg.className = 'tip bad';
+    return;
+  }
+  if (!confirm(`确定用「${file.name}」升级设备？升级中别断电。`)) {
+    return;
+  }
+
+  btn.disabled = true;
+  $('otaBar').hidden = false;
+  $('otaBar').value = 0;
+  msg.textContent = '正在上传…';
+  msg.className = 'tip';
+
+  try {
+    await uploadFirmware(file);
+    $('otaBar').value = 100;
+    msg.textContent = '升级成功，设备即将重启…';
+    msg.className = 'tip ok';
+  } catch (e) {
+    btn.disabled = false;
+    msg.textContent = e.message || '升级失败，请重试';
+    msg.className = 'tip bad';
+  }
+}
+
+$('toOtaBtn').addEventListener('click', () => go('ota'));
+$('otaRefreshBtn').addEventListener('click', refreshOtaInfo);
+$('otaUploadBtn').addEventListener('click', doOta);

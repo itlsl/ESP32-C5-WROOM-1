@@ -14,10 +14,22 @@ CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 
-# 分区表 —— 自定义 partitions.csv：app ~1.9MB + storage(spiffs) ~2.1MB
+# 分区表 —— 自定义 partitions.csv：otadata 8KB + ota_0/ota_1 各 ~1.9MB
+# 两个 app 分区是本地网页 OTA 的前提：一个跑当前固件，另一个写新固件。
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+
+# OTA 回滚保护 —— 新固件起来后必须自己喊一声「我活了」
+# （app_main 里调 esp_ota_mark_app_valid_cancel_rollback()）。
+# 没喊的话，bootloader 认定新固件不行，下次复位自动切回旧分区。
+# 没有这一层的话，新固件一崩设备就彻底开不了机，只能拆回来串口重烧。
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# 任务看门狗 —— 5 秒改 10 秒
+# OTA 擦除 1.9MB 的 app 分区要好几秒，这期间 flash 忙、CPU 取不到指令，
+# idle 任务拿不到 CPU 时间，5 秒会误判成卡死。
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
 
 # 控制台 —— 板上只有原生 USB 一个口，没有 UART 桥接，
 # 日志必须走 USB Serial/JTAG，否则 monitor 什么都收不到。

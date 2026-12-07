@@ -78,8 +78,13 @@ static const char *TAG = "agent";
  * 握手要的 16.7KB 连续块还有 4 倍余量，扣掉 1KB 不影响。
  * ⚠️ 每轮都会打印提示的实际长度（见 build_system_prompt 末尾）——
  * **离上限不到 200 字节就要警觉**。
+ *
+ * 2026-12-07：5120 → 6144。实测固定文字就有 4703 字节，加上任务栏清单
+ * （最多 1024）后是 5727，5120 必然截断。现在 6144 能装下最坏情况
+ * （含收尾轮的 shown_note 共约 5925 字节），提示不再被截。
+ * 多占 1KB 静态内存 —— 值得：截断丢的是规则和示例，模型行为会跟着变。
  */
-#define SYSTEM_MAX 5120
+#define SYSTEM_MAX 6144
 
 /** 会话任务栈：里面跑着 TLS 握手，比别的任务宽。
  *  （加了工具调用后 llm_sse_t 变大了 —— 它在 chat_stream_with 的栈上，
@@ -321,13 +326,33 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
                      "</already_shown>\n\n"
                    : "";
 
-    snprintf(out, len,
+    /* ⚠️ 顺序有讲究：<device_state>（真实读数）**先写**，规则和示例后写。
+     *
+     * 为什么：system 提示的固定文字就有 4700 字节，而缓冲只有 5120 ——
+     * 塞进任务栏清单后必然写不下。截断掉的是**尾部**，所以尾部的东西先没。
+     * 以前 device_state 排在最后，被截掉的就是温度、继电器、剩余内存 ——
+     * 模型看不见真实读数，答出来的数就是编的（看着像模型变笨）。
+     *
+     * 现在把读数提到最前面：哪怕后面的规则被截，读数一定在。
+     * 提示顺序对模型效果的影响远小于「读数缺失」。 */
+    int n = snprintf(out, len,
+             "<device_state>\n"
+             "- 现在：%s\n"
+             "- 环境温度：%s\n"
+             "- 继电器 1：%s\n"
+             "- 继电器 2：%s\n"
+             "- 屏幕背光：%u%%\n"
+             "- 网络：%s\n"
+             "- 会话状态：%s\n"
+             "- 剩余可用内存：%u KB\n"
+             "- 已运行：%u 小时 %u 分\n"
+             "</device_state>\n\n"
              "你是 ESP32-C5 智能体终端的内置助手，通过网页与用户对话。\n"
              "可以回答设备状态的问题，也可以调用工具替用户操作设备"
              "（继电器通断、背光亮度）。\n"
              "用户要求操作设备时直接调用工具，别反复权衡 —— 工具自己会做安全校验。\n"
              "不要只口头说「已经帮你打开」：工具执行完会拿到真实结果，照着结果告诉用户。\n"
-             "下面的状态是此刻的真实读数，直接引用具体数值。\n"
+             "上面的状态是此刻的真实读数，直接引用具体数值。\n"
              "用简体中文，简洁直接。\n\n"
              "<answer_style>\n"
              "回答用户时照这几条来，用户要能一眼扫出答案：\n"
@@ -393,22 +418,7 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              "   2. 继电器 1 断开（先等 5 分钟）\n"
              "   3. 温度高于 30℃ 时，继电器 2 通电\n"
              "（定时/条件任务没有步数，别给它加「共 N 步」）\n"
-             "</answer_examples>\n\n"
-             "<device_state>\n"
-             "- 现在：%s\n"
-             "- 环境温度：%s\n"
-             "- 继电器 1：%s\n"
-             "- 继电器 2：%s\n"
-             "- 屏幕背光：%u%%\n"
-             "- 网络：%s\n"
-             "- 会话状态：%s\n"
-             "- 剩余可用内存：%u KB\n"
-             "- 已运行：%u 小时 %u 分\n"
-             "</device_state>\n",
-             shown_note,
-             task_num,
-             s_task_desc,
-             task_num,
+             "</answer_examples>\n\n",
              clock_buf,
              temp_buf,
              relay_get(RELAY_1) ? "开" : "关",
@@ -418,12 +428,16 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              app_state_name(app_state()),
              (unsigned)heap_kb,
              (unsigned)(uptime_s / 3600),
-             (unsigned)((uptime_s % 3600) / 60));
+             (unsigned)((uptime_s % 3600) / 60),
+             shown_note,
+             task_num,
+             s_task_desc,
+             task_num);
 
-    /* 盯住长度：SYSTEM_MAX 一到，snprintf 就开始截，**丢的是尾部的 device_state**
-       —— 模型看不见真实读数了（看着像模型变笨）。打印出来才看得见还剩多少。 */
-    ESP_LOGI(TAG, "system 提示 %u 字节（上限 %u）", (unsigned)strlen(out),
-             (unsigned)SYSTEM_MAX);
+    /* 盯住长度：SYSTEM_MAX 一到，snprintf 就开始截，丢的是**尾部的规则和示例**
+       —— device_state 已经挪到最前面，读数不会丢。打印出来才看得见还剩多少。 */
+    ESP_LOGI(TAG, "system 提示 %u 字节（上限 %u%s）", (unsigned)strlen(out),
+             (unsigned)SYSTEM_MAX, (n < 0 || (size_t)n >= len) ? "，已截断" : "");
 }
 
 /* ---------------------------------------------------------------- 回调 */
@@ -1094,7 +1108,35 @@ static bool local_answer(const char *q, char *out, size_t len)
         if (n <= 0) {
             snprintf(out, len, "任务栏现在是空的，一条任务都没有。");
         } else {
-            snprintf(out, len, "任务栏现在有 %d 条：\n\n%s", n, s_task_desc);
+            /* 清单最多 1024 字节，而调用方的缓冲只有 640 —— 直接塞进去会被截断，
+               用户看到半截清单还以为设备只记了这么多任务。
+               这里按缓冲剩余空间裁剪，并在末尾说明「还有几条没显示」。 */
+            size_t head = 0;
+            int w = snprintf(out, len, "任务栏现在有 %d 条：\n\n", n);
+            if (w > 0 && (size_t)w < len) {
+                head = (size_t)w;
+            }
+            size_t room = len - head - 1;
+            size_t dlen = strlen(s_task_desc);
+            bool cut = false;
+            if (dlen > room) {
+                /* 截在换行处，别把一条任务劈成两半 */
+                size_t cut_at = room;
+                while (cut_at > 0 && s_task_desc[cut_at - 1] != '\n') {
+                    cut_at--;
+                }
+                if (cut_at == 0) {
+                    cut_at = room;
+                }
+                dlen = cut_at;
+                cut = true;
+            }
+            memcpy(out + head, s_task_desc, dlen);
+            out[head + dlen] = '\0';
+            if (cut) {
+                snprintf(out + head + dlen, len - head - dlen,
+                         "\n\n（清单太长，只显示了前面一部分，共 %d 条）", n);
+            }
         }
         return true;
     }

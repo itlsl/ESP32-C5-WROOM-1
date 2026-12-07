@@ -16,9 +16,13 @@
 #include "app.h"
 #include "bsp.h"
 #include "cJSON.h"
+#include "esp_app_format.h"
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
+#include "factory_reset.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "llm.h"
@@ -27,6 +31,7 @@
 #include "sdkconfig.h"
 #include "sensor.h"
 #include "taskmgr.h"
+#include "web_auth.h"
 
 static const char *TAG = "web";
 
@@ -53,6 +58,8 @@ extern const char chat_js_start[] asm("_binary_chat_js_start");
 extern const char chat_js_end[] asm("_binary_chat_js_end");
 extern const char chat_css_start[] asm("_binary_chat_css_start");
 extern const char chat_css_end[] asm("_binary_chat_css_end");
+extern const char login_html_start[] asm("_binary_login_html_start");
+extern const char login_html_end[] asm("_binary_login_html_end");
 
 /* ---------------------------------------------------------------- 工具 */
 
@@ -120,6 +127,93 @@ static int read_body(httpd_req_t *req, char *buf, size_t cap)
     return got;
 }
 
+/* ---------------------------------------------------------------- 登录门禁 */
+
+/**
+ * 这个路径是不是免登录。
+ *
+ * 免登录的只有四类：
+ *   - 登录相关的自己（/login、/logout、/api/auth）—— 否则未登录访问首页会自己跳自己
+ *   - 配网页（/provision*、/netscan.js、/api/scan、/wifi）—— 设备没连外网时
+ *     用户就是来配网的，这时候拦他登录没有意义（初始口令是公开的）
+ *   - 控制台的静态资源（/app.css 等）—— 只是样式脚本，不含任何设备信息
+ *   - 恢复出厂的确认通道（/api/factory-reset）—— 忘了口令的人正停在登录页，
+ *     这个提示框必须出现在那一页上。安全性靠「只有物理长按 BOOT 才能触发」，
+ *     不靠登录。
+ *
+ * 其余（控制台首页、继电器、任务、聊天、模型 Key、WiFi 密码回显）都要登录。
+ */
+static bool path_is_public(const char *uri)
+{
+    static const char *const public_paths[] = {
+        "/login",
+        "/logout",
+        "/api/auth",
+        "/api/factory-reset",
+        /* 配网页 */
+        "/provision",
+        "/provision.css",
+        "/provision.js",
+        "/netscan.js",
+        "/api/scan",
+        "/wifi",
+        /* 控制台的静态资源 */
+        "/app.css",
+        "/app.js",
+        "/chat.css",
+        "/chat.js",
+    };
+
+    for (size_t i = 0; i < sizeof(public_paths) / sizeof(public_paths[0]); i++) {
+        if (strcmp(uri, public_paths[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 门禁：未登录就拦下来。
+ *
+ * 页面跳登录页，接口回 401（前端据此跳登录页）。
+ *
+ * @return true 表示已登录，可以继续处理
+ */
+static bool require_login(httpd_req_t *req)
+{
+    if (path_is_public(req->uri)) {
+        return true;
+    }
+    if (web_auth_check(req)) {
+        return true;
+    }
+
+    if (strncmp(req->uri, "/api/", 5) == 0) {
+        httpd_resp_set_status(req, "401 Unauthorized");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"unauthorized\",\"msg\":\"请先登录\"}");
+    } else {
+        httpd_resp_set_status(req, "302 Found");
+        httpd_resp_set_hdr(req, "Location", "/login");
+        httpd_resp_send(req, NULL, 0);
+    }
+    return false;
+}
+
+/**
+ * 给需要登录的 handler 套一层门禁。
+ *
+ * 门禁在 handler 之前跑：未登录就直接回 302 / 401，不进业务逻辑。
+ */
+#define AUTHED(fn)                                    \
+    static esp_err_t fn##_authed(httpd_req_t *req)    \
+    {                                                 \
+        if (!require_login(req)) {                    \
+            return ESP_OK;                            \
+        }                                             \
+        return fn(req);                               \
+    }
+
 /* ---------------------------------------------------------------- 路由 */
 
 /** 发静态资源：禁止缓存，改了样式刷新即可见。 */
@@ -136,6 +230,10 @@ static esp_err_t root_get(httpd_req_t *req)
     if (!net_sta_connected()) {
         return send_asset(req, provision_html_start, provision_html_end - provision_html_start,
                           "text/html; charset=utf-8");
+    }
+    /* 已连外网：首页是控制台，要登录 */
+    if (!require_login(req)) {
+        return ESP_OK;
     }
     return send_asset(req, index_html_start, index_html_end - index_html_start,
                       "text/html; charset=utf-8");
@@ -181,6 +279,12 @@ static esp_err_t js_get(httpd_req_t *req)
 
 static esp_err_t status_get(httpd_req_t *req)
 {
+    /* 设备没连外网时，配网页要靠这个接口看有没有连上 —— 那会儿还没登录，放行。
+       连上外网之后状态属于控制台的内容，要登录。 */
+    if (net_sta_connected() && !require_login(req)) {
+        return ESP_OK;
+    }
+
     char ip[16] = "";
     char ssid[33] = "";
     int rssi = 0;
@@ -487,7 +591,7 @@ static esp_err_t relay_post(httpd_req_t *req)
 
 /* ---------------------------------------------------------------- 任务 */
 
-/** 把 epoch 秒格式化成「11-27 22:00」（本地时区）。 */
+/** 把 epoch 秒格式化成「2026-11-27 22:00」（本地时区）。 */
 static void format_due(int64_t epoch, char *out, size_t len)
 {
     out[0] = '\0';
@@ -499,7 +603,7 @@ static void format_due(int64_t epoch, char *out, size_t len)
     if (localtime_r(&t, &tmv) == NULL) {
         return;
     }
-    strftime(out, len, "%m-%d %H:%M", &tmv);
+    strftime(out, len, "%Y-%m-%d %H:%M", &tmv);
 }
 
 /**
@@ -533,7 +637,6 @@ static esp_err_t tasks_get(httpd_req_t *req)
         /* seq = 任务栏里的序号（第几号），给人看的；id 是内部组号 */
         cJSON_AddNumberToObject(item, "seq", g + 1);
         cJSON_AddStringToObject(item, "title", grp.title);
-        cJSON_AddStringToObject(item, "source", grp.source);
 
         /* 类型徽章：组里出现过哪几种类型 */
         cJSON *types = cJSON_AddArrayToObject(item, "types");
@@ -590,6 +693,14 @@ static esp_err_t tasks_get(httpd_req_t *req)
             char one[176]; /* 流程的步骤摘要比较长，别截断了 */
             task_describe_one(&t, one, sizeof(one));
             cJSON_AddStringToObject(rule, "desc", one);
+
+            /* 「什么时候做」和「做什么」分开给，前端好排成「时刻 + 动作」 */
+            char when_text[64];
+            char act_text[176];
+            task_describe_when(&t, when_text, sizeof(when_text));
+            task_describe_action(&t, act_text, sizeof(act_text));
+            cJSON_AddStringToObject(rule, "when_text", when_text);
+            cJSON_AddStringToObject(rule, "act_text", act_text);
 
             cJSON_AddItemToArray(rules, rule);
         }
@@ -950,13 +1061,375 @@ static esp_err_t llm_key_clear_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
+/* ---------------------------------------------------------------- 登录 */
+
+/** GET /login —— 登录页。 */
+static esp_err_t login_page_get(httpd_req_t *req)
+{
+    return send_asset(req, login_html_start, login_html_end - login_html_start,
+                      "text/html; charset=utf-8");
+}
+
+/**
+ * POST /login —— 校验用户名与口令。
+ *
+ * 成功时 web_auth_login() 已经把会话 Cookie 写进了响应头。
+ */
+static esp_err_t login_post(httpd_req_t *req)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"msg\":\"请求无效\"}");
+    }
+
+    char user[32] = "";
+    char pass[64] = "";
+    form_get(body, "u", user, sizeof(user));
+    form_get(body, "p", pass, sizeof(pass));
+
+    bool ok = web_auth_login(req, user, pass);
+
+    char json[96];
+    snprintf(json, sizeof(json), "{\"ok\":%s,\"msg\":\"%s\"}",
+             ok ? "true" : "false",
+             ok ? "" : "用户名或密码不对");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
+/** GET /logout —— 退出登录，跳回登录页。 */
+static esp_err_t logout_get(httpd_req_t *req)
+{
+    web_auth_logout(req);
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "/login");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+/**
+ * GET /api/auth —— 鉴权状态查询。
+ *
+ * 登录前也要能问，所以这个路径不在门禁里。只回两个布尔值，不含任何密钥。
+ */
+static esp_err_t api_auth_get(httpd_req_t *req)
+{
+    char json[80];
+    snprintf(json, sizeof(json), "{\"default_password\":%s,\"logged_in\":%s}",
+             web_auth_password_is_default() ? "true" : "false",
+             web_auth_check(req) ? "true" : "false");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
+/**
+ * POST /api/password —— 修改管理口令。
+ *
+ * 不要旧口令 —— 已登录本身就证明了身份。改完之后全部会话作废（含当前），
+ * 要重新用新口令登录。
+ */
+static esp_err_t api_password_post(httpd_req_t *req)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"msg\":\"请求无效\"}");
+    }
+
+    char new_pass[64] = "";
+    form_get(body, "new1", new_pass, sizeof(new_pass));
+
+    bool ok = web_auth_change_password(new_pass);
+
+    char json[96];
+    snprintf(json, sizeof(json), "{\"ok\":%s,\"msg\":\"%s\"}",
+             ok ? "true" : "false",
+             ok ? "" : "新密码太短（至少 4 位）");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
+/**
+ * GET /api/factory-reset —— 查询「长按 BOOT」是否已触发。
+ *
+ * 登录前也要能问（见 path_is_public），忘了口令的人正停在登录页。
+ * 只回一个布尔值，不含任何设备信息。
+ */
+static esp_err_t api_factory_reset_get(httpd_req_t *req)
+{
+    char json[48];
+    snprintf(json, sizeof(json), "{\"pending\":%s}",
+             factory_reset_pending() ? "true" : "false");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
+/**
+ * POST /api/factory-reset —— 执行长按 BOOT 触发的操作。
+ *
+ * 表单字段 action：cancel / password / factory。
+ *
+ * 这个接口不要求登录 —— 它就是「忘了口令」的救命通道，要登录就自相矛盾了。
+ * 安全性靠 factory_reset_pending()：那个标志只有物理长按 BOOT 8 秒才能置位，
+ * 也就是必须有人站在设备旁边，而且 60 秒后就失效。
+ *
+ * @param require_pending 是否要求「已经长按过 BOOT」。
+ *                        true  = 未登录的登录页用，必须物理在场
+ *                        false = 已登录的控制台用，登录本身就证明了身份
+ */
+static esp_err_t factory_reset_post_common(httpd_req_t *req, bool require_pending)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"msg\":\"请求无效\"}");
+    }
+
+    char action[16] = "";
+    form_get(body, "action", action, sizeof(action));
+
+    bool ok = false;
+    const char *msg = "";
+
+    if (strcmp(action, "cancel") == 0) {
+        factory_reset_clear_pending();
+        ok = true;
+    } else if (require_pending && !factory_reset_pending()) {
+        msg = "已超时，请重新长按设备上的 BOOT 键";
+    } else if (strcmp(action, "password") == 0) {
+        /* 只动口令：立即生效，不重启，WiFi 和其它设置都不碰 */
+        ok = web_auth_reset_to_default();
+        msg = ok ? "" : "恢复初始口令失败";
+        /* 一次长按只给一次机会：用掉了就作废这次触发，
+           否则同一次长按还能接着点「恢复出厂设置」。 */
+        if (ok) {
+            factory_reset_clear_pending();
+        }
+    } else if (strcmp(action, "factory") == 0) {
+        /* 口令先恢复（web_auth 管的命名空间），其余由 factory_reset 清，
+           清完等 BOOT 松开再重启。 */
+        ok = web_auth_reset_to_default();
+        if (ok) {
+            ok = (factory_reset_apply() == ESP_OK);
+        }
+        msg = ok ? "" : "恢复出厂设置失败";
+    } else {
+        msg = "未知操作";
+    }
+
+    char json[160];
+    snprintf(json, sizeof(json), "{\"ok\":%s,\"msg\":\"%s\"}",
+             ok ? "true" : "false", msg);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
+/** 未登录用：必须先在设备上长按 BOOT 8 秒。 */
+static esp_err_t api_factory_reset_post(httpd_req_t *req)
+{
+    return factory_reset_post_common(req, true);
+}
+
+/** 已登录用：登录本身就是身份证明，不用再碰设备。 */
+static esp_err_t api_factory_reset_apply_post(httpd_req_t *req)
+{
+    return factory_reset_post_common(req, false);
+}
+
+/* ---------------------------------------------------------------- 固件 OTA */
+
+/* 固件是边收边写 flash 的，不能整块读进内存：
+   当前固件 1.2MB，整块读进来会把堆吃光。 */
+#define OTA_CHUNK_SIZE 4096
+
+/* 升级成功后等这么久再重启，让浏览器把响应先收完。
+   不能在 handler 里直接 esp_restart()：响应还没发出去，浏览器会以为
+   上传失败，而固件其实已经切好了 —— 用户会以为升级没成，再传一次。 */
+#define OTA_RESTART_DELAY_MS 1500
+
+/** 升级成功后延时重启。 */
+static void ota_restart_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(OTA_RESTART_DELAY_MS));
+    ESP_LOGI(TAG, "新固件已就绪，重启");
+    esp_restart();
+}
+
+/** 回一个 500 + JSON 错误，前端直接显示 msg。 */
+static void ota_reply_error(httpd_req_t *req, const char *msg)
+{
+    char json[160];
+    snprintf(json, sizeof(json), "{\"ok\":false,\"msg\":\"%s\"}", msg);
+    httpd_resp_set_status(req, "500 Internal Server Error");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, json);
+}
+
+/**
+ * GET /api/ota —— 当前版本、编译时间、正在跑哪个分区、下次升级写哪个分区。
+ */
+static esp_err_t ota_info_get(httpd_req_t *req)
+{
+    const esp_app_desc_t *app = esp_app_get_description();
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+
+    char json[360];
+    snprintf(json, sizeof(json),
+             "{\"version\":\"%s\",\"built\":\"%s %s\",\"project\":\"%s\","
+             "\"running\":\"%s\",\"next\":\"%s\",\"next_size\":%u}",
+             app->version, app->date, app->time, app->project_name,
+             running ? running->label : "?",
+             next ? next->label : "",
+             next ? (unsigned)next->size : 0u);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, json);
+    return ESP_OK;
+}
+
+/**
+ * POST /api/ota —— 接收一个 app 固件（.bin）并写进另一个 app 分区。
+ *
+ * 请求体就是固件本身（application/octet-stream），边收边写 flash，
+ * 不整块读进内存 —— 固件 1.2MB，整块读进来会把内存吃光。
+ *
+ * 流程：esp_ota_begin（擦目标分区）→ 循环 recv + esp_ota_write →
+ * esp_ota_end（校验镜像）→ esp_ota_set_boot_partition → 延时重启。
+ *
+ * 任何一步失败都**不改启动分区**，设备继续跑现在的固件：
+ * 写一半断电、传错文件、校验不过，都只是这次升级作废，不会变砖。
+ */
+static esp_err_t ota_upload_post(httpd_req_t *req)
+{
+    int total = req->content_len;
+    if (total <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "空请求体");
+        return ESP_OK;
+    }
+
+    const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
+    if (target == NULL) {
+        ESP_LOGE(TAG, "没有可用的升级分区（分区表里缺 ota_1？）");
+        ota_reply_error(req, "没有可用的升级分区");
+        return ESP_OK;
+    }
+    if ((size_t)total > target->size) {
+        ESP_LOGE(TAG, "固件 %d 字节，超过升级分区 %u 字节", total, (unsigned)target->size);
+        ota_reply_error(req, "固件比升级分区还大");
+        return ESP_OK;
+    }
+
+    ESP_LOGI(TAG, "开始 OTA：%d 字节 → 分区 %s（容量 %u 字节）",
+             total, target->label, (unsigned)target->size);
+
+    char *buf = malloc(OTA_CHUNK_SIZE);
+    if (buf == NULL) {
+        ota_reply_error(req, "内存不足");
+        return ESP_OK;
+    }
+
+    esp_ota_handle_t handle = 0;
+    esp_err_t err = esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin 失败: %s", esp_err_to_name(err));
+        free(buf);
+        ota_reply_error(req, "升级分区擦除失败");
+        return ESP_OK;
+    }
+
+    /* 擦 1.9MB 分区要好几秒，这期间 flash 缓存被挂起、别的任务跑不动。
+       任务看门狗已放宽到 10 秒（sdkconfig.defaults 有说明），
+       正常够用；万一超时被重启，启动分区还没改，
+       设备会继续跑旧固件 —— 升级作废但不变砖。 */
+    int received = 0;
+    while (received < total) {
+        int want = total - received;
+        if (want > OTA_CHUNK_SIZE) {
+            want = OTA_CHUNK_SIZE;
+        }
+
+        int n = httpd_req_recv(req, buf, want);
+        if (n <= 0) {
+            if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+                continue;   /* 客户端只是慢，接着等 */
+            }
+            ESP_LOGE(TAG, "接收中断（已收 %d/%d 字节）", received, total);
+            esp_ota_abort(handle);
+            free(buf);
+            ota_reply_error(req, "接收中断");
+            return ESP_OK;
+        }
+
+        err = esp_ota_write(handle, buf, n);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_ota_write 失败: %s", esp_err_to_name(err));
+            esp_ota_abort(handle);
+            free(buf);
+            ota_reply_error(req, "写入 flash 失败");
+            return ESP_OK;
+        }
+        received += n;
+    }
+    free(buf);
+
+    err = esp_ota_end(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_end 失败: %s", esp_err_to_name(err));
+        ota_reply_error(req, "固件校验失败，不是有效的 app 固件");
+        return ESP_OK;
+    }
+
+    err = esp_ota_set_boot_partition(target);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_set_boot_partition 失败: %s", esp_err_to_name(err));
+        ota_reply_error(req, "切换启动分区失败");
+        return ESP_OK;
+    }
+
+    ESP_LOGI(TAG, "OTA 完成：已写入 %d 字节，下次启动分区 = %s", total, target->label);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"ok\":true}");
+
+    xTaskCreate(ota_restart_task, "ota_restart", 2048, NULL, 5, NULL);
+    return ESP_OK;
+}
+
+/* 门禁包装：这些 handler 都要先过 require_login */
+AUTHED(creds_get)
+AUTHED(wifi_disconnect_post)
+AUTHED(backlight_post)
+AUTHED(relay_post)
+AUTHED(tasks_get)
+AUTHED(task_delete_post)
+AUTHED(task_pause_post)
+AUTHED(chat_post)
+AUTHED(chat_poll_get)
+AUTHED(llm_key_get)
+AUTHED(llm_key_post)
+AUTHED(llm_key_clear_post)
+AUTHED(llm_test_post)
+AUTHED(llm_test_get)
+AUTHED(api_factory_reset_apply_post)
+AUTHED(ota_info_get)
+AUTHED(ota_upload_post)
+
 /** 未注册路径统一 302 回首页，配上网关探测就会自动弹出配网页。 */
 static esp_err_t captive_redirect(httpd_req_t *req)
 {
-    /* 固定用热点 IP：请求的 Host 是手机的联网探测域名（gstatic 之类），
-       拿它拼 Location 会把用户送到外网去。 */
+    /* 没登录就先去登录页（已连外网时控制台是要登录的）；
+       没连外网时依旧去配网页 —— 用户连上热点就是来配网的。 */
     char location[96];
-    snprintf(location, sizeof(location), "http://%s/provision", CONFIG_AGENT_AP_IP);
+    if (net_sta_connected() && !web_auth_check(req)) {
+        snprintf(location, sizeof(location), "/login");
+    } else {
+        /* 固定用热点 IP：请求的 Host 是手机的联网探测域名（gstatic 之类），
+           拿它拼 Location 会把用户送到外网去。 */
+        snprintf(location, sizeof(location), "http://%s/provision", CONFIG_AGENT_AP_IP);
+    }
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", location);
     return httpd_resp_send(req, NULL, 0);
@@ -966,29 +1439,39 @@ static const httpd_uri_t s_routes[] = {
     {.uri = "/", .method = HTTP_GET, .handler = root_get},
     {.uri = "/app.css", .method = HTTP_GET, .handler = css_get},
     {.uri = "/app.js", .method = HTTP_GET, .handler = js_get},
+    {.uri = "/login", .method = HTTP_GET, .handler = login_page_get},
+    {.uri = "/login", .method = HTTP_POST, .handler = login_post},
+    {.uri = "/logout", .method = HTTP_GET, .handler = logout_get},
     {.uri = "/provision", .method = HTTP_GET, .handler = provision_get},
     {.uri = "/provision.css", .method = HTTP_GET, .handler = provision_css_get},
     {.uri = "/provision.js", .method = HTTP_GET, .handler = provision_js_get},
     {.uri = "/netscan.js", .method = HTTP_GET, .handler = netscan_js_get},
     {.uri = "/chat.js", .method = HTTP_GET, .handler = chat_js_get},
     {.uri = "/chat.css", .method = HTTP_GET, .handler = chat_css_get},
+    {.uri = "/api/auth", .method = HTTP_GET, .handler = api_auth_get},
+    {.uri = "/api/factory-reset", .method = HTTP_GET, .handler = api_factory_reset_get},
+    {.uri = "/api/factory-reset", .method = HTTP_POST, .handler = api_factory_reset_post},
+    {.uri = "/api/factory-reset/apply", .method = HTTP_POST, .handler = api_factory_reset_apply_post_authed},
+    {.uri = "/api/password", .method = HTTP_POST, .handler = api_password_post},
     {.uri = "/api/scan", .method = HTTP_GET, .handler = scan_get},
-    {.uri = "/api/creds", .method = HTTP_GET, .handler = creds_get},
+    {.uri = "/api/creds", .method = HTTP_GET, .handler = creds_get_authed},
     {.uri = "/api/status", .method = HTTP_GET, .handler = status_get},
-    {.uri = "/api/chat", .method = HTTP_POST, .handler = chat_post},
-    {.uri = "/api/chat/poll", .method = HTTP_GET, .handler = chat_poll_get},
-    {.uri = "/api/llm/key", .method = HTTP_GET, .handler = llm_key_get},
-    {.uri = "/api/llm/key", .method = HTTP_POST, .handler = llm_key_post},
-    {.uri = "/api/llm/key/clear", .method = HTTP_POST, .handler = llm_key_clear_post},
-    {.uri = "/api/llm/test", .method = HTTP_POST, .handler = llm_test_post},
-    {.uri = "/api/llm/test", .method = HTTP_GET, .handler = llm_test_get},
+    {.uri = "/api/chat", .method = HTTP_POST, .handler = chat_post_authed},
+    {.uri = "/api/chat/poll", .method = HTTP_GET, .handler = chat_poll_get_authed},
+    {.uri = "/api/llm/key", .method = HTTP_GET, .handler = llm_key_get_authed},
+    {.uri = "/api/llm/key", .method = HTTP_POST, .handler = llm_key_post_authed},
+    {.uri = "/api/llm/key/clear", .method = HTTP_POST, .handler = llm_key_clear_post_authed},
+    {.uri = "/api/llm/test", .method = HTTP_POST, .handler = llm_test_post_authed},
+    {.uri = "/api/llm/test", .method = HTTP_GET, .handler = llm_test_get_authed},
     {.uri = "/wifi", .method = HTTP_POST, .handler = wifi_post},
-    {.uri = "/wifi/disconnect", .method = HTTP_POST, .handler = wifi_disconnect_post},
-    {.uri = "/api/relay", .method = HTTP_POST, .handler = relay_post},
-    {.uri = "/api/backlight", .method = HTTP_POST, .handler = backlight_post},
-    {.uri = "/api/tasks", .method = HTTP_GET, .handler = tasks_get},
-    {.uri = "/api/task/delete", .method = HTTP_POST, .handler = task_delete_post},
-    {.uri = "/api/task/pause", .method = HTTP_POST, .handler = task_pause_post},
+    {.uri = "/wifi/disconnect", .method = HTTP_POST, .handler = wifi_disconnect_post_authed},
+    {.uri = "/api/relay", .method = HTTP_POST, .handler = relay_post_authed},
+    {.uri = "/api/backlight", .method = HTTP_POST, .handler = backlight_post_authed},
+    {.uri = "/api/tasks", .method = HTTP_GET, .handler = tasks_get_authed},
+    {.uri = "/api/task/delete", .method = HTTP_POST, .handler = task_delete_post_authed},
+    {.uri = "/api/task/pause", .method = HTTP_POST, .handler = task_pause_post_authed},
+    {.uri = "/api/ota", .method = HTTP_GET, .handler = ota_info_get_authed},
+    {.uri = "/api/ota", .method = HTTP_POST, .handler = ota_upload_post_authed},
     {.uri = "/*", .method = HTTP_GET, .handler = captive_redirect},
     {.uri = "/*", .method = HTTP_HEAD, .handler = captive_redirect},
 };
@@ -998,6 +1481,9 @@ esp_err_t web_start(void)
     if (s_server != NULL) {
         return ESP_OK;
     }
+
+    /* 口令与会话要在有请求之前就绪 */
+    web_auth_init();
 
     /* 轮询用的锁：保护静态的回复快照（多个连接可能同时轮询） */
     if (s_poll_lock == NULL) {
@@ -1009,9 +1495,10 @@ esp_err_t web_start(void)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    /* 路由条数已经 19 条（静态资源 + API + 强制门户），给到 32 留余量。
-       少了会在注册最后一条时报 ESP_ERR_HTTPD_HANDLERS_FULL，web 根本起不来。 */
-    config.max_uri_handlers = 32;
+    /* 路由条数已经 37 条（静态资源 + API + 登录 + 恢复出厂 + OTA + 强制门户），
+       给到 48 留余量。少了会在注册最后一条时报 ESP_ERR_HTTPD_HANDLERS_FULL，
+       web 根本起不来。 */
+    config.max_uri_handlers = 48;
     config.stack_size = 6144;
     config.max_open_sockets = 4;
     config.lru_purge_enable = true;

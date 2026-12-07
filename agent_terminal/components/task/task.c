@@ -619,6 +619,26 @@ void task_describe_one(const task_t *t, char *out, size_t len)
     snprintf(out, len, "%s → %s", when, act);
 }
 
+void task_describe_action(const task_t *t, char *out, size_t len)
+{
+    if (out == NULL || len == 0 || t == NULL) {
+        return;
+    }
+    if (t->type == TASK_TYPE_FLOW) {
+        describe_flow(t, out, len);
+        return;
+    }
+    describe_action(&t->action, out, len);
+}
+
+void task_describe_when(const task_t *t, char *out, size_t len)
+{
+    if (out == NULL || len == 0 || t == NULL) {
+        return;
+    }
+    describe_when(t, out, len);
+}
+
 bool task_is_once(const task_t *t)
 {
     if (t == NULL) {
@@ -1556,15 +1576,52 @@ esp_err_t task_set_group_paused(uint32_t group_id, bool paused)
     if (idx < 0) {
         return ESP_ERR_NOT_FOUND;
     }
+
+    /* 先**全部判一遍**，再动手。
+     *
+     * 边判边动会留下半吊子状态：组里第一条已经改成暂停，第二条是正在跑的
+     * 流程（改不了）→ 函数报错返回，可第一条已经改了 —— 用户看到的是
+     * 「既没暂停也没恢复」。判在前头，要么整组动，要么整组不动。 */
+    int restorable = 0;
     for (int i = 0; i < s_queue[idx].task_count; i++) {
         uint32_t rid = s_queue[idx].task_ids[i];
         for (int j = 0; j < s_count; j++) {
             if (s_tasks[j].id != rid) {
                 continue;
             }
-            /* 流程任务跑到一半不能暂停 —— 它正站在某一步的中间 */
+            /* 流程任务跑到一半不能暂停 —— 它正站在某一步的中间，
+               继电器已经动了，停不下来 */
             if (s_tasks[j].state == TASK_ST_RUNNING) {
-                return ESP_ERR_INVALID_STATE;
+                if (paused) {
+                    return ESP_ERR_INVALID_STATE;
+                }
+                /* 恢复时**不碰**正在跑的流程：把它改回 PENDING，调度器会
+                   当成「刚到点」，从第 0 步重跑一遍 —— 那是重启，不是恢复。 */
+                break;
+            }
+            if (s_tasks[j].state == (paused ? TASK_ST_PAUSED : TASK_ST_PENDING)) {
+                break; /* 已经是目标状态，不用动 */
+            }
+            restorable++;
+            break;
+        }
+    }
+    if (!paused && restorable == 0) {
+        /* 没在暂停的东西没什么可恢复 */
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    for (int i = 0; i < s_queue[idx].task_count; i++) {
+        uint32_t rid = s_queue[idx].task_ids[i];
+        for (int j = 0; j < s_count; j++) {
+            if (s_tasks[j].id != rid) {
+                continue;
+            }
+            if (s_tasks[j].state == TASK_ST_RUNNING) {
+                break; /* 正在跑的流程：不碰（见上） */
+            }
+            if (s_tasks[j].state == (paused ? TASK_ST_PAUSED : TASK_ST_PENDING)) {
+                break; /* 已经是目标状态 */
             }
             s_tasks[j].state = paused ? TASK_ST_PAUSED : TASK_ST_PENDING;
             /* 同 task_set_paused()：恢复时重新武装条件任务 */

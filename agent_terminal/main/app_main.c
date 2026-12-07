@@ -10,9 +10,11 @@
 #include "bsp_pins.h"
 #include "display.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "driver/ledc.h"
 #include "esp_timer.h"
+#include "factory_reset.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "llm.h"
@@ -30,8 +32,23 @@ void app_main(void)
     ESP_LOGI(TAG, "==== agent_terminal 启动 ====");
     ESP_LOGI(TAG, "复位原因 %d（9=棕断）", (int)esp_reset_reason());
 
+    /* 新固件起来了：告诉 bootloader「我活了」，别回滚。
+     *
+     * 这行必须是 app_main 的第一件事 —— 放在后面的话，
+     * app_main 之前就崩掉的话 bootloader 会认定新固件不行，
+     * 下次复位自动切回旧分区。放在最前面，回滚的兜底窗口就很小。
+     *
+     * 已经在跑的分区（不是刚 OTA 进来的）状态本来就是 VALID，
+     * 这句会返回 ESP_ERR_NOT_FOUND，属正常情况，不用当错误。 */
+    esp_ota_mark_app_valid_cancel_rollback();
+
     /* 板级：LED、按键、共享 I2C 总线 */
     ESP_ERROR_CHECK(bsp_init());
+
+    /* 长按 BOOT 键恢复出厂 / 恢复初始口令。
+     * 必须放在 bsp_init() 之后（BOOT 键的 GPIO 是那里配的），
+     * 也要放在 web_start() 之前 —— 长按一旦触发，网页端要能立刻查到这个状态。 */
+    ESP_ERROR_CHECK(factory_reset_init());
 
     /* 显示屏 */
     if (display_init() == ESP_OK) {

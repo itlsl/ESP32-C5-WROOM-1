@@ -24,8 +24,10 @@
 #define BSP_PIN_LCD_D3 GPIO_NUM_6
 
 /* 继电器（ULN2003 反相驱动：输入高电平时输出拉低，继电器吸合） */
-#define BSP_PIN_RELAY1 GPIO_NUM_10
-#define BSP_PIN_RELAY2 GPIO_NUM_15
+/* 板上两路继电器的接线与丝印是反的：物理「继电器1」接在 GPIO15 上，
+ * 物理「继电器2」接在 GPIO10 上。这里按丝印对齐，逻辑编号 1/2 对应物理 1/2。 */
+#define BSP_PIN_RELAY1 GPIO_NUM_15
+#define BSP_PIN_RELAY2 GPIO_NUM_10
 
 /* 音频 I2S（ES8311 编解码器）
  *

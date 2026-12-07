@@ -391,6 +391,30 @@ void task_clear_all(int *out_groups, int *out_rules);
 void task_describe_one(const task_t *t, char *out, size_t len);
 
 /**
+ * @brief 只描述任务「要做什么」，不带「什么时候做」。
+ *
+ * 「继电器1断开」；流程任务给的是步骤串（「共3步：…」）。
+ * 网页任务栏用它把「具体时刻」和「动作」分开排版。
+ *
+ * @param t   任务
+ * @param out 输出缓冲
+ * @param len 缓冲长度
+ */
+void task_describe_action(const task_t *t, char *out, size_t len);
+
+/**
+ * @brief 只描述任务「什么时候做」，不带动作。
+ *
+ * 「每天一次」/「每30分钟一次」/「温度高于30.0℃时」。条件任务没有触发时刻，
+ * 网页任务栏就靠它把条件说清楚。
+ *
+ * @param t   任务
+ * @param out 输出缓冲
+ * @param len 缓冲长度
+ */
+void task_describe_when(const task_t *t, char *out, size_t len);
+
+/**
  * @brief 整个任务栏说成人话 —— 给**用户**看的那份清单。
  *
  * 和 `task_describe()` 的区别：那份是给模型看的（机器味），

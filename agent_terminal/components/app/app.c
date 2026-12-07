@@ -6,7 +6,6 @@
 
 #include <stdio.h>
 
-#include "bsp.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -46,37 +45,22 @@ static void set_state(app_state_t state)
 static void app_task(void *arg)
 {
     (void)arg;
-    /* 骨架阶段用 BOOT 键手动触发一次会话，验证状态机流转；
-     * 后续接入唤醒词与语音链路后由事件驱动，这里退化为后台保活。 */
+    /* BOOT 键已经让给 factory_reset —— 开机后长按 8 秒 = 请求恢复出厂。
+     * 原来那套「按一下切一次状态」没法再用了：长按会连着切好几次状态，
+     * 两边抢同一个键。
+     *
+     * 现在退化成后台保活，等唤醒词检测（还没接）来驱动状态迁移。
+     * 栈从 3072 降到 2048：函数里已经没有大局部变量了，
+     * 堆本来就紧（TLS 握手要 16.7KB 连续块），别白占 1KB。 */
     while (true) {
-        if (bsp_key_boot_pressed()) {
-            switch (s_state) {
-            case APP_STATE_IDLE:
-                set_state(APP_STATE_LISTENING);
-                break;
-            case APP_STATE_LISTENING:
-                set_state(APP_STATE_THINKING);
-                break;
-            case APP_STATE_THINKING:
-                set_state(APP_STATE_SPEAKING);
-                break;
-            case APP_STATE_SPEAKING:
-                set_state(APP_STATE_IDLE);
-                break;
-            default:
-                set_state(APP_STATE_IDLE);
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(300));
-        }
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
 
 esp_err_t app_init(void)
 {
     ESP_LOGI(TAG, "应用层初始化");
-    BaseType_t ret = xTaskCreate(app_task, "app_task", 3072, NULL, 5, NULL);
+    BaseType_t ret = xTaskCreate(app_task, "app_task", 2048, NULL, 5, NULL);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "创建 app_task 失败");
         return ESP_ERR_NO_MEM;
@@ -87,4 +71,9 @@ esp_err_t app_init(void)
 app_state_t app_state(void)
 {
     return s_state;
+}
+
+void app_state_set(app_state_t state)
+{
+    set_state(state);
 }

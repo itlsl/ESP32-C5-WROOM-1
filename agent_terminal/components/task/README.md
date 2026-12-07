@@ -283,6 +283,26 @@ esp_err_t task_group_id_at(int seq, uint32_t *out_gid);  /* 序号 → 组号 */
 **继电器通道 0 = 全部两路**。用户说「把继电器关了」没说是哪一路时，
 默认两路都动（`RELAY_CH_ALL`）。给了 1 或 2 就是单路，给了 3 照样拒绝。
 
+### 暂停 / 恢复：整条需求一起动
+
+`task_set_group_paused(group_id, paused)` 暂停或恢复**一个需求组**里的全部规则
+（网页上的按钮和会话里的 `set_task_paused` 工具走的是同一个函数）。
+
+三条规矩：
+
+| 情况 | 结果 |
+|------|------|
+| 组里有规则正在执行（流程跑到某一步中间） | **整组拒绝**（`ESP_ERR_INVALID_STATE`）—— 继电器已经动了，停不下来 |
+| 恢复时，组里有规则正在执行 | **不碰它**，只恢复被暂停的那些 —— 改成「待执行」会让调度器当成「刚到点」，从第 0 步**重跑一遍**，那是重启不是恢复 |
+| 组里根本没在暂停的东西 | 恢复失败（`ESP_ERR_INVALID_STATE`）—— 没东西可恢复就别装成功 |
+
+**先判后动**：判不通过就整组不动。边判边动会留下半吊子状态 ——
+第一条已经改成暂停，第二条是正在跑的改不了 → 函数报错返回，可第一条已经改了，
+用户看到的是「既没暂停也没恢复」。
+
+恢复时条件任务会**重新武装**（`cond_since` / `cond_fired` 清零）——
+不然暂停期间一直满足的条件，恢复后再也不会触发。
+
 ### 「全部删掉」是一步到位的事
 
 `task_clear_all()` 把整个任务栏一次倒空 —— 需求和规则全删，NVS 里的记录也删。
@@ -324,6 +344,8 @@ esp_err_t task_get_at(int index, task_t *out);   /* 一次只搬一条 */
 int      task_list(task_t *out, int max);
 int      task_describe(char *out, size_t len);   /* 给模型看的文字清单（按组） */
 void     task_describe_one(const task_t *t, char *out, size_t len);
+void     task_describe_when(const task_t *t, char *out, size_t len);   /* 只要「什么时候做」 */
+void     task_describe_action(const task_t *t, char *out, size_t len); /* 只要「做什么」 */
 int      task_describe_user(char *out, size_t len);      /* 给用户看的清单（markdown） */
 void     task_describe_user_one(int index, char *out, size_t len); /* 给用户看的单条 */
 bool     task_is_once(const task_t *t);   /* 一次性（做完即走）还是循环 */
@@ -428,6 +450,14 @@ I (74548) task_sched: 任务「核对测试2」到点核对：目标 2026-12-03 
 - **标题/来源的长度按字节算，中文一个字 3 字节**。原来 24 字节只放得下 8 个汉字，
   「30分钟后打开1号继电器」会被截成「30分钟后打开1号」—— 现在放宽到 48/64 字节。
   截断本身是 UTF-8 安全的（不会把一个汉字切成两半），但**上限太小一样是 bug**。
+- **★ `fmt_local()` 的中文兜底串装不下**（2026-12-07 修）。
+  「（时间算不出来）」8 个汉字 = 24 字节，而调用方的缓冲是 24 字节 ——
+  **加上结尾的 `\0` 就超了 1 字节**，`snprintf` 会把最后一个汉字切成两半
+  （日志里出现乱码）。
+  ⚠️ 这个 bug 被 `-Og` 掩盖了：GCC 在 `-Og` 下不做截断分析，
+  换成 `-Os`（上生产该用的等级）立刻报 `-Wformat-truncation`。
+  现在改成自己算长度再 memcpy，截断点落在字符边界上。
+  ⇒ **别用 `-Wno-error=format-truncation` 豁免** —— 豁免是掩盖，不是修。
 - **NVS 里的旧记录不会被新代码自动改写**：字段含义变了就得写迁移。
   （改过标题长度后，NVS 里那条老任务还是短标题 —— 需要时删掉重建。）
   组号字段是后加的，老记录读出来是 0 —— `task_loaded()` 会给它们各自补一个新组号，

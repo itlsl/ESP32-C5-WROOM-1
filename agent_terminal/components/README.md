@@ -9,12 +9,13 @@
 | [sensor](sensor/README.md) | 温度采集（CN1 上的 NTC，ADC1） | 完成，未标定 |
 | [relay](relay/README.md) | 两路继电器 | 完成 |
 | [net](net/README.md) | WiFi APSTA（配网热点 + 外部连接）+ 凭据管理 + captive DNS | 完成，WebSocket 待接 |
-| [web](web/README.md) | 本地 Web 控制台：状态 / 继电器 / 配网 / **智能体聊天**（HTTP :80，手机端 MiniMax 设计系统） | 完成 |
+| [web](web/README.md) | 本地 Web 控制台：状态 / 继电器 / 配网 / **智能体聊天** / **固件 OTA 升级**（HTTP :80，手机端 MiniMax 设计系统） | 完成 |
 | [llm](llm/README.md) | MiniMax 模型客户端：HTTPS + SSE 流式解析 + Key 存 NVS | 完成 |
 | [agent](agent/README.md) | 智能体会话编排：设备状态快照 + 历史 + 提问与取回 + **工具调用（白名单与参数判定 = 安全边界）** | 完成 |
 | [task](task/README.md) | 任务：定时 / 条件 / 流程三类，**按需求分组显示**，NVS 持久化 + 1 秒调度 | 完成 |
 | [app](app/README.md) | 会话状态机 | 骨架 |
 | [ui](ui/README.md) | 圆形屏幕 5 分区仪表盘 + 小智页轮播 | 完成 |
+| [factory_reset](factory_reset/README.md) | 长按 BOOT 键恢复出厂 / 恢复初始口令 | 完成 |
 
 ## 依赖关系
 
@@ -35,8 +36,12 @@
                └────────┬──────┘    │
                         │           │
                ┌────────┴──────┐    │
-               │      web      │    │  HTTP :80 → net / relay / sensor / app / agent
+               │ factory_reset │    │  长按 BOOT 键 → 恢复出厂 / 恢复初始口令
                └────────┬──────┘    │
+                        │           │
+               ┌────────┴──────┐    │
+               │      web      │    │  HTTP :80 → net / relay / sensor / app / agent
+               └────────┬──────┘    │  固件 OTA（app_update：双 app 分区）
                         │           │
                ┌────────┴──────┐    │
                │     agent     │    │  会话编排：状态快照 + 历史 + 提问
@@ -53,6 +58,9 @@
 
 依赖只向内流动：`bsp` 不认识任何上层组件，`app` 是唯一同时认识所有组件的地方。
 `web` 额外依赖 `app`（只读取会话状态，无反向调用），编排仍由 `app_main` 负责。
+
+`factory_reset` 挂在 `bsp`（读 BOOT 键）和 `net`（清 WiFi 凭据）下面，
+`web` 依赖它来提供那个免登录的恢复通道 —— 方向是单向的，它不认识 `web`。
 
 智能体这一支是独立的：`llm` 不碰任何硬件（只有网络），`agent` 把硬件读数拼成
 system 提示喂给 `llm`，`web` 只做「提交问题 + 轮询进度」两件事。

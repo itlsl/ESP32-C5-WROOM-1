@@ -14,10 +14,22 @@ CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 
-# 分区表 —— 自定义 partitions.csv：app ~1.9MB + storage(spiffs) ~2.1MB
+# 分区表 —— 自定义 partitions.csv：otadata 8KB + ota_0/ota_1 各 ~1.9MB
+# 两个 app 分区是本地网页 OTA 的前提：一个跑当前固件，另一个写新固件。
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+
+# OTA 回滚保护 —— 新固件起来后必须自己喊一声「我活了」
+# （app_main 里调 esp_ota_mark_app_valid_cancel_rollback()）。
+# 没喊的话，bootloader 认定新固件不行，下次复位自动切回旧分区。
+# 没有这一层的话，新固件一崩设备就彻底开不了机，只能拆回来串口重烧。
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# 任务看门狗 —— 5 秒改 10 秒
+# OTA 擦除 1.9MB 的 app 分区要好几秒，这期间 flash 忙、CPU 取不到指令，
+# idle 任务拿不到 CPU 时间，5 秒会误判成卡死。
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
 
 # 控制台 —— 板上只有原生 USB 一个口，没有 UART 桥接，
 # 日志必须走 USB Serial/JTAG，否则 monitor 什么都收不到。
@@ -91,4 +103,46 @@ CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2920
 # socket 总数：httpd 4 条 + 控制口 1 + 模型连接 1 + captive DNS 1 = 7，8 够用。
 CONFIG_LWIP_MAX_SOCKETS=8
+
+# ★ 2026-12-07 内存优化：编译优化等级从 -Og 改成 -Os（省约 10KB SRAM + 92KB Flash）
+# -Og 是**调试**用的等级（保留完整调试信息、不激进优化），
+# 烧到板子上跑是浪费：栈帧偏大、代码体积偏大。
+# C5 的 IRAM 和 DRAM 共用同一块 SRAM（sram_seg 0x40800000，321184 字节），
+# 所以 .iram0.text 里的代码和堆是在抢同一块地 —— 代码瘦一点，堆就宽一点。
+# 代价：没有 -Og 的调试信息，gdb 单步看变量会受限（不影响功能与日志）。
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# ★ 2026-12-07 内存优化：关掉 WiFi 的 IRAM 优化（省约 23KB SRAM）
+# IRAM_OPT 会把 WiFi 热路径代码搬进 IRAM 跑得更快，但那是拿 SRAM 换的。
+# 实测对比（同一个 AP、连续 8 次下载 24KB 静态资源）：
+#   开 IRAM：平均 78 KB/s（56K~98K）   关 IRAM：平均 68 KB/s（51K~96K）
+# 两组波动区间几乎重叠 —— 差异约 13%，在噪声量级内，用户无感。
+# 换来的是 23KB SRAM（.iram0.text 从 87548 降到 64460），非常划算。
+# 如果将来要做高吞吐场景（视频流/大文件），再把它开回来。
+# CONFIG_ESP_WIFI_IRAM_OPT is not set
+# CONFIG_ESP_WIFI_RX_IRAM_OPT is not set
+# CONFIG_ESP_WIFI_SLP_IRAM_OPT is not set
+# CONFIG_WIFI_RMT_IRAM_OPT is not set
+# CONFIG_WIFI_RMT_RX_IRAM_OPT is not set
+
+# ★ 2026-12-07 内存优化：mbedTLS 只要客户端，不要服务端（省约 50KB Flash）
+# 本项目**只做 TLS 客户端**（连模型 API）。Web 服务走明文 HTTP，
+# 全项目没有任何一处调用 mbedtls 的服务端接口（证书加载/accept/read）。
+# 服务端那一半代码（证书链解析、RSA 私钥运算、session 票据）是纯白烧。
+# CONFIG_MBEDTLS_TLS_SERVER is not set
+# CONFIG_MBEDTLS_TLS_SERVER_AND_CLIENT is not set
+# CONFIG_MBEDTLS_TLS_CLIENT_ONLY=y
+
+# ★ 2026-12-07：关掉 mbedTLS 的调试日志（省约 25KB Flash）
+# MBEDTLS_DEBUG + VERBOSE 会把每条 TLS 记录都打出来。
+# 开发期有用，发布版就是纯噪音（还拖慢握手）。
+# CONFIG_MBEDTLS_DEBUG is not set
+
+# ★ 烧录走 ROM 模式（不用 stub）
+# WSL + usbipd 透传下，stub 写入会「报成功但固件没换」——
+# esptool 的 diff + stub 那条路在这个链路上不可靠。
+# 关掉 stub 后 esptool 直接用 ROM 下载协议写，全程可见进度与校验结果。
+# esptool v5 里 --no-stub 是**全局**选项（要放在 write-flash 之前），
+# 所以这里用 sdkconfig 开关固化，省得每次手拼命令。
+CONFIG_ESPTOOLPY_NO_STUB=y
 

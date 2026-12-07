@@ -125,7 +125,15 @@ static void fmt_local(int64_t ts, char *out, size_t len)
     if (gmtime_r(&t, &tmv) != NULL) {
         strftime(out, len, "%Y-%m-%d %H:%M:%S", &tmv);
     } else {
-        snprintf(out, len, "（时间算不出来）");
+        /* 这句中文有 8 个字（UTF-8 每字 3 字节），比调用方的 24 字节缓冲还长，
+           用 snprintf 会被截成半个汉字。长度自己算，截断点落在字符边界上。 */
+        static const char msg[] = "（时间算不出来）";
+        size_t n = sizeof(msg) - 1;
+        if (n >= len) {
+            n = len - 1;
+        }
+        memcpy(out, msg, n);
+        out[n] = '\0';
     }
 }
 

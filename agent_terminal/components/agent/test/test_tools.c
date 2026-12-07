@@ -374,10 +374,6 @@ static void test_task_tools(void)
                &ck);
     CHECK(!ck.accepted, "步骤里的非法通道应该拒绝");
 
-    /* list_tasks */
-    tool_check("list_tasks", "{}", &ck);
-    CHECK(ck.accepted, "list_tasks 应该放行");
-
     /* delete_task */
     tool_check("delete_task", "{\"id\":3}", &ck);
     CHECK(ck.accepted, "delete_task 应该放行：%s", ck.reason);
@@ -386,6 +382,43 @@ static void test_task_tools(void)
     CHECK(!ck.accepted, "id=0 应该拒绝");
     tool_check("delete_task", "{}", &ck);
     CHECK(!ck.accepted, "缺 id 应该拒绝");
+}
+
+static void test_pause_task_tool(void)
+{
+    printf("暂停/恢复工具\n");
+    tool_check_t ck;
+
+    /* 暂停 */
+    tool_check("set_task_paused", "{\"id\":2,\"paused\":true}", &ck);
+    CHECK(ck.accepted, "暂停应该放行：%s", ck.reason);
+    CHECK(ck.id == TOOL_SET_TASK_PAUSED, "工具编号不对");
+    CHECK(ck.task_id == 2, "序号不对，实际 %u", (unsigned)ck.task_id);
+    CHECK(ck.task_paused, "暂停标志不对");
+
+    /* 恢复 */
+    tool_check("set_task_paused", "{\"id\":2,\"paused\":false}", &ck);
+    CHECK(ck.accepted, "恢复应该放行：%s", ck.reason);
+    CHECK(!ck.task_paused, "恢复标志不对");
+
+    /* 字符串形态的序号（模型爱写成 "2"） */
+    tool_check("set_task_paused", "{\"id\":\"2\",\"paused\":true}", &ck);
+    CHECK(ck.accepted, "字符串序号应该放行：%s", ck.reason);
+    CHECK(ck.task_id == 2, "序号解析错，实际 %u", (unsigned)ck.task_id);
+
+    /* 序号必须存在且是正整数 */
+    tool_check("set_task_paused", "{\"paused\":true}", &ck);
+    CHECK(!ck.accepted, "缺 id 应该拒绝");
+    tool_check("set_task_paused", "{\"id\":0,\"paused\":true}", &ck);
+    CHECK(!ck.accepted, "id=0 应该拒绝");
+    tool_check("set_task_paused", "{\"id\":-1,\"paused\":true}", &ck);
+    CHECK(!ck.accepted, "id=-1 应该拒绝");
+
+    /* paused 必须给 —— 「给不给」和「给的是不是 false」是两回事 */
+    tool_check("set_task_paused", "{\"id\":2}", &ck);
+    CHECK(!ck.accepted, "缺 paused 应该拒绝（不能猜用户是想暂停还是恢复）");
+    tool_check("set_task_paused", "{\"id\":2,\"paused\":\"maybe\"}", &ck);
+    CHECK(!ck.accepted, "paused 认不出来的值应该拒绝");
 }
 
 int main(void)
@@ -401,6 +434,7 @@ int main(void)
     test_sanitize_text();
     test_task_tools();
     test_flow_tool();
+    test_pause_task_tool();
 
     if (g_failures == 0) {
         printf("全部通过\n");

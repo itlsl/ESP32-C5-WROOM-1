@@ -72,6 +72,15 @@ esp_err_t net_get_credentials(char *ssid, size_t ssid_len, char *pass, size_t pa
 esp_err_t net_disconnect(void);
 
 /**
+ * @brief 彻底清掉已保存的 WiFi 凭据，回到「从未配过网」的状态。
+ *
+ * 与 net_disconnect() 的区别：那个是「用户主动断开」，会打上「不要自动连」
+ * 的标记；这个是恢复出厂，标记也一并清掉 —— 重启后设备回到用默认凭据
+ * 自动连接的状态。
+ */
+esp_err_t net_clear_credentials(void);
+
+/**
  * @brief 配网热点当前是否开启。
  *
  * 连上外网后热点会自动关掉（手机列表里少一个），外网一断又自动开回来。

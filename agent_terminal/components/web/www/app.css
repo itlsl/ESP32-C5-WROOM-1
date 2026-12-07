@@ -548,6 +548,20 @@ select:focus-visible {
 
 .btn-secondary:active { background: var(--surface); }
 
+/* 危险操作（清数据）用红色，和普通操作区分开 */
+.btn-danger { background: var(--danger); color: #fff; }
+.btn-danger:active { background: #9a3434; }
+
+/* 恢复出厂页：两个按钮并排，中间留缝 */
+.factory-actions {
+  display: flex;
+  gap: 12px;
+}
+.factory-actions .btn {
+  width: auto;
+  flex: 1;
+}
+
 /* ------------------------------------------------------------ 热点列表 */
 /* 控制台的「配置网络」和配网页共用这一套组件 */
 
@@ -896,19 +910,24 @@ select:focus-visible {
   line-height: 1.5;
 }
 
+/* 循环任务的规律小标（每天一次 / 每30分钟一次） */
+.task-loop {
+  margin-right: 6px;
+  font-size: 12px;
+  color: var(--stone);
+}
+
+/* 具体时刻：等宽，扫一眼能对齐 */
+.task-when {
+  margin-right: 8px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
 .task-meta { margin-top: 4px; font-size: 13px; color: var(--slate); }
 
 .task-sub { margin-top: 2px; font-size: 12px; color: var(--stone); }
-
-/* 来源那行可能很长，挤成一行加省略号 */
-.task-src {
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--stone);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 .task-ops {
   display: flex;
@@ -945,6 +964,47 @@ select:focus-visible {
 
 .task-btn-danger { color: var(--danger); }
 
+/* --------------------------------------------- 长按 BOOT 的全局提示栏 */
+/* 不管当前在哪个视图，只要检测到长按 BOOT 就浮在顶栏下面。 */
+.recover-bar {
+  position: sticky;
+  top: var(--topbar-h);
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.recover-bar-text {
+  flex: 1;
+  min-width: 150px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--slate);
+}
+
+/* .btn 默认是整行的大按钮，这里要挤在一行里 */
+.recover-bar .btn {
+  width: auto;
+  height: 32px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
+/* 操作结果：占满一行，显示在按钮下面 */
+.recover-bar-msg {
+  flex-basis: 100%;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--danger);
+}
+
+.recover-bar-msg.ok { color: var(--success-text); }
+
 /* ------------------------------------------------------------ 动效降级 */
 @media (prefers-reduced-motion: reduce) {
   *,
@@ -955,4 +1015,44 @@ select:focus-visible {
     animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* ------------------------------------------------------------ 固件升级 */
+/* 选固件的按钮：浏览器默认的 file input 在手机上很难点，统一成一块可点的区域 */
+.ota-file {
+  width: 100%;
+  padding: 12px;
+  border: 1px dashed var(--hairline);
+  border-radius: 12px;
+  background: var(--surface);
+  font-size: 14px;
+  color: var(--steel);
+}
+
+/* 上传进度条：原生 <progress> 各浏览器默认样式不一样，统一成细长条 */
+.ota-bar {
+  width: 100%;
+  height: 8px;
+  margin: 4px 0 16px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  overflow: hidden;
+}
+
+.ota-bar::-webkit-progress-bar {
+  border-radius: 999px;
+  background: var(--surface-soft);
+}
+
+.ota-bar::-webkit-progress-value {
+  border-radius: 999px;
+  background: var(--primary);
+}
+
+.ota-bar::-moz-progress-bar {
+  border-radius: 999px;
+  background: var(--primary);
 }

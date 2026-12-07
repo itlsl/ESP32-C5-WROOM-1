@@ -190,6 +190,21 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
             "而且删掉前面几条后后面的编号会往前挪，逐条删会删漏。",
         .parameters = "{\"type\":\"object\",\"properties\":{}}",
     },
+    [TOOL_SET_TASK_PAUSED] = {
+        .name = "set_task_paused",
+        .description =
+            "暂停或恢复任务栏里的一条任务（整条需求，含它下面的所有分支）。"
+            "id 是任务栏清单里的序号（第几号）。"
+            "paused=true 暂停，false 恢复。"
+            "用户说「暂停第 2 条」「把第 2 条恢复」「先别执行那条」时调用。"
+            "正在执行中的流程任务暂停不了（它正站在某一步中间），设备会报错 —— "
+            "照实转述给用户，**别重试、也别换个号**。",
+        .parameters =
+            "{\"type\":\"object\",\"properties\":{"
+            "\"id\":{\"type\":\"integer\"},"
+            "\"paused\":{\"type\":\"boolean\"}},"
+            "\"required\":[\"id\",\"paused\"]}",
+    },
 };
 
 const tool_def_t *tool_def(tool_id_t id)
@@ -914,6 +929,26 @@ void tool_check(const char *name, const char *args_json, tool_check_t *out)
             break;
         }
         out->task_id = (uint32_t)id;
+        out->accepted = true;
+        break;
+    }
+    case TOOL_SET_TASK_PAUSED: {
+        int32_t id = 0;
+        if (!get_int(args, "id", &id) || id <= 0) {
+            snprintf(out->reason, sizeof(out->reason),
+                     "id 要是一个正整数（任务栏里的第几号）");
+            break;
+        }
+        /* paused 必须给 —— 「给不给」和「给的是不是 false」是两回事：
+           没给就拒，不猜用户是想暂停还是想恢复。 */
+        bool paused = false;
+        if (!get_bool(args, "paused", &paused)) {
+            snprintf(out->reason, sizeof(out->reason),
+                     "paused 只能是 true（暂停）或 false（恢复）");
+            break;
+        }
+        out->task_id = (uint32_t)id;
+        out->task_paused = paused;
         out->accepted = true;
         break;
     }

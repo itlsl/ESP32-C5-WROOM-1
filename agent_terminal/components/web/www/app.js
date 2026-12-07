@@ -2,6 +2,18 @@
 
 const $ = (id) => document.getElementById(id);
 
+/* 会话失效（接口回 401）就跳登录页 —— 设备重启或改了密码之后会话就没了。
+   在这里包一层 fetch，后面所有请求（包括 chat.js 里的）都自动带上这个判断，
+   不用每处都写 if (r.status === 401)。 */
+const rawFetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+  const res = await rawFetch(...args);
+  if (res.status === 401) {
+    location.href = '/login';
+  }
+  return res;
+};
+
 /* 进设置之前所在的顶层页（live / session / task），设置页的返回箭头用它。 */
 let settingsFrom = 'live';
 
@@ -14,6 +26,9 @@ const VIEWS = {
   settings: { title: '设置', back: () => settingsFrom },
   wifi: { title: '网络配置', back: 'settings' },
   llm: { title: '模型配置', back: 'settings' },
+  password: { title: '管理密码', back: 'settings' },
+  ota: { title: '固件升级', back: 'settings' },
+  factory: { title: '恢复出厂设置', back: 'settings' },
 };
 
 /* 温度曲线的采样窗口：页面每 2 秒刷新一次，60 个点就是最近两分钟 */
@@ -67,6 +82,16 @@ function applyView(name) {
   }
   if (name === 'task') {
     refreshTasks();
+  }
+  if (name === 'settings') {
+    refreshAuthState();
+    refreshOtaInfo();
+  }
+  if (name === 'ota') {
+    refreshOtaInfo();
+  }
+  if (name === 'factory') {
+    checkRecovery();
   }
 }
 
@@ -410,6 +435,20 @@ $('settingsBtn').addEventListener('click', () => {
 $('backBtn').addEventListener('click', back);
 $('toWifiBtn').addEventListener('click', () => go('wifi'));
 $('toLlmBtn').addEventListener('click', () => go('llm'));
+$('toPasswordBtn').addEventListener('click', () => go('password'));
+$('logoutBtn').addEventListener('click', () => { location.href = '/logout'; });
+
+/* 密码框的显示 / 隐藏 */
+[['pw1', 'pw1Toggle'], ['pw2', 'pw2Toggle']].forEach(([inputId, btnId]) => {
+  $(btnId).addEventListener('click', () => {
+    const input = $(inputId);
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    $(btnId).textContent = show ? '隐藏' : '显示';
+  });
+});
+
+$('pwSave').addEventListener('click', savePassword);
 
 document.querySelectorAll('.seg').forEach((seg) => {
   seg.querySelectorAll('.seg-btn').forEach((btn) => {
@@ -461,8 +500,9 @@ function esc(s) {
 /**
  * 任务栏：一个用户需求 = 一张卡片。
  *
- * 卡片的标题是需求名，类型徽章标着「定时 / 条件 / 流程」，
- * 需求里的每个分支（规则）作为卡片里的一行。
+ * 卡片上只放「什么时候做」和「做什么」：类型徽章标着「定时 / 条件 / 流程」，
+ * 需求里的每个分支（规则）作为卡片里的一行，写成「具体时刻 + 动作」。
+ * 不显示用户原话 —— 「一分钟后关闭继电器」这种相对说法看了会犯迷糊。
  */
 function renderTasks(d) {
   const hero = $('taskHeroTitle');
@@ -484,15 +524,21 @@ function renderTasks(d) {
     const badges = kinds.map((ty) =>
       '<span class="task-badge task-badge-' + esc(ty) + '">' + esc(ty) + '</span>').join('');
     const rules = (t.rules || []).map((r) => {
-      const due = r.due ? ' · 下次 ' + esc(r.due) : '';
-      return '<li class="task-rule">' + esc(r.desc) + due + '</li>';
+      /* 定时/流程有具体时刻；条件任务没有时刻，就显示触发条件 */
+      const when = r.due ? r.due : (r.when_text || '');
+      /* 循环任务在时刻前面标一下规律（每天一次 / 每30分钟一次） */
+      const loop = (r.due && r.period_min > 0)
+        ? '<span class="task-loop">' + esc(r.when_text || '') + '</span>'
+        : '';
+      return '<li class="task-rule">' + loop
+        + '<span class="task-when">' + esc(when) + '</span>'
+        + '<span class="task-act">' + esc(r.act_text || r.desc) + '</span></li>';
     }).join('');
     return '<div class="task-item">'
       + '<div class="task-main">'
       + '<div class="task-title">' + badges
-      + '<span class="task-seq">' + (t.seq || 0) + '</span>' + esc(t.title) + '</div>'
+      + '<span class="task-seq">' + (t.seq || 0) + '</span></div>'
       + '<ul class="task-rules">' + rules + '</ul>'
-      + '<div class="task-src">来源：' + esc(t.source) + '</div>'
       + '</div>'
       + '<div class="task-ops">'
       + '<button class="task-btn" data-op="pause" data-id="' + t.id + '" data-paused="'
@@ -542,3 +588,259 @@ $('taskList').addEventListener('click', async (e) => {
   btn.disabled = false;
   refreshTasks();
 });
+
+/* ---------------------------------------------- 长按 BOOT 的恢复通道 */
+
+/**
+ * 问一下设备有没有检测到长按 BOOT。
+ *
+ * 不管当前在哪个视图都查 —— 「在任何界面都能恢复出厂」是硬要求。
+ * 查到了就把顶部的全局提示栏亮出来，同时更新设置页和恢复出厂页的状态。
+ */
+async function checkRecovery() {
+  try {
+    const r = await fetch('/api/factory-reset', { cache: 'no-store' });
+    const d = await r.json();
+    const pending = !!d.pending;
+
+    $('recoverBar').hidden = !pending;
+    $('settingsFactory').textContent = pending ? '已就绪' : '随时可用';
+  } catch (e) {
+    /* 设备可能正在重启，问不到就等下一轮 */
+  }
+}
+
+/**
+ * 在全局提示栏和恢复出厂页各显示一条消息。
+ *
+ * 两个地方都写：用户可能在任意视图上点的按钮，结果得看得见。
+ */
+function showRecoverMsg(text, ok) {
+  const bar = $('recoverMsg');
+  bar.textContent = text;
+  bar.className = ok ? 'recover-bar-msg ok' : 'recover-bar-msg bad';
+
+  const msg = $('factoryMsg');
+  msg.textContent = text;
+  msg.className = ok ? 'tip ok' : 'tip bad';
+}
+
+/**
+ * 执行一次恢复操作。
+ *
+ * @param {string}  action       cancel / password / factory
+ * @param {boolean} needPending  true = 必须先在设备上长按 BOOT（未登录的登录页用）
+ *                              false = 已登录，登录本身就是身份证明
+ */
+async function doRecover(action, needPending) {
+  if (action === 'factory' &&
+      !confirm('完整恢复出厂会清掉 WiFi 凭据、任务栏、模型 Key 和背光亮度，设备随后重启。确定继续？')) {
+    return;
+  }
+
+  try {
+    const r = await fetch(needPending ? '/api/factory-reset' : '/api/factory-reset/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'action=' + encodeURIComponent(action),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      showRecoverMsg(d.msg || '操作失败', false);
+      return;
+    }
+    if (action === 'factory') {
+      showRecoverMsg('恢复出厂中。请松开设备上的 BOOT 键，设备会自动重启。', true);
+    } else if (action === 'password') {
+      showRecoverMsg('密码已恢复为 123456。', true);
+      $('recoverBar').hidden = true;
+      /* 口令一改，全部会话作废，这个页面马上会收到 401 被踢到登录页 */
+      setTimeout(() => { location.href = '/login'; }, 1200);
+    } else {
+      $('recoverBar').hidden = true;
+    }
+  } catch (e) {
+    showRecoverMsg('请求失败，请重试', false);
+  }
+}
+
+$('toFactoryBtn').addEventListener('click', () => go('factory'));
+/* 顶部提示栏是「物理长按」触发的，仍然要求 pending */
+$('recoverPwdBtn').addEventListener('click', () => doRecover('password', true));
+$('recoverFactoryBtn').addEventListener('click', () => doRecover('factory', true));
+$('recoverCancelBtn').addEventListener('click', () => doRecover('cancel', true));
+/* 设置页里已登录，不用再碰设备 */
+$('factoryPwdBtn').addEventListener('click', () => doRecover('password', false));
+$('factoryAllBtn').addEventListener('click', () => doRecover('factory', false));
+
+setInterval(checkRecovery, 2000);
+
+/* ------------------------------------------------------------ 登录与密码 */
+
+/**
+ * 设置页「管理密码」那一行：显示还在用初始密码，还是已经改过。
+ *
+ * 初始密码是公开的（123456 谁都猜得到），所以这一行要让人一眼看出该改了。
+ */
+async function refreshAuthState() {
+  try {
+    const r = await fetch('/api/auth', { cache: 'no-store' });
+    const d = await r.json();
+    $('settingsPwd').textContent = d.default_password ? '初始密码' : '已修改';
+  } catch (e) {
+    $('settingsPwd').textContent = '--';
+  }
+}
+
+/**
+ * 保存新密码。
+ *
+ * 后端改完会作废全部会话，所以成功后要跳回登录页重新用新口令登录。
+ */
+async function savePassword() {
+  const msg = $('pwMsg');
+  const btn = $('pwSave');
+  const p1 = $('pw1').value;
+  const p2 = $('pw2').value;
+
+  msg.className = 'tip';
+  msg.textContent = '';
+  if (p1.length < 4) {
+    msg.textContent = '新密码至少 4 位';
+    msg.className = 'tip bad';
+    return;
+  }
+  if (p1 !== p2) {
+    msg.textContent = '两次输入的新密码不一致';
+    msg.className = 'tip bad';
+    return;
+  }
+
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'new1=' + encodeURIComponent(p1),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      btn.disabled = false;
+      msg.textContent = d.msg || '修改失败';
+      msg.className = 'tip bad';
+      return;
+    }
+    msg.textContent = '已修改，请用新密码重新登录';
+    msg.className = 'tip ok';
+    $('pw1').value = '';
+    $('pw2').value = '';
+    setTimeout(() => { location.href = '/login'; }, 1200);
+  } catch (e) {
+    btn.disabled = false;
+    msg.textContent = '请求失败，请重试';
+    msg.className = 'tip bad';
+  }
+}
+
+/* ------------------------------------------------------------ 固件升级 */
+
+/**
+ * 拉取固件信息：当前版本、编译时间、运行分区、写入分区。
+ *
+ * 设置页的「固件升级」那一行也用这个值 —— 显示版本号，
+ * 一眼能看出设备上跑的是哪一版。
+ */
+async function refreshOtaInfo() {
+  try {
+    const r = await fetch('/api/ota', { cache: 'no-store' });
+    const d = await r.json();
+    $('otaVersion').textContent = d.version || '--';
+    $('otaBuilt').textContent = d.built || '--';
+    $('otaRunning').textContent = d.running || '--';
+    $('otaNext').textContent = d.next ? `${d.next}（${(d.next_size / 1024 / 1024).toFixed(2)}MB）` : '--';
+    $('settingsOta').textContent = d.version || '--';
+  } catch (e) {
+    $('otaVersion').textContent = '--';
+    $('settingsOta').textContent = '--';
+  }
+}
+
+/**
+ * 上传固件。
+ *
+ * 用 XHR 而不是 fetch —— fetch 拿不到上传进度，
+ * 1.2MB 的固件在慢速 WiFi 上要传好几秒，没进度条用户会以为卡死了。
+ *
+ * @param {File} file 固件文件
+ * @returns {Promise} 升级成功 resolve，失败 reject（错误信息在 err.message）
+ */
+function uploadFirmware(file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/ota');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        $('otaBar').value = (e.loaded * 100) / e.total;
+      }
+    };
+    xhr.onload = () => {
+      let d = {};
+      try {
+        d = JSON.parse(xhr.responseText);
+      } catch (err) {
+        /* 回的不是 JSON（比如 500 错误页），按状态码报错 */
+      }
+      if (xhr.status === 200 && d.ok) {
+        resolve(d);
+      } else {
+        reject(new Error(d.msg || `升级失败（HTTP ${xhr.status}）`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('上传中断，请重试'));
+    xhr.onabort = () => reject(new Error('上传已取消'));
+
+    xhr.send(file);
+  });
+}
+
+/**
+ * 走一遍升级：选文件 → 上传 → 等设备重启。
+ */
+async function doOta() {
+  const msg = $('otaMsg');
+  const btn = $('otaUploadBtn');
+  const file = $('otaFile').files[0];
+
+  msg.className = 'tip';
+  if (!file) {
+    msg.textContent = '先选一个固件文件';
+    msg.className = 'tip bad';
+    return;
+  }
+  if (!confirm(`确定用「${file.name}」升级设备？升级中别断电。`)) {
+    return;
+  }
+
+  btn.disabled = true;
+  $('otaBar').hidden = false;
+  $('otaBar').value = 0;
+  msg.textContent = '正在上传…';
+  msg.className = 'tip';
+
+  try {
+    await uploadFirmware(file);
+    $('otaBar').value = 100;
+    msg.textContent = '升级成功，设备即将重启…';
+    msg.className = 'tip ok';
+  } catch (e) {
+    btn.disabled = false;
+    msg.textContent = e.message || '升级失败，请重试';
+    msg.className = 'tip bad';
+  }
+}
+
+$('toOtaBtn').addEventListener('click', () => go('ota'));
+$('otaRefreshBtn').addEventListener('click', refreshOtaInfo);
+$('otaUploadBtn').addEventListener('click', doOta);

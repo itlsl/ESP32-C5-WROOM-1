@@ -16,7 +16,7 @@ ESP32-C5 智能体终端：接入智能体做语音对话，同时控制板上�
 | 项 | 值 |
 |---|---|
 | 芯片 | ESP32-C5-WROOM-1-N4（RISC-V 单核，240MHz） |
-| Flash / PSRAM | 4MB / 无 PSRAM（堆约 326KB） |
+| Flash / PSRAM | 4MB / 无 PSRAM（SRAM 321KB，运行时堆约 175KB） |
 | 音频 | ZTS6216 模拟麦 → ES8311 编解码器 → NS4150B 功放 → 4Ω/3W 喇叭 |
 | 显示屏 | 1.5 寸 IPS，16P 0.5mm FPC，4 线 SPI（模组未到货） |
 | 继电器 | 2 路，ULN2003 反相驱动，12VDC 触点 |
@@ -32,7 +32,7 @@ ESP32-C5 智能体终端：接入智能体做语音对话，同时控制板上�
 |---|---|---|
 | 状态灯 / 屏背光 | GPIO2 | 板载 LED1 与背光共用一路信号，无法分开开关 |
 | 显示屏 SPI | CS=GPIO3 SCK=GPIO0 RST=GPIO1 D0~D3=GPIO9/8/7/6 | **GPIO0 是 strapping 脚**，还被 BOOT 键占用 |
-| 继电器 1 / 2 | GPIO10 / GPIO15 | ULN2003 反相，高电平吸合 |
+| 继电器 1 / 2 | GPIO15 / GPIO10 | ULN2003 反相，高电平吸合；丝印 K2 接 IO10、K3 接 IO15，已在 `bsp_pins.h` 里对齐编号 |
 | 音频 I2S | MCLK=GPIO25 BCLK=GPIO11 LRCLK=GPIO24 DIN=GPIO23 DOUT=GPIO12 | ESP32 做 I2S 主机，ES8311 做从机 |
 | 功放使能 | GPIO5 | NS4150B CTRL，高电平工作 |
 | I2C | SDA=GPIO26 SCL=GPIO27 | ES8311 独占 |
@@ -51,7 +51,7 @@ agent_terminal/
     ├── sensor/      温度采集（型号待定）
     ├── relay/       两路继电器
     ├── net/         WiFi APSTA（配网热点 + 外部连接）+ 凭据 + captive DNS
-    ├── web/         本地 Web：配网 / 状态 / 继电器（HTTP :80）
+    ├── web/         本地 Web：配网 / 状态 / 继电器 / 固件升级（HTTP :80）
     ├── ui/          圆形屏幕 5 分区仪表盘 + 小智页轮播
     └── app/         会话状态机
 ```
@@ -68,6 +68,21 @@ idf idf.py -C agent_terminal monitor
 
 非交互 shell 里先 `. ~/esp/esp-idf/export.sh` 再执行 `idf.py -C agent_terminal build`。
 
+## 固件升级（OTA）
+
+**本地网页上传 `.bin`**，不联网也能升：连上设备热点 → 打开控制台 →
+「设置 → 固件升级」→ 选固件 → 开始升级。
+
+分区表里有**两个 app 分区**（`ota_0` / `ota_1`，各 1.875MB），升级时一个跑当前固件、
+另一个写新固件，写完才切启动分区。**任何一步失败都不改启动分区**，
+设备继续跑现在的固件，不会变砖。新固件起来后如果自己喊不响（「我活了」），
+bootloader 会自动切回旧分区。
+
+⚠️ 改分区表要串口全量重烧一次（老的 app 在 0x20000，那块现在是 otadata 了）。
+nvs 位置没动，**WiFi 密码和模型 Key 不会丢**。
+
+详见 [`components/web/README.md`](components/web/README.md) 的「固件升级（OTA）」。
+
 ## 配置项
 
 `idf idf.py -C agent_terminal menuconfig` → **Agent Terminal**
@@ -80,6 +95,44 @@ idf idf.py -C agent_terminal monitor
 | AGENT_AP_PASSWORD | 配网热点密码（留空 = 开放热点） |
 | AGENT_AP_IP | 配网热点固定 IP（默认 10.10.10.10） |
 | AGENT_WS_URL | 智能体后端 WebSocket 地址 |
+
+## 内存占用
+
+C5 的 **IRAM 和 DRAM 共用同一块 SRAM**（`sram_seg` 0x40800000，321,184 字节）——
+所以 `.iram0.text` 里的代码和堆是在抢同一块地。代码瘦一点，堆就宽一点。
+
+| 项 | 值（2026-12-07 实测） |
+|---|---|
+| HP SRAM 静态占用 | 176,449 字节（54.98%） |
+| 链接期堆总量 | 约 175KB（164KiB + 11KiB） |
+| **运行时空闲堆（全部初始化完）** | **约 122,000 字节** |
+| 最大连续块 | 约 94,000 字节（TLS 握手要 16.7KB 连续，余量充足） |
+| Flash 占用 | 1,309,712 字节（app 分区 0x1E0000，余量 33%） |
+
+### 2026-12-07 优化记录
+
+| 改动 | SRAM | Flash | 代价 |
+|---|---|---|---|
+| 编译等级 `-Og` → `-Os` | −10KB | −92KB | 调试信息弱化 |
+| 关 WiFi IRAM 优化 | −23KB | +70KB | 实测吞吐 78→68 KB/s（噪声量级，用户无感） |
+| mbedTLS 只留客户端 + 关调试 | — | −50KB | 无 |
+| **合计** | **−33KB** | **−142KB** | — |
+
+运行时空闲堆：**89,796 → 122,284 字节（+36%）**。
+
+⚠️ **换 `-Os` 揪出了三个被 `-Og` 掩盖的真 bug**（snprintf 静默截断），
+其中最严重的是 system 提示把 `device_state` 整段截掉 —— 模型看不见真实读数。
+详见 [agent/README.md](components/agent/README.md) 的「踩过的坑」。
+
+### 还能再挤的地方（尚未做）
+
+- **httpd 任务栈**：4 连接 × 6144 字节 = 24.5KB（运行时按连接数分配）。
+  降到 2 连接能省 12KB，但浏览器会同时开多个连接，可能拖慢网页加载。
+- **SSE 每行建一次 cJSON 树**（`llm_sse.c`）：一句回答 200+ 次 malloc/free，
+  是堆碎片的主要来源。改成手写字段提取（`llm_body.c` 已证明可行）能根治，
+  但改动面大、要重测。
+- **`s_blink_buf` 21.6KB**（UI 眨眼区缓冲）：可与 `s_band_buf` 合并复用，
+  但两者尺寸不同（30 行 vs 10 行），且刷屏是同步的，需要重新设计分带策略。
 
 ## WiFi 与配网
 

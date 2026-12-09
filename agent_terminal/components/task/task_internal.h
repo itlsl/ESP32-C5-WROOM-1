@@ -139,6 +139,22 @@ int64_t task_next_daily(int64_t now, int hour, int min);
  */
 void task_notify(const char *text);
 
+/**
+ * @brief 拼一条「冲突了，谁说了算，输的那条怎么办」的提示。
+ *
+ * 配置期（刚建任务就撞上）和运行期（真撞上了）说的是同一件事，
+ * 用同一个函数拼，用户看到的规则才是一致的。
+ *
+ * @param loser   输的那条任务的标题
+ * @param winner  赢的那条任务的标题
+ * @param res     撞的是哪个输出（arb_res_id_t）
+ * @param dropped 输的那条是不是被删掉了
+ * @param out     输出缓冲
+ * @param out_len 缓冲长度
+ */
+void task_conflict_text(const char *loser, const char *winner, uint8_t res, bool dropped,
+                        char *out, size_t out_len);
+
 #ifdef __cplusplus
 }
 #endif

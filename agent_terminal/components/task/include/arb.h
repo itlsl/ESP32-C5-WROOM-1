@@ -73,8 +73,8 @@ typedef enum {
 /** 一次「我要改某个资源」的意图。 */
 typedef struct {
     uint32_t task_id;  /**< 谁提的 */
-    uint32_t group_id; /**< 哪个需求提的（组号大的 = 后说的 = 同一时刻它赢） */
-    int64_t due_at;    /**< 触发时刻（同一时刻看组号，不同时刻看谁晚谁赢） */
+    uint32_t group_id; /**< 哪个需求提的（组号大的 = 后说的 = 它赢） */
+    int64_t due_at;    /**< 触发时刻（只用于日志核对，**不参与**胜负判定） */
     uint8_t res;       /**< arb_res_id_t；ARB_RES_NONE = 不占资源 */
     uint8_t value;     /**< 目标值：继电器 0/1，背光 0~100 */
 } arb_intent_t;
@@ -96,6 +96,21 @@ typedef enum {
     ARB_SKIP_SAME,     /**< 值跟现在一样，不用动 */
     ARB_SKIP_FROZEN    /**< 熔断冻结中 */
 } arb_skip_t;
+
+/**
+ * @brief 一条任务这一轮的结果。
+ *
+ * 「输」有两种，性质完全不同：
+ *   - LOST   真打架：两条任务要的值不一样（一开一关）→ 输的那条要退场。
+ *   - SAME   不打架：两条任务要的值一样（都开）→ 说的其实是一件事，
+ *              谁先谁后无所谓，都算它做成了。
+ */
+typedef enum {
+    ARB_RESULT_WON = 0, /**< 抢到了 */
+    ARB_RESULT_SAME,    /**< 跟赢家要同一个值 —— 算它做成了 */
+    ARB_RESULT_LOST,    /**< 真打架输了 */
+    ARB_RESULT_BLOCKED  /**< 资源被熔断冻结，谁都没动 —— 下一轮再来 */
+} arb_result_t;
 
 /** 资源的名字（给用户看的）。 */
 const char *arb_res_name(uint8_t res);
@@ -144,6 +159,28 @@ int arb_resolve(int64_t now, const uint8_t *cur, arb_decision_t *out);
 bool arb_task_won(uint32_t task_id, const arb_decision_t *dec);
 
 /**
+ * @brief 这条任务这一轮的结果（抢到 / 不打架 / 真输了 / 被熔断挡住）。
+ *
+ * @param task_id     任务编号
+ * @param dec         arb_resolve() 的决策表
+ * @param out_res     可传 NULL；输出它输在哪个资源上
+ * @param out_winner  可传 NULL；输出赢家是谁
+ */
+arb_result_t arb_task_result(uint32_t task_id, const arb_decision_t *dec,
+                              uint8_t *out_res, uint32_t *out_winner);
+
+/**
+ * @brief 冲突输了之后，这条任务要不要删掉。
+ *
+ * 规矩：
+ *   - 一次性定时任务 → **删**。它到点也执行不了（每次都被顶掉），留着是僵尸。
+ *   - 循环定时任务   → **留**。这一轮不执行，下轮到点再说。
+ *   - 条件任务       → **删**。后说的说了算，让位。
+ *   - 流程任务       → **留**。停在当前这一步等条件。
+ */
+bool arb_drop_on_conflict(const task_t *t);
+
+/**
  * @brief 记一次真实写入（更新翻转计数与熔断状态）。
  *
  * @return true = 刚刚触发了熔断（调用方要通知用户）
@@ -178,6 +215,22 @@ bool arb_tasks_conflict(const task_t *a, const task_t *b);
  */
 uint32_t arb_find_conflict(const task_t *new_task, const task_t *table, int count,
                            char *out, size_t out_len, int *out_res);
+
+/**
+ * @brief 找出跟新任务冲突、而且是**更早说的**那几条（= 会被新任务顶掉的）。
+ *
+ * 「更早说的」= 需求组号更小（组号单调递增，后说的组号大）。
+ * 同一条需求里的几条规则不算（它们是一句话拆出来的，本来就不该互相打架）。
+ *
+ * @param new_task 新任务（通常是刚建好还没被别人动过的那条）
+ * @param table    既有任务表（调用方持有锁）
+ * @param count    表里的条数
+ * @param out_ids  输出：被顶掉的任务编号（最多 max_ids 个）
+ * @param max_ids  out_ids 能装几个
+ * @return 找出来几条
+ */
+int arb_find_older_conflicts(const task_t *new_task, const task_t *table, int count,
+                             uint32_t *out_ids, int max_ids);
 
 #ifdef __cplusplus
 }

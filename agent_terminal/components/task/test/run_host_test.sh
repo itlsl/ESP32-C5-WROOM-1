@@ -45,9 +45,11 @@ gcc -std=c11 -Wall -Wextra -O1 \
 "$OUT/test_task"
 
 # 仲裁层单独一个可执行文件（arb.c 是纯逻辑，自己就能测）
+# arb.c 会调 task.c 里的 task_is_once()（判断一次性 / 循环），所以要一起链上
 gcc -std=c11 -Wall -Wextra -O1 \
     -I"$OUT/inc" -I"$HERE/.." -I"$HERE/../include" \
-    "$HERE/test_arb.c" "$HERE/../arb.c" \
+    "$HERE/test_arb.c" "$HERE/../arb.c" "$HERE/../task.c" \
+    "$HERE/stub_store.c" "$HERE/stub_lock.c" \
     -o "$OUT/test_arb"
 
 "$OUT/test_arb"

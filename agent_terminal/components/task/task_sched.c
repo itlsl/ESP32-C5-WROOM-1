@@ -20,11 +20,14 @@
  *   5. **落盘 + 发通知**（不持锁）。
  *
  * 输家怎么办（这是本文件最要紧的一段）：
- *   - 定时任务：一次性 → 标成「失败」留在任务栏里（用户看得见它没成）；
- *     周期的 → 重排下一次。**不会过一会儿又反过来执行把赢家的动作 undone 掉**。
- *   - 条件任务：状态不推进，条件还成立就下一秒再试（条件一旦成立，
- *     总得有个动作落地）。
- *   - 流程任务：停在当前步不动，跟「这一步的条件没满足」一样等。
+ *   - 定时任务：一次性 → **删掉**（它永远执行不了，留着是僵尸）；
+ *     周期的 → 保留，这一轮不执行，重排下一次。
+ *     **不会过一会儿又反过来执行把赢家的动作 undone 掉**。
+ *   - 条件任务 → **删掉**（后说的说了算，让位）。
+ *   - 流程任务 → 保留，停在当前步不动，跟「这一步的条件没满足」一样等。
+ *
+ * 跟赢家要的是**同一个值**的两条任务不算打架（说的其实是一件事），
+ * 都算它做成了 —— 不能平白删掉一条。
  *
  * 顺带解决了两件事：
  *   - 任务表加锁后不会撕裂（web 改任务时调度线程正在遍历的那种）。
@@ -85,25 +88,28 @@ static const char *TAG = "task_sched";
 typedef enum {
     NOTE_MISSED = 0, /**< 错过了执行时间 */
     NOTE_DONE,        /**< 一次性任务做完了 */
-    NOTE_NOT_DONE     /**< 一次性任务这一轮没执行（被别的任务抢了） */
+    NOTE_CONFLICT,    /**< 冲突：输的那条被删了 */
+    NOTE_CONFLICT_KEEP/**< 冲突：输的那条留着（这一轮不执行） */
 } note_kind_t;
 
 /**
  * @brief 一条待发通知。
  *
- * 只存标题，不存整句话 —— 整句话是现成拼的，存下来要 160 多字节；
+ * 只存标题，不存整句话 —— 整句话是现成拼的，存下来要 380 多字节；
  * 标题 48 字节就够，重建时再拼。
  */
 typedef struct {
     uint8_t kind;     /**< note_kind_t */
-    char title[TASK_TITLE_MAX];
+    uint8_t res;      /**< 撞的是哪个输出 */
+    char title[TASK_TITLE_MAX];  /**< 输的那条 */
+    char title2[TASK_TITLE_MAX]; /**< 赢的那条 */
 } note_t;
 
 /** 一轮最多攒几条通知（超了就丢最旧的，并打日志）。 */
 #define NOTE_MAX 6
 
 /** 通知正文的最长字节数。 */
-#define NOTE_TEXT_MAX 176
+#define NOTE_TEXT_MAX 384
 
 static note_t s_notes[NOTE_MAX];
 static int s_note_head;
@@ -120,7 +126,34 @@ static void note_push(uint8_t kind, const char *title)
     }
     note_t *n = &s_notes[(s_note_head + s_note_count) % NOTE_MAX];
     n->kind = kind;
+    n->res = 0;
+    n->title2[0] = '\0';
     snprintf(n->title, sizeof(n->title), "%s", title ? title : "");
+    s_note_count++;
+}
+
+/**
+ * @brief 攒一条「冲突了」的提示。
+ *
+ * @param loser  输的那条
+ * @param winner 赢的那条
+ * @param res    撞的是哪个输出
+ * @param dropped 输的那条是不是被删了
+ */
+static void note_push_conflict(const char *loser, const char *winner, uint8_t res, bool dropped)
+{
+    if (s_note_count >= NOTE_MAX) {
+        note_push(dropped ? NOTE_CONFLICT : NOTE_CONFLICT_KEEP, loser);
+        note_t *n = &s_notes[(s_note_head + s_note_count - 1) % NOTE_MAX];
+        n->res = res;
+        snprintf(n->title2, sizeof(n->title2), "%s", winner ? winner : "");
+        return;
+    }
+    note_t *n = &s_notes[(s_note_head + s_note_count) % NOTE_MAX];
+    n->kind = dropped ? NOTE_CONFLICT : NOTE_CONFLICT_KEEP;
+    n->res = res;
+    snprintf(n->title, sizeof(n->title), "%s", loser ? loser : "");
+    snprintf(n->title2, sizeof(n->title2), "%s", winner ? winner : "");
     s_note_count++;
 }
 
@@ -137,8 +170,9 @@ static void note_flush(void)
             snprintf(line, sizeof(line),
                      "✅ 任务「%s」已完成，已从任务栏移除", n->title);
         } else {
-            snprintf(line, sizeof(line),
-                     "⚠️ 任务「%s」这一轮没执行（被别的任务抢了），仍留在任务栏里", n->title);
+            /* 冲突：话术跟配置期用同一个函数拼，用户看到的规则才一致 */
+            task_conflict_text(n->title, n->title2, n->res,
+                               n->kind == NOTE_CONFLICT, line, sizeof(line));
         }
         ESP_LOGI(TAG, "%s", line);
         task_notify(line);
@@ -536,7 +570,9 @@ static void collect_flow(task_t *t, int64_t now, float temp, bool temp_ok)
     memset(&p, 0, sizeof(p));
     p.task_id = t->id;
     p.type = TASK_TYPE_FLOW;
-    p.once = task_is_once(t) ? 1 : 0;
+    /* 「每天几点」的流程是循环的 —— 走完一遍明天还要再来一遍，
+       不能当成「只做一次」给撤了。 */
+    p.once = (task_is_once(t) && t->daily_hour == 0xFF) ? 1 : 0;
     pend_add(&p);
 }
 
@@ -594,17 +630,25 @@ static void apply_won(task_t *t, const pending_t *p, int64_t now)
  * 这一段是本文件最要紧的地方。**输家不能当成「执行过了」** ——
  * 那样用户会收到「已完成」，实际什么都没发生。
  *
+ * 输家退不退场，看它是什么任务：
+ *   - 一次性定时任务 → **删**。它到点也执行不了（每次都被顶掉），
+ *     留在任务栏里就是个永远执行不了的僵尸。
+ *   - 循环定时任务   → **留**。这一轮不执行，下轮到点再说。
+ *   - 条件任务       → **删**。后说的说了算，让位。
+ *   - 流程任务       → **留**。停在当前这一步等条件。
+ *
  * @param t 任务（调用方持有锁）
  * @param p 这一轮的待办
+ * @return true = 这条任务该删掉了
  */
-static void apply_lost(task_t *t, const pending_t *p, int64_t now)
+static bool apply_lost(task_t *t, const pending_t *p, int64_t now)
 {
+    bool drop = false;
+
     switch ((task_type_t)p->type) {
     case TASK_TYPE_TIMER:
         if (p->once) {
-            /* 一次性的：标成失败、留在任务栏里 —— 用户看得见它没成。
-               （跟「错过了执行时间」一个待遇） */
-            t->state = TASK_ST_FAILED;
+            drop = true; /* 一次性的：永远执行不了 → 删掉 */
         } else if (p->next_due_at > 0) {
             /* 周期的：重排下一次。这一轮不执行，下一次再说 ——
                不会过一会儿又反过来执行，把赢家的动作 undo 掉。 */
@@ -614,8 +658,7 @@ static void apply_lost(task_t *t, const pending_t *p, int64_t now)
         }
         break;
     case TASK_TYPE_COND:
-        /* 条件任务：状态不推进。条件还成立就下一秒再试 ——
-           「温度高于 28 度就开风扇」总得有个动作落地。 */
+        drop = true; /* 条件任务：让位给后说的 → 删掉 */
         break;
     case TASK_TYPE_FLOW:
         /* 流程任务：停在当前步不动，跟「这一步的条件没满足」一样等。 */
@@ -623,7 +666,11 @@ static void apply_lost(task_t *t, const pending_t *p, int64_t now)
     default:
         break;
     }
-    task_mark_save(t->id);
+
+    if (!drop) {
+        task_mark_save(t->id);
+    }
+    return drop;
 }
 
 /* ---------------------------------------------------------------- 执行阶段 */
@@ -674,66 +721,26 @@ static void apply_decision(const arb_decision_t *d, int64_t now)
 }
 
 /**
- * @brief 告诉用户：这一轮有两条任务抢同一个资源，谁赢了。
+ * @brief 告诉用户：这一轮有两条任务抢同一个资源，谁赢了、输的那条怎么办。
  *
- * 只提示，不拦 —— 用户想同时留两条（比如「定时开」+「温度高就关」）是常事，
- * 但他得知道**这一轮是哪一个说了算**。
+ * 提示在阶段 4 攒起来（那儿才知道输的那条是被删了还是留着），
+ * 阶段 5 统一发出去 —— 发通知不能拿着任务表的锁。
  *
- * 同一个资源的冲突会每秒报一次，所以要限速。
+ * 「输的那条留着」的情况会每秒撞一次，所以要限速；
+ * 「输的那条被删了」只发生一次，不用限速。
  */
+
 /** 调度轮数（每秒 +1）。用来给冲突提示限速。 */
 static uint32_t s_round;
+
+/** 每个输出上一次报冲突是第几轮（0 = 还没报过）。 */
+static uint32_t s_last_notice[ARB_RES_COUNT];
 
 /** 调度任务的句柄（用来查栈水位）。 */
 static TaskHandle_t s_tick_task;
 
-static void report_conflicts(const arb_decision_t *dec)
-{
-    /* 限速用「轮数」而不是墙钟 —— 没校时时墙钟是 -1，限速会失效 */
-    static uint32_t s_last_notice[ARB_RES_COUNT];
-
-    for (int r = 0; r < ARB_RES_COUNT; r++) {
-        if (!dec[r].apply || dec[r].task_id == 0) {
-            continue;
-        }
-        char loser_title[TASK_TITLE_MAX];
-        loser_title[0] = '\0';
-        int others = 0;
-        for (int i = 0; i < arb_count(); i++) {
-            const arb_intent_t *in = arb_intent_at(i);
-            if (in == NULL || in->res != (uint8_t)r || in->task_id == dec[r].task_id) {
-                continue;
-            }
-            others++;
-            if (loser_title[0] == '\0') {
-                if (!task_title_of(in->task_id, loser_title, sizeof(loser_title))) {
-                    snprintf(loser_title, sizeof(loser_title), "?");
-                }
-            }
-        }
-        if (others == 0) {
-            continue;
-        }
-        if (s_round - s_last_notice[r] < CONFLICT_NOTICE_SEC) {
-            continue; /* 刚报过，别刷屏 */
-        }
-        s_last_notice[r] = s_round;
-
-        char win_title[TASK_TITLE_MAX];
-        if (!task_title_of(dec[r].task_id, win_title, sizeof(win_title))) {
-            snprintf(win_title, sizeof(win_title), "?");
-        }
-        /* 三个标题（各 48 字节）+ 中文固定文字，176 不够 —— 给足 */
-        char line[320];
-        snprintf(line, sizeof(line),
-                 "⚠️ 任务「%s」和任务「%s」都要动%s，这一轮执行的是「%s」",
-                 loser_title, win_title, arb_res_name((uint8_t)r), win_title);
-        ESP_LOGW(TAG, "%s", line);
-        task_notify(line);
-    }
-}
-
 /* ---------------------------------------------------------------- 调度任务 */
+
 
 static void tick_task(void *arg)
 {
@@ -821,10 +828,20 @@ static void tick_task(void *arg)
             ESP_LOGI(TAG, "%s", line);
             task_notify(line);
         }
-        report_conflicts(dec);
 
         /* ---- 阶段 4：落状态（持锁） ---- */
         task_lock();
+
+        /* 赢家的标题先拷下来：一次性任务做完就会被撤掉，
+         * 等输家那边要写「谁说了算」的时候已经查不到了。 */
+        char win_title[ARB_RES_COUNT][TASK_TITLE_MAX];
+        for (int r = 0; r < ARB_RES_COUNT; r++) {
+            win_title[r][0] = '\0';
+            if (dec[r].task_id != 0) {
+                task_title_of(dec[r].task_id, win_title[r], sizeof(win_title[r]));
+            }
+        }
+
         for (int i = 0; i < s_pending_count; i++) {
             pending_t *p = &s_pending[i];
 
@@ -841,24 +858,51 @@ static void tick_task(void *arg)
                 continue; /* 任务已经被删了（web 那边删的） */
             }
 
-            /* 赢没赢：它要的至少一个资源归它了就算赢 */
-            bool won = arb_task_won(p->task_id, dec);
-            p->outcome = won ? PEND_WON : PEND_LOST;
+            char loser_title[TASK_TITLE_MAX];
+            snprintf(loser_title, sizeof(loser_title), "%s", t->title);
 
-            if (won) {
+            /* 这一轮的结果：抢到了 / 跟赢家要同一个值 / 真输了 / 被熔断挡着 */
+            uint8_t res = 0;
+            uint32_t winner = 0;
+            arb_result_t r = arb_task_result(p->task_id, dec, &res, &winner);
+            p->outcome = (r == ARB_RESULT_LOST) ? PEND_LOST : PEND_WON;
+
+            bool drop = false;
+            if (r == ARB_RESULT_WON || r == ARB_RESULT_SAME) {
                 apply_won(t, p, now);
+            } else if (r == ARB_RESULT_LOST) {
+                drop = apply_lost(t, p, now);
             } else {
-                apply_lost(t, p, now);
+                /* 熔断冻结中，谁都没动 —— 状态不推进，下一轮再来 */
+                p->outcome = PEND_NONE;
             }
 
-            /* 一次性任务：赢了才撤；输的留在任务栏里标成失败，并告诉用户 */
-            if (p->once) {
-                if (won) {
-                    note_push(NOTE_DONE, t->title);
-                    task_delete_deferred(p->task_id);
-                } else {
-                    note_push(NOTE_NOT_DONE, t->title);
-                }
+            /* 一次性任务：赢了才撤 */
+            if (p->once && r == ARB_RESULT_WON) {
+                note_push(NOTE_DONE, t->title);
+                task_delete_deferred(p->task_id);
+                continue;
+            }
+
+            /* 输了：按规矩退场，并告诉用户「谁说了算、这条怎么办」 */
+            if (r != ARB_RESULT_LOST) {
+                continue;
+            }
+            char winner_title[TASK_TITLE_MAX];
+            if (res < ARB_RES_COUNT && win_title[res][0] != '\0') {
+                snprintf(winner_title, sizeof(winner_title), "%s", win_title[res]);
+            } else if (!task_title_of(winner, winner_title, sizeof(winner_title))) {
+                snprintf(winner_title, sizeof(winner_title), "?");
+            }
+            if (drop) {
+                /* 输家退场（一次性定时 / 条件任务）—— 只发生一次，不用限速 */
+                note_push_conflict(loser_title, winner_title, res, true);
+                task_delete_deferred(p->task_id);
+            } else if (s_last_notice[res] == 0 ||
+                       s_round - s_last_notice[res] >= CONFLICT_NOTICE_SEC) {
+                /* 输家留着（循环定时 / 流程任务）—— 每秒撞一次，限速 */
+                s_last_notice[res] = s_round;
+                note_push_conflict(loser_title, winner_title, res, false);
             }
         }
         task_unlock();

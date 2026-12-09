@@ -1279,6 +1279,107 @@ static esp_err_t add_rule(task_req_t *req, uint32_t group_id, uint32_t pos, uint
 }
 
 /**
+ * @brief 按编号找一条任务（**调用方持有锁**）。
+ */
+static task_t *task_find_locked(uint32_t id)
+{
+    for (int i = 0; i < s_count; i++) {
+        if (s_tasks[i].id == id) {
+            return &s_tasks[i];
+        }
+    }
+    return NULL;
+}
+
+/** 一次最多处理几条冲突。 */
+#define CONFLICT_MAX 3
+
+/** 删掉一条任务（只动内存，NVS 的删除延后到出了锁再做）。定义在下面。 */
+static esp_err_t task_delete_locked(uint32_t id);
+
+/**
+ * @brief 处理跟新任务冲突的旧任务：**当场退场**，并拼一句人话。
+ *
+ * 规矩（跟用户在会话里说的一致）：
+ *   - 输的一方是**一次性定时任务** → 删（它永远执行不了，留着是僵尸）；
+ *   - 输的一方是**循环定时任务**   → 留（这一轮不执行，下轮到点再说）；
+ *   - 输的一方是**条件任务**       → 删（后说的说了算，让位）；
+ *   - 输的一方是**流程任务**       → 留（停在当前这一步等条件）。
+ *
+ * @param fresh    新任务（刚建好的那条，在表里）
+ * @param out_text 输出：给用户看的一句话（没冲突就是空串）
+ * @param out_len  缓冲长度
+ */
+static void resolve_conflicts_locked(const task_t *fresh, char *out_text, size_t out_len)
+{
+    if (fresh == NULL || out_text == NULL || out_len == 0) {
+        return;
+    }
+    out_text[0] = '\0';
+
+    uint32_t ids[CONFLICT_MAX];
+    int n = arb_find_older_conflicts(fresh, s_tasks, s_count, ids, CONFLICT_MAX);
+    if (n <= 0) {
+        return;
+    }
+
+    /* ① 先把要退场那条的信息全记下来 —— 删完就找不到了。
+     *    （删一条会让后面的任务整体前移，fresh 这个指针随即失效，
+     *      所以后面不能再碰 fresh。） */
+    char loser_title[TASK_TITLE_MAX];
+    char winner_title[TASK_TITLE_MAX];
+    bool drop[CONFLICT_MAX];
+    uint8_t res = 0;
+
+    loser_title[0] = '\0';
+    copy_text(winner_title, sizeof(winner_title), fresh->title);
+
+    for (int i = 0; i < n; i++) {
+        const task_t *t = task_find_locked(ids[i]);
+        if (t == NULL) {
+            drop[i] = false;
+            continue;
+        }
+        drop[i] = arb_drop_on_conflict(t);
+        if (loser_title[0] == '\0') {
+            copy_text(loser_title, sizeof(loser_title), t->title);
+            for (int r = 0; r < ARB_RES_COUNT; r++) {
+                if (arb_task_touches(fresh, (uint8_t)r) &&
+                    arb_task_touches(t, (uint8_t)r)) {
+                    res = (uint8_t)r;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (loser_title[0] == '\0') {
+        return; /* 找出来的都被并发删掉了 */
+    }
+    bool first_drop = drop[0];
+
+    /* ② 该退场的退场 */
+    int dropped = 0;
+    for (int i = 0; i < n; i++) {
+        if (drop[i]) {
+            task_delete_locked(ids[i]);
+            dropped++;
+        }
+    }
+
+    task_conflict_text(loser_title, winner_title, res, first_drop, out_text, out_len);
+
+    /* 一次撞了好几条 —— 补一句，免得用户以为只处理了一条 */
+    if (dropped > 1) {
+        size_t len = strlen(out_text);
+        if (len + 40 < out_len) {
+            snprintf(out_text + len, out_len - len, "（另外 %d 条也一起让位了）",
+                     dropped - 1);
+        }
+    }
+}
+
+/**
  * @brief 建任务（**调用方持有锁**）。
  *
  * @param conflict  输出：跟别的任务撞上了就填一句人话（没撞就是空）
@@ -1339,24 +1440,13 @@ static esp_err_t task_add_locked(task_req_t *req, uint32_t *out_id,
         *out_id = rule_id;
     }
 
-    /* 冲突检测：刚建的任务跟表里已有的任务抢不抢同一个输出。
+    /* 冲突处理：刚建的任务跟表里已有的任务抢同一个输出时，
+     * **后说的赢**，旧的那条按规矩退场（一次性定时 / 条件任务删掉，
+     * 循环定时 / 流程任务留着等下一轮），并且当场告诉用户怎么处理的。
      *
-     * 撞上了**不拦** —— 用户同时留「定时开」和「温度高就关」是常事，
-     * 拦了他就没法用了。但要告诉他一声：真撞上时按什么规则算，
-     * 他心里有数。用完仲裁器（arb.c）算，跟运行时的判定是同一套规则。 */
+     * 用仲裁器（arb.c）算，跟运行时的判定是同一套规则。 */
     if (conflict != NULL && conflict_len > 0 && s_count > 0) {
-        const task_t *fresh = &s_tasks[s_count - 1];
-        char other[TASK_TITLE_MAX];
-        int res = -1;
-        uint32_t other_id =
-            arb_find_conflict(fresh, s_tasks, s_count, other, sizeof(other), &res);
-        if (other_id != 0) {
-            snprintf(conflict, conflict_len,
-                     "⚠️ 注意：任务「%s」和任务「%s」都要动%s，时间上可能撞上。"
-                     "真撞上时按「触发时刻、后说的需求」定先后，一般是后说的赢。",
-                     other, fresh->title,
-                     (res >= 0) ? arb_res_name((uint8_t)res) : "同一个输出");
-        }
+        resolve_conflicts_locked(&s_tasks[s_count - 1], conflict, conflict_len);
     }
     return ESP_OK;
 }
@@ -1369,7 +1459,7 @@ esp_err_t task_add(task_req_t *req, uint32_t *out_id)
         return err;
     }
 
-    char conflict[320] = {0};
+    char conflict[384] = {0};
 
     task_lock();
     err = task_add_locked(req, out_id, conflict, sizeof(conflict));
@@ -1742,20 +1832,11 @@ static esp_err_t task_modify_group_locked(uint32_t group_id, const task_modify_t
     card.task_ids[card.task_count++] = new_rule;
     queue_insert_at(idx, &card);
 
-    /* 冲突检测：改完的新任务跟别的任务抢不抢同一个输出（跟建任务时同一套规则） */
+    /* 冲突处理：改完的新任务跟别的任务抢同一个输出时，**后说的赢**，
+     * 旧的那条按规矩退场，并当场告诉用户怎么处理的。
+     * （跟建任务时同一套规则 —— 改过的任务算「新说的」） */
     if (conflict != NULL && conflict_len > 0 && s_count > 0) {
-        const task_t *fresh = &s_tasks[s_count - 1];
-        char other[TASK_TITLE_MAX];
-        int res = -1;
-        uint32_t other_id =
-            arb_find_conflict(fresh, s_tasks, s_count, other, sizeof(other), &res);
-        if (other_id != 0) {
-            snprintf(conflict, conflict_len,
-                     "⚠️ 注意：任务「%s」和任务「%s」都要动%s，时间上可能撞上。"
-                     "真撞上时按「触发时刻、后说的需求」定先后，一般是后说的赢。",
-                     other, fresh->title,
-                     (res >= 0) ? arb_res_name((uint8_t)res) : "同一个输出");
-        }
+        resolve_conflicts_locked(&s_tasks[s_count - 1], conflict, conflict_len);
     }
     return ESP_OK;
 }
@@ -1768,7 +1849,7 @@ esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
         return ESP_ERR_INVALID_ARG;
     }
 
-    char conflict[320] = {0};
+    char conflict[384] = {0};
 
     task_lock();
     esp_err_t err = task_modify_group_locked(group_id, mod, reason, reason_len,
@@ -2334,4 +2415,45 @@ void task_notify(const char *text)
         return;
     }
     s_notify_cb(text, s_notify_ctx);
+}
+
+/**
+ * @brief 拼一条「冲突了，谁说了算，输的那条怎么办」的提示。
+ *
+ * 配置期（刚建任务就发现冲突）和运行期（真撞上了）说的是同一件事，
+ * 就该用同一套话 —— 各说各的，用户会以为规则变了。
+ *
+ * @param loser   输的那条任务的标题
+ * @param winner  赢的那条任务的标题
+ * @param res     撞的是哪个输出（arb_res_id_t）
+ * @param dropped 输的那条是不是被删掉了
+ */
+void task_conflict_text(const char *loser, const char *winner, uint8_t res, bool dropped,
+                        char *out, size_t out_len)
+{
+    if (out == NULL || out_len == 0) {
+        return;
+    }
+    out[0] = '\0';
+
+    /* 先拷进定长缓冲：既截断得安全，也让编译器知道每个标题最长多少字节 */
+    char l[TASK_TITLE_MAX];
+    char w[TASK_TITLE_MAX];
+    copy_text(l, sizeof(l), loser);
+    copy_text(w, sizeof(w), winner);
+
+    char buf[384];
+    const char *rname = arb_res_name(res);
+    if (dropped) {
+        snprintf(buf, sizeof(buf),
+                 "⚠️ 任务「%s」和任务「%s」都要动%s，冲突了。按最后说的算，"
+                 "「%s」说了算，「%s」没执行，已从任务栏删除。",
+                 l, w, rname, w, l);
+    } else {
+        snprintf(buf, sizeof(buf),
+                 "⚠️ 任务「%s」和任务「%s」都要动%s，冲突了。按最后说的算，"
+                 "「%s」说了算，「%s」到点时不执行，让给它。",
+                 l, w, rname, w, l);
+    }
+    copy_text(out, out_len, buf);
 }

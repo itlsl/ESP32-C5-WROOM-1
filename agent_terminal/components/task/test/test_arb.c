@@ -78,8 +78,14 @@ static void test_same_moment_later_group_wins(void)
           dec[ARB_RES_RELAY_1].task_id);
 }
 
-/** 触发时刻不同：晚的那个赢（它才是「当下」的状态）。 */
-static void test_later_moment_wins(void)
+/**
+ * @brief 触发时刻**不参与**排序 —— 谁说的晚谁赢。
+ *
+ * 触发时刻是「什么时候轮到它」，不是「谁说的」。条件任务的触发时刻是当场
+ * 那一秒，定时任务是排好的那一刻，两者差几秒全看扫描节奏 ——
+ * 拿它当主键会出现「老任务赢、用户刚建的新任务被删掉」这种反直觉结果。
+ */
+static void test_moment_does_not_decide(void)
 {
     uint8_t cur[ARB_RES_COUNT];
     arb_decision_t dec[ARB_RES_COUNT];
@@ -87,11 +93,19 @@ static void test_later_moment_wins(void)
 
     arb_unfreeze_all();
     arb_reset();
-    PUSH(1, 1, 1000, ARB_RES_RELAY_1, 1);
-    PUSH(2, 2, 1005, ARB_RES_RELAY_1, 0);
+    PUSH(1, 1, 1000, ARB_RES_RELAY_1, 1); /* 先说的 */
+    PUSH(2, 2, 1005, ARB_RES_RELAY_1, 0); /* 后说的，触发时刻也更晚 */
 
     arb_resolve(1006, cur, dec);
-    CHECK(dec[ARB_RES_RELAY_1].task_id == 2, "触发时刻晚的该赢");
+    CHECK(dec[ARB_RES_RELAY_1].task_id == 2, "后说的该赢");
+
+    /* 反过来：触发时刻更晚的那个是**先说的** —— 依然该是后说的赢 */
+    arb_reset();
+    PUSH(3, 9, 1000, ARB_RES_RELAY_1, 1); /* 后说的（组号 9） */
+    PUSH(4, 2, 1005, ARB_RES_RELAY_1, 0); /* 先说的（组号 2），但触发时刻更晚 */
+
+    arb_resolve(1006, cur, dec);
+    CHECK(dec[ARB_RES_RELAY_1].task_id == 3, "触发时刻不能左右胜负");
 }
 
 /* ---------------------------------------------------------------- 互不干扰 */
@@ -293,8 +307,13 @@ static void test_conflict_detection(void)
     task_t s2 = mk_cond(9, 9, 28.0f, true, 1, false);
     CHECK(!arb_tasks_conflict(&s1, &s2), "同一需求内部不该算冲突");
 
-    /* 定时 + 条件：条件随时可能成立 → 算冲突 */
-    CHECK(arb_tasks_conflict(&a, &low), "定时和条件动同一路该算冲突");
+    /* 定时 + 条件：会不会撞上说不准 → 配置期不报冲突，等运行时真撞上再判 */
+    CHECK(!arb_tasks_conflict(&a, &low), "定时和条件配置期不该报冲突");
+
+    /* 两条都要「打开继电器1」→ 说的其实是一件事，不叫打架 */
+    task_t same_a = mk_timer(20, 20, 18, 0, 1, true);
+    task_t same_b = mk_timer(21, 21, 18, 0, 1, true);
+    CHECK(!arb_tasks_conflict(&same_a, &same_b), "要同一个值不该算冲突");
 }
 
 /** find_conflict 能找出撞的是谁、撞的是哪个资源。 */
@@ -370,6 +389,79 @@ static void test_partial_win_counts_as_won(void)
     CHECK(arb_task_won(2, dec), "任务2 抢到了继电器2，该算赢（哪怕被幂等跳过）");
 }
 
+/* ---------------------------------------------------------------- 输家退场 */
+
+/**
+ * @brief 这一轮的结果要分清「真输」和「不打架」。
+ *
+ * 一开一关是真打架，输的要退场；都要开是同一件事，不该平白删掉一条。
+ */
+static void test_task_result(void)
+{
+    uint8_t cur[ARB_RES_COUNT];
+    arb_decision_t dec[ARB_RES_COUNT];
+    cur_default(cur);
+
+    /* 一开一关 → 真输 */
+    arb_unfreeze_all();
+    arb_reset();
+    PUSH(1, 1, 1000, ARB_RES_RELAY_1, 1);
+    PUSH(2, 2, 1000, ARB_RES_RELAY_1, 0);
+    arb_resolve(1000, cur, dec);
+
+    CHECK(arb_task_result(2, dec, NULL, NULL) == ARB_RESULT_WON, "后说的赢了");
+    uint8_t res = 0xFF;
+    uint32_t winner = 0;
+    CHECK(arb_task_result(1, dec, &res, &winner) == ARB_RESULT_LOST,
+          "一开一关该算真输");
+    CHECK(res == ARB_RES_RELAY_1, "该输在继电器1 上，实际是 %d", res);
+    CHECK(winner == 2, "赢家该是任务 2，实际是 %u", winner);
+
+    /* 都要开 → 不打架，算它做成了 */
+    arb_reset();
+    PUSH(1, 1, 1000, ARB_RES_RELAY_1, 1);
+    PUSH(2, 2, 1000, ARB_RES_RELAY_1, 1);
+    arb_resolve(1000, cur, dec);
+    CHECK(arb_task_result(1, dec, NULL, NULL) == ARB_RESULT_SAME,
+          "都要开该算「不打架」，不能当成输家删掉");
+    CHECK(arb_task_result(2, dec, NULL, NULL) == ARB_RESULT_WON, "赢家还是赢家");
+}
+
+/**
+ * @brief 输家退不退场，看它是什么任务。
+ *
+ * 一次性定时任务和条件任务删掉；循环定时任务和流程任务留着。
+ */
+static void test_drop_on_conflict(void)
+{
+    task_t once_timer = mk_timer(1, 1, 18, 0, 1, true);
+    CHECK(arb_drop_on_conflict(&once_timer), "一次性定时任务该删（永远执行不了）");
+
+    task_t daily = mk_timer(2, 2, 18, 0, 1, true);
+    daily.period_sec = 86400; /* 每天几点 → 循环的 */
+    CHECK(!arb_drop_on_conflict(&daily), "循环定时任务该留着（下一轮再说）");
+
+    task_t cond = mk_cond(3, 3, 25.0f, false, 1, true);
+    CHECK(arb_drop_on_conflict(&cond), "条件任务该让位（删掉）");
+}
+
+/**
+ * @brief 找出「会被新任务顶掉」的那几条：只找**更早说的**。
+ */
+static void test_find_older_conflicts(void)
+{
+    task_t table[3];
+    task_t fresh = mk_timer(30, 30, 18, 0, 1, true); /* 新说的：打开继电器1 */
+    table[0] = mk_timer(10, 10, 18, 0, 1, false);     /* 更早说的：关闭继电器1 → 会被顶掉 */
+    table[1] = mk_timer(11, 11, 19, 0, 1, false);     /* 不同时刻 → 不冲突 */
+    table[2] = mk_timer(12, 40, 18, 0, 1, false);     /* 比新任务还晚说 → 不该被顶掉 */
+
+    uint32_t ids[4];
+    int n = arb_find_older_conflicts(&fresh, table, 3, ids, 4);
+    CHECK(n == 1, "该只找出一条，实际 %d 条", n);
+    CHECK(n == 1 && ids[0] == 10, "该是编号 10 那条");
+}
+
 /* ---------------------------------------------------------------- 意图表容量 */
 
 /** 意图表按任务数定容 —— 装得下所有任务，不会饿死后面的。 */
@@ -390,7 +482,7 @@ static void test_intent_table_capacity(void)
 int main(void)
 {
     test_same_moment_later_group_wins();
-    test_later_moment_wins();
+    test_moment_does_not_decide();
     test_different_resources();
     test_idempotent();
     test_flip_breaker();
@@ -401,6 +493,9 @@ int main(void)
     test_relay_all_touches_two();
     test_who_won();
     test_partial_win_counts_as_won();
+    test_task_result();
+    test_drop_on_conflict();
+    test_find_older_conflicts();
     test_intent_table_capacity();
 
     if (g_failures == 0) {

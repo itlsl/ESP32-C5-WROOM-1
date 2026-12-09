@@ -172,6 +172,143 @@ static void test_cond(void)
     CHECK(task_check(&r, reason, sizeof(reason)) != ESP_OK, "条件任务给了时间应该拒");
 }
 
+/* ---------------------------------------------------------------- 冲突处理 */
+
+/** 抓最后一条通知（冲突提示就是走通知发出去的）。 */
+static char s_last_notify[512];
+
+static void capture_notify(const char *text, void *ctx)
+{
+    (void)ctx;
+    snprintf(s_last_notify, sizeof(s_last_notify), "%s", text ? text : "");
+}
+
+/** 一个条件任务请求。 */
+static task_req_t base_cond(float temp, bool above, bool on)
+{
+    task_req_t r;
+    memset(&r, 0, sizeof(r));
+    r.type = TASK_TYPE_COND;
+    snprintf(r.title, sizeof(r.title), "温度条件");
+    snprintf(r.source, sizeof(r.source), "温度到了就动继电器");
+    r.daily_hour = -1;
+    r.daily_min = -1;
+    r.cond_temp = temp;
+    r.cond_above = above ? 1 : 0;
+    r.act.act = TASK_ACT_RELAY;
+    r.act.relay_ch = 1;
+    r.act.relay_on = on;
+    return r;
+}
+
+/**
+ * @brief 条件任务冲突：后说的赢，旧的**删掉**。
+ *
+ * 「低于 28 度开继电器」+「高于 25 度关继电器」—— 阈值区间有重叠，
+ * 是真冲突。旧的（条件任务）该让位退场，不能永远躺在任务栏里。
+ */
+static void test_conflict_cond(void)
+{
+    printf("冲突：条件任务让位，旧任务被删\n");
+    clear_all();
+    task_set_notify_cb(capture_notify, NULL);
+
+    task_req_t a = base_cond(28.0f, false, true); /* 低于 28 开 */
+    uint32_t id_a = 0;
+    CHECK(task_add(&a, &id_a) == ESP_OK, "第一条该建得起来");
+    CHECK(task_count() == 1, "该有 1 条，实际 %d", task_count());
+
+    task_req_t b = base_cond(25.0f, true, false); /* 高于 25 关（后说的） */
+    uint32_t id_b = 0;
+    CHECK(task_add(&b, &id_b) == ESP_OK, "第二条该建得起来");
+
+    CHECK(task_count() == 1, "冲突后该只剩 1 条，实际 %d", task_count());
+    task_t t;
+    CHECK(task_get(id_a, &t) != ESP_OK, "旧的条件任务该被删掉");
+    CHECK(task_get(id_b, &t) == ESP_OK, "后说的那条该留着");
+
+    /* 提示要说清楚：谁说了算、旧的怎么办 */
+    CHECK(strstr(s_last_notify, "冲突了") != NULL, "提示该说明冲突了：%s", s_last_notify);
+    CHECK(strstr(s_last_notify, "已从任务栏删除") != NULL, "提示该说明删了旧的：%s",
+          s_last_notify);
+}
+
+/**
+ * @brief 一次性定时任务冲突：旧的**删掉**（它永远执行不了）。
+ */
+static void test_conflict_once_timer(void)
+{
+    printf("冲突：一次性定时任务被删\n");
+    clear_all();
+
+    task_req_t a = base_timer(); /* 30 分钟后关继电器1（一次性） */
+    a.act.relay_on = false;
+    uint32_t id_a = 0;
+    CHECK(task_add(&a, &id_a) == ESP_OK, "第一条该建得起来");
+
+    task_req_t b = base_timer(); /* 同一时刻，开继电器1（后说的） */
+    b.act.relay_on = true;
+    uint32_t id_b = 0;
+    CHECK(task_add(&b, &id_b) == ESP_OK, "第二条该建得起来");
+
+    CHECK(task_count() == 1, "冲突后该只剩 1 条，实际 %d", task_count());
+    task_t t;
+    CHECK(task_get(id_a, &t) != ESP_OK, "旧的一次性任务该被删掉");
+    CHECK(task_get(id_b, &t) == ESP_OK, "后说的那条该留着");
+}
+
+/**
+ * @brief 循环定时任务冲突：旧的**留着**（到点时不执行，让给后说的）。
+ */
+static void test_conflict_repeat_timer(void)
+{
+    printf("冲突：循环定时任务留着不执行\n");
+    clear_all();
+
+    task_req_t a = base_timer(); /* 每 60 分钟关一次 */
+    a.repeat_minutes = 60;
+    a.act.relay_on = false;
+    uint32_t id_a = 0;
+    CHECK(task_add(&a, &id_a) == ESP_OK, "第一条该建得起来");
+
+    task_req_t b = base_timer(); /* 同一时刻，每 60 分钟开一次（后说的） */
+    b.repeat_minutes = 60;
+    b.act.relay_on = true;
+    uint32_t id_b = 0;
+    CHECK(task_add(&b, &id_b) == ESP_OK, "第二条该建得起来");
+
+    CHECK(task_count() == 2, "循环任务冲突不该删人，实际 %d 条", task_count());
+    task_t t;
+    CHECK(task_get(id_a, &t) == ESP_OK, "旧的循环任务该留着");
+    CHECK(task_get(id_b, &t) == ESP_OK, "后说的那条该留着");
+    CHECK(strstr(s_last_notify, "让给它") != NULL,
+          "提示该说明旧的让位了：%s", s_last_notify);
+}
+
+/**
+ * @brief 两条任务要的是同一个值 → 不算冲突，一条都不该删。
+ */
+static void test_no_conflict_same_value(void)
+{
+    printf("冲突：同一个值不算打架\n");
+    clear_all();
+
+    task_req_t a = base_timer();
+    a.act.relay_on = true;
+    uint32_t id_a = 0;
+    CHECK(task_add(&a, &id_a) == ESP_OK, "第一条该建得起来");
+
+    task_req_t b = base_timer();
+    b.act.relay_on = true; /* 同样是打开继电器1 */
+    uint32_t id_b = 0;
+    CHECK(task_add(&b, &id_b) == ESP_OK, "第二条该建得起来");
+
+    CHECK(task_count() == 2, "同一个值不该删任何一条，实际 %d 条", task_count());
+    task_t t;
+    CHECK(task_get(id_a, &t) == ESP_OK, "第一条该还在");
+    CHECK(task_get(id_b, &t) == ESP_OK, "第二条该还在");
+}
+
 /* ---------------------------------------------------------------- 流程任务 */
 
 static void test_flow(void)
@@ -1282,6 +1419,10 @@ int main(void)
     test_timer_reject();
     test_action_params();
     test_cond();
+    test_conflict_cond();
+    test_conflict_once_timer();
+    test_conflict_repeat_timer();
+    test_no_conflict_same_value();
     test_flow();
     test_flow_summary();
     test_common();

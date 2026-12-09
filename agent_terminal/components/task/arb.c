@@ -14,11 +14,14 @@
  *   3. 执行：只执行赢家。
  *
  * 仲裁规则（依次应用）：
- *   - **强序**：按 (触发时刻, 需求组号) 比。同一时刻 → 组号大的赢
- *     （组号单调递增，后说的需求组号更大 → 后说的赢）。结果与任务在表里的
- *     位置无关，重启后也一样。
+ *   - **强序**：按 (需求组号, 任务编号) 比 —— **最后说的那个赢**。
+ *     组号单调递增，说得越晚组号越大。结果与任务在表里的位置无关，
+ *     重启后也一样，也跟扫描快慢无关。
  *   - **幂等**：目标值跟资源当前值一样 → 不用动（不重复动作，也不写 flash）。
  *   - **熔断**：一段时间里同一资源反复翻转 → 冻结它，别再打摆。
+ *
+ * 输家怎么退场（arb_drop_on_conflict）：一次性定时任务和条件任务删掉
+ * （留着也是永远执行不了的僵尸），循环定时任务和流程任务留着等下一轮。
  *
  * 这个文件是**纯逻辑**：不碰硬件、不碰 FreeRTOS、不碰 NVS，
  * 所以能在主机上做单元测试（见 test/）。
@@ -110,6 +113,77 @@ bool arb_task_touches(const task_t *t, uint8_t res)
     return action_touches(&t->action, res);
 }
 
+/**
+ * @brief 一个动作在某个资源上要的值。
+ *
+ * @param out 输出：继电器 0/1、背光 0~100
+ * @return true = 这个动作要动这个资源，值说得准；false = 不动它 / 说不准
+ */
+static bool action_value(const task_action_t *a, uint8_t res, uint8_t *out)
+{
+    switch (a->act) {
+    case TASK_ACT_RELAY:
+        if (res == ARB_RES_RELAY_1) {
+            if (a->relay_ch != RELAY_CH_ALL && a->relay_ch != 1) {
+                return false;
+            }
+            *out = a->relay_on ? 1 : 0;
+            return true;
+        }
+        if (res == ARB_RES_RELAY_2) {
+            if (a->relay_ch != RELAY_CH_ALL && a->relay_ch != 2) {
+                return false;
+            }
+            *out = a->relay_on ? 1 : 0;
+            return true;
+        }
+        return false;
+    case TASK_ACT_BACKLIGHT:
+        if (res != ARB_RES_BACKLIGHT) {
+            return false;
+        }
+        int duty = a->duty;
+        if (duty < 0) {
+            duty = 0;
+        } else if (duty > 100) {
+            duty = 100;
+        }
+        *out = (uint8_t)duty;
+        return true;
+    default:
+        return false;
+    }
+}
+
+/**
+ * @brief 一条任务在某个资源上要的值。
+ *
+ * @return true = 说得准；false = 说不准（流程任务每一步可能不一样）
+ */
+static bool task_value_on(const task_t *t, uint8_t res, uint8_t *out)
+{
+    if (t == NULL) {
+        return false;
+    }
+    if (t->type != TASK_TYPE_FLOW) {
+        return action_value(&t->action, res, out);
+    }
+    bool found = false;
+    for (int i = 0; i < t->step_count && i < TASK_STEP_MAX; i++) {
+        uint8_t v;
+        if (!action_value(&t->steps[i].act, res, &v)) {
+            continue;
+        }
+        if (!found) {
+            *out = v;
+            found = true;
+        } else if (v != *out) {
+            return false; /* 步与步要的值不一样 → 说不准 */
+        }
+    }
+    return found;
+}
+
 /* ---------------------------------------------------------------- 收集 */
 
 /** 清空意图表。每轮收集开始前调一次。 */
@@ -161,16 +235,20 @@ const arb_intent_t *arb_intent_at(int i)
 /**
  * @brief 两个意图谁赢。
  *
- * 依次比：触发时刻 → 需求组号 → 任务编号。
- * 组号单调递增，所以「后说的需求」组号更大 → 同一时刻它赢。
+ * 依次比：**需求组号 → 任务编号**。
+ *
+ * 组号单调递增，所以「后说的需求」组号更大 → 它赢。
  * 同一个需求里的两条规则（比如「低于25开」「高于28关」）组号相同，
  * 落到任务编号上 —— 编号也是单调递增的，后建的赢。
+ *
+ * **不看触发时刻**：触发时刻是「什么时候轮到它」，不是「谁说的」。
+ * 条件任务触发时刻 = 当场那一秒，定时任务触发时刻 = 排好的那一刻，
+ * 两者相差几秒完全看扫描的节奏 —— 拿它当主键，会出现「老任务赢、
+ * 用户刚建的新任务被删掉」这种反直觉的结果。规则得是**说出来的先后**，
+ * 跟扫描快慢无关。
  */
 static bool intent_beats(const arb_intent_t *a, const arb_intent_t *b)
 {
-    if (a->due_at != b->due_at) {
-        return a->due_at > b->due_at;
-    }
     if (a->group_id != b->group_id) {
         return a->group_id > b->group_id;
     }
@@ -420,6 +498,18 @@ static bool cond_overlap(const task_t *a, const task_t *b)
 /**
  * @brief 两条任务会不会抢同一个输出。
  *
+ * 判「冲突」要同时满足三件事：
+ *   1. 动的是同一个输出；
+ *   2. **要的值不一样**（都「打开继电器1」不叫打架 —— 那是一件事）；
+ *   3. **有可能同时发生**。
+ *
+ * 第 3 条分两类看：
+ *   - 都是「固定时刻」类（定时、流程）：比时刻会不会对上。
+ *   - 都是「随时」类（条件）：比阈值区间会不会重叠。
+ *   - 一类一个：**会不会撞上说不准**（条件任务只在温度越线的那一秒触发，
+ *     定时任务只在 18:00:00 触发，两者撞上的概率极低）——
+ *     这种不在配置期下结论，等运行时真撞上了再按仲裁结果处理。
+ *
  * @return true = 会抢
  */
 bool arb_tasks_conflict(const task_t *a, const task_t *b)
@@ -434,12 +524,14 @@ bool arb_tasks_conflict(const task_t *a, const task_t *b)
     bool a_cond = (a->type == TASK_TYPE_COND);
     bool b_cond = (b->type == TASK_TYPE_COND);
 
-    if (a_cond && b_cond) {
+    if (a_cond != b_cond) {
+        return false; /* 一固定一时机 —— 说不准会不会撞，运行时再判 */
+    }
+
+    if (a_cond) {
         if (!cond_overlap(a, b)) {
             return false;
         }
-    } else if (a_cond || b_cond) {
-        /* 条件任务在它满足的时候随时可能触发 → 跟什么都算撞 */
     } else {
         /* 两个都是「只此一次」：比完整的到期时刻 ——
            「今天09:00一次」和「明天09:00一次」时刻一样但不是同一天，不算撞。 */
@@ -461,8 +553,16 @@ bool arb_tasks_conflict(const task_t *a, const task_t *b)
     }
 
     for (int r = 0; r < ARB_RES_COUNT; r++) {
-        if (arb_task_touches(a, (uint8_t)r) && arb_task_touches(b, (uint8_t)r)) {
-            return true;
+        if (!arb_task_touches(a, (uint8_t)r) || !arb_task_touches(b, (uint8_t)r)) {
+            continue;
+        }
+        uint8_t va;
+        uint8_t vb;
+        if (!task_value_on(a, (uint8_t)r, &va) || !task_value_on(b, (uint8_t)r, &vb)) {
+            return true; /* 说不准要的是哪个值 → 保守当成冲突 */
+        }
+        if (va != vb) {
+            return true; /* 一开一关 = 真打架 */
         }
     }
     return false;
@@ -510,4 +610,124 @@ uint32_t arb_find_conflict(const task_t *new_task, const task_t *table, int coun
         return table[i].id;
     }
     return 0;
+}
+
+/**
+ * @brief 找出跟新任务冲突、而且是**更早说的**那几条（= 会被新任务顶掉的）。
+ *
+ * 「更早说的」= 需求组号更小。组号单调递增，所以新任务（刚建的）组号最大，
+ * 它就是这一轮说了算的那个，被顶掉的都是它之前说的。
+ */
+int arb_find_older_conflicts(const task_t *new_task, const task_t *table, int count,
+                             uint32_t *out_ids, int max_ids)
+{
+    if (new_task == NULL || table == NULL || out_ids == NULL || max_ids <= 0) {
+        return 0;
+    }
+    int n = 0;
+    for (int i = 0; i < count && n < max_ids; i++) {
+        if (table[i].group_id >= new_task->group_id) {
+            continue; /* 同一组，或者比新任务还晚说 —— 都不该被顶掉 */
+        }
+        if (!arb_tasks_conflict(new_task, &table[i])) {
+            continue;
+        }
+        out_ids[n++] = table[i].id;
+    }
+    return n;
+}
+
+/**
+ * @brief 冲突输了之后，这条任务要不要删掉。
+ *
+ * 规矩跟用户在会话里说的一致：
+ *   - 一次性定时任务 → 删（它永远执行不了，留着是僵尸）；
+ *   - 循环定时任务   → 留（这一轮不执行，下轮到点再说）；
+ *   - 条件任务       → 删（后说的说了算，让位）；
+ *   - 流程任务       → 留（停在当前这一步等条件）。
+ */
+bool arb_drop_on_conflict(const task_t *t)
+{
+    if (t == NULL) {
+        return false;
+    }
+    switch ((task_type_t)t->type) {
+    case TASK_TYPE_COND:
+        return true;
+    case TASK_TYPE_TIMER:
+        return task_is_once(t);
+    case TASK_TYPE_FLOW:
+    default:
+        return false;
+    }
+}
+
+/**
+ * @brief 这条任务这一轮的结果。
+ *
+ * 分四种：
+ *   - WON：它要的至少一个资源归它了；
+ *   - SAME：某个资源输给了别人，但**要的值一样** —— 两条任务说的其实是一件事，
+ *           算它做成了（否则「两条都开继电器」会平白删掉一条）；
+ *   - LOST：输掉的资源上要的值**不一样** —— 真打架，输的要退场；
+ *   - BLOCKED：资源被熔断冻结了，谁都没动 —— 状态不推进，下一轮再来。
+ */
+arb_result_t arb_task_result(uint32_t task_id, const arb_decision_t *dec,
+                              uint8_t *out_res, uint32_t *out_winner)
+{
+    bool has_intent = false;
+    bool won_res = false;
+    bool lost_diff = false;
+    uint8_t lost_res = 0;
+    uint32_t winner = 0;
+
+    for (int i = 0; i < s_intent_count; i++) {
+        const arb_intent_t *in = &s_intents[i];
+        if (in->task_id != task_id) {
+            continue;
+        }
+        has_intent = true;
+        if (in->res == ARB_RES_NONE) {
+            return ARB_RESULT_WON; /* 提醒不占资源，永远算赢 */
+        }
+        if (in->res >= ARB_RES_COUNT || dec == NULL) {
+            continue;
+        }
+        const arb_decision_t *d = &dec[in->res];
+        if (d->task_id == task_id) {
+            won_res = true;
+            continue;
+        }
+        if (d->skip == ARB_SKIP_FROZEN) {
+            return ARB_RESULT_BLOCKED; /* 熔断挡着，谁都没动 */
+        }
+        if (d->task_id == 0) {
+            continue; /* 这个资源没人要（不该发生） */
+        }
+        if (d->value != in->value) {
+            /* 要的值不一样 = 真打架。记下第一个这样的资源，提示里要用。 */
+            if (!lost_diff) {
+                lost_res = in->res;
+                winner = d->task_id;
+            }
+            lost_diff = true;
+        }
+    }
+
+    if (won_res) {
+        return ARB_RESULT_WON;
+    }
+    if (!has_intent) {
+        return ARB_RESULT_BLOCKED; /* 这一轮它什么都没要 —— 别动它的状态 */
+    }
+    if (lost_diff) {
+        if (out_res != NULL) {
+            *out_res = lost_res;
+        }
+        if (out_winner != NULL) {
+            *out_winner = winner;
+        }
+        return ARB_RESULT_LOST;
+    }
+    return ARB_RESULT_SAME; /* 跟赢家要的是同一个值 */
 }

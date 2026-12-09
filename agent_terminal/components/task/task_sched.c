@@ -456,9 +456,12 @@ static void collect_cond(task_t *t, int64_t now, float temp, bool temp_ok)
         t->cond_fired = 0; /* 重新武装 —— 下次满足时又能做一次 */
         return;
     }
-    if (t->cond_fired) {
-        return; /* 这一轮已经做过了，等条件断掉 */
-    }
+    /* 条件成立期间**每一轮都参与仲裁**，不做「做过一次就歇着」：
+     *   - 歇着的话它不知道硬件被别的任务改了，赢家被删 / 暂停之后
+     *     它醒不过来，用户看到的是「任务还在任务栏里，就是不动」。
+     *   - 而「发现硬件不符就重新武装」更糟：两条冲突的条件任务会
+     *     轮流独自参与、轮流赢，继电器每秒来回翻转（实测踩过）。
+     * 每轮都参与 + 赢家幂等跳过（硬件已经是这个值就不动），状态自然稳定。 */
     if (t->cond_since == 0) {
         t->cond_since = now;
         if (t->cond_hold_sec > 0) {
@@ -608,8 +611,12 @@ static void apply_won(task_t *t, const pending_t *p, int64_t now)
         t->cond_fired = 1; /* 这一轮做过了，条件断了才重新武装 */
         if (!budget_left(t)) {
             t->state = TASK_ST_DONE;
+            task_mark_save(t->id);
         }
-        break;
+        /* 条件成立期间它每一轮都会赢一次（硬件已经是这个值，幂等跳过）。
+         * 状态每轮都一样，所以**不落盘** —— 每轮都写 NVS 就是每秒烧一次
+         * flash。只有真的用完了执行次数上限才落盘。 */
+        return;
     case TASK_TYPE_FLOW:
         t->cur_step++;
         if (t->cur_step >= t->step_count) {
@@ -643,34 +650,31 @@ static void apply_won(task_t *t, const pending_t *p, int64_t now)
  */
 static bool apply_lost(task_t *t, const pending_t *p, int64_t now)
 {
-    bool drop = false;
+    /* 输家是一次性任务就删（它没有下一次了），循环任务留着等下一轮。
+     * 判据只有这一条，配置期（resolve_conflicts_locked）走的是同一个函数，
+     * 所以「建任务时删掉的」和「跑起来输掉的」永远一致。 */
+    if (arb_drop_on_conflict(t)) {
+        return true;
+    }
 
-    switch ((task_type_t)p->type) {
-    case TASK_TYPE_TIMER:
-        if (p->once) {
-            drop = true; /* 一次性的：永远执行不了 → 删掉 */
-        } else if (p->next_due_at > 0) {
-            /* 周期的：重排下一次。这一轮不执行，下一次再说 ——
-               不会过一会儿又反过来执行，把赢家的动作 undo 掉。 */
+    /* 留着的循环任务：定时任务把到期时刻往后排（这一轮作废，下一轮再来）——
+     * 不重排的话它下一秒又会来撞，把赢家的动作 undo 掉。
+     * 排不出下一次就标完成。 */
+    if (p->type == TASK_TYPE_TIMER) {
+        if (p->next_due_at > 0) {
             t->due_at = p->next_due_at;
         } else {
             t->state = TASK_ST_DONE;
         }
-        break;
-    case TASK_TYPE_COND:
-        drop = true; /* 条件任务：让位给后说的 → 删掉 */
-        break;
-    case TASK_TYPE_FLOW:
-        /* 流程任务：停在当前步不动，跟「这一步的条件没满足」一样等。 */
-        break;
-    default:
-        break;
-    }
-
-    if (!drop) {
         task_mark_save(t->id);
+    } else if (p->type == TASK_TYPE_COND) {
+        /* 条件任务让位：什么都不用改 —— 它下一轮还会来参与（见 collect_cond），
+         * 赢家被删 / 暂停之后立刻就能接手。状态没变，不落盘：
+         * 条件持续满足期间它每轮都来撞一次，每轮写 NVS 就是每秒烧一次 flash。
+         * 冲突提示另有 60 秒限速。 */
     }
-    return drop;
+    /* 流程任务：让位时停在当前步不动，状态没变，不用落盘。 */
+    return false;
 }
 
 /* ---------------------------------------------------------------- 执行阶段 */
@@ -895,12 +899,12 @@ static void tick_task(void *arg)
                 snprintf(winner_title, sizeof(winner_title), "?");
             }
             if (drop) {
-                /* 输家退场（一次性定时 / 条件任务）—— 只发生一次，不用限速 */
+                /* 输家是一次性任务 —— 删掉，只发生一次，不用限速 */
                 note_push_conflict(loser_title, winner_title, res, true);
                 task_delete_deferred(p->task_id);
             } else if (s_last_notice[res] == 0 ||
                        s_round - s_last_notice[res] >= CONFLICT_NOTICE_SEC) {
-                /* 输家留着（循环定时 / 流程任务）—— 每秒撞一次，限速 */
+                /* 输家是循环任务 —— 留着等下一轮，每秒撞一次，限速 */
                 s_last_notice[res] = s_round;
                 note_push_conflict(loser_title, winner_title, res, false);
             }

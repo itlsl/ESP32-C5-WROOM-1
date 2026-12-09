@@ -202,14 +202,15 @@ static task_req_t base_cond(float temp, bool above, bool on)
 }
 
 /**
- * @brief 条件任务冲突：后说的赢，旧的**删掉**。
+ * @brief 条件任务冲突：后说的赢，旧的**留着**。
  *
  * 「低于 28 度开继电器」+「高于 25 度关继电器」—— 阈值区间有重叠，
- * 是真冲突。旧的（条件任务）该让位退场，不能永远躺在任务栏里。
+ * 是真冲突。但条件任务是循环的（一直盯着温度），旧的不该被删：
+ * 后说的那条随时可能被改、被暂停、被删，旧的得还在原地等着。
  */
 static void test_conflict_cond(void)
 {
-    printf("冲突：条件任务让位，旧任务被删\n");
+    printf("冲突：条件任务让位，旧任务留着\n");
     clear_all();
     task_set_notify_cb(capture_notify, NULL);
 
@@ -222,14 +223,14 @@ static void test_conflict_cond(void)
     uint32_t id_b = 0;
     CHECK(task_add(&b, &id_b) == ESP_OK, "第二条该建得起来");
 
-    CHECK(task_count() == 1, "冲突后该只剩 1 条，实际 %d", task_count());
+    CHECK(task_count() == 2, "两条都该留着，实际 %d", task_count());
     task_t t;
-    CHECK(task_get(id_a, &t) != ESP_OK, "旧的条件任务该被删掉");
+    CHECK(task_get(id_a, &t) == ESP_OK, "旧的条件任务该留着（条件再满足时照常参与）");
     CHECK(task_get(id_b, &t) == ESP_OK, "后说的那条该留着");
 
     /* 提示要说清楚：谁说了算、旧的怎么办 */
     CHECK(strstr(s_last_notify, "冲突了") != NULL, "提示该说明冲突了：%s", s_last_notify);
-    CHECK(strstr(s_last_notify, "已从任务栏删除") != NULL, "提示该说明删了旧的：%s",
+    CHECK(strstr(s_last_notify, "让给它") != NULL, "提示该说明旧的让位而不是被删：%s",
           s_last_notify);
 }
 

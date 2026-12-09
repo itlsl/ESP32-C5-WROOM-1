@@ -428,9 +428,9 @@ static void test_task_result(void)
 }
 
 /**
- * @brief 输家退不退场，看它是什么任务。
+ * @brief 输家退不退场，只看它是一次性任务还是循环任务。
  *
- * 一次性定时任务和条件任务删掉；循环定时任务和流程任务留着。
+ * 一次性任务删（没有「下一次」了）；循环任务留（下一轮照常参与）。
  */
 static void test_drop_on_conflict(void)
 {
@@ -442,7 +442,19 @@ static void test_drop_on_conflict(void)
     CHECK(!arb_drop_on_conflict(&daily), "循环定时任务该留着（下一轮再说）");
 
     task_t cond = mk_cond(3, 3, 25.0f, false, 1, true);
-    CHECK(arb_drop_on_conflict(&cond), "条件任务该让位（删掉）");
+    CHECK(!arb_drop_on_conflict(&cond), "条件任务该留着（条件再满足时照常参与）");
+
+    /* 流程任务：走完就完了的算一次性；「每天几点」的明天还要走一遍，算循环 */
+    task_t flow = { 0 };
+    flow.id = 4;
+    flow.group_id = 4;
+    flow.type = TASK_TYPE_FLOW;
+    flow.daily_hour = 0xFF; /* 不按每天几点 → 一次性 */
+    CHECK(arb_drop_on_conflict(&flow), "一次性流程任务该删（走不完就永远走不完了）");
+
+    flow.id = 5;
+    flow.daily_hour = 22; /* 每天 22 点 → 循环 */
+    CHECK(!arb_drop_on_conflict(&flow), "每天走的流程任务该留着（明天还要走一遍）");
 }
 
 /**

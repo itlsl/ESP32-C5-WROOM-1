@@ -716,17 +716,17 @@ static void describe_action(const task_action_t *a, char *buf, size_t len)
     switch ((task_act_t)a->act) {
     case TASK_ACT_RELAY:
         if (a->relay_ch == RELAY_CH_ALL) {
-            snprintf(buf, len, "继电器全部%s", a->relay_on ? "通电" : "断开");
+            snprintf(buf, len, "%s所有继电器", a->relay_on ? "打开" : "关闭");
         } else {
-            snprintf(buf, len, "继电器%d%s", (int)a->relay_ch,
-                     a->relay_on ? "通电" : "断开");
+            snprintf(buf, len, "%s继电器 %d", a->relay_on ? "打开" : "关闭",
+                     (int)a->relay_ch);
         }
         break;
     case TASK_ACT_BACKLIGHT:
-        snprintf(buf, len, "背光%d%%", (int)a->duty);
+        snprintf(buf, len, "背光调到 %d%%", (int)a->duty);
         break;
     case TASK_ACT_REMIND:
-        snprintf(buf, len, "只提醒");
+        snprintf(buf, len, "提醒你");
         break;
     default:
         snprintf(buf, len, "未知动作");
@@ -787,19 +787,20 @@ static void describe_when(const task_t *t, char *buf, size_t len)
     switch ((task_type_t)t->type) {
     case TASK_TYPE_TIMER:
         if (t->period_sec >= 86400) {
-            snprintf(buf, len, "每天一次");
+            snprintf(buf, len, "每天");
         } else if (t->period_sec > 0) {
-            snprintf(buf, len, "每%d分钟一次", (int)(t->period_sec / 60));
+            snprintf(buf, len, "每 %d 分钟", (int)(t->period_sec / 60));
         } else {
             snprintf(buf, len, "只做一次");
         }
         break;
     case TASK_TYPE_COND:
+        /* %g：24.0 显示成 24，24.5 显示成 24.5 —— 不带多余的小数位 */
         if (t->cond_hold_sec > 0) {
-            snprintf(buf, len, "温度%s%.1f℃持续%d分钟时", t->cond_above ? "高于" : "低于",
+            snprintf(buf, len, "温度%s %g℃ 持续 %d 分钟时", t->cond_above ? "高于" : "低于",
                      (double)t->cond_temp, (int)(t->cond_hold_sec / 60));
         } else {
-            snprintf(buf, len, "温度%s%.1f℃时", t->cond_above ? "高于" : "低于",
+            snprintf(buf, len, "温度%s %g℃ 时", t->cond_above ? "高于" : "低于",
                      (double)t->cond_temp);
         }
         break;
@@ -1184,7 +1185,10 @@ static void card_parts(int index, card_parts_t *out)
                 describe_action(&t->action, act, sizeof(act));
                 describe_when_user(t, when, sizeof(when));
                 n = snprintf(out->body + o, sizeof(out->body) - o, "   %s → %s", when, act);
-                n = snprintf(out->line + lo, sizeof(out->line) - lo, "%s · %s", when, act);
+                /* 单行版拼成一句人话：「1分钟后关闭所有继电器」。
+                   同一张卡片有多条规则时用「；」隔开 —— 不隔开会粘成一团。 */
+                n = snprintf(out->line + lo, sizeof(out->line) - lo, "%s%s%s",
+                             lo > 0 ? "；" : "", when, act);
             }
             if (n < 0 || o + (size_t)n + 2 > sizeof(out->body)) {
                 return;
@@ -1261,14 +1265,14 @@ int task_describe_user(char *out, size_t len)
         if (p.title[0] == '\0') {
             continue;
         }
-        /* 紧凑单行：序号 + 标题 · 什么时候 · 做什么
-           （状态不是「待执行」时才补在后面 —— 平时不占地方，异常才显眼） */
+        /* 一句人话：序号 + 什么时候做什么
+           （状态不是「待执行」时才补在后面 —— 平时不占地方，异常才显眼）
+           不带标题：标题是用户随口起的，when+act 才是真正要做的事。 */
         int n;
         if (strcmp(p.state, "待执行") == 0) {
-            n = snprintf(out + o, len - o, "%d. %s · %s\n", i + 1, p.title, p.line);
+            n = snprintf(out + o, len - o, "%d. %s\n", i + 1, p.line);
         } else {
-            n = snprintf(out + o, len - o, "%d. %s · %s（%s）\n", i + 1, p.title, p.line,
-                         p.state);
+            n = snprintf(out + o, len - o, "%d. %s（%s）\n", i + 1, p.line, p.state);
         }
         if (n < 0 || o + (size_t)n + 2 > len) {
             break;
@@ -2340,6 +2344,50 @@ esp_err_t task_pause_opposed(uint8_t res, uint8_t value,
     return ESP_OK;
 }
 
+bool task_override_owner(uint8_t res, uint8_t value, float temp, bool temp_ok,
+                         char *out_title, size_t out_len)
+{
+    if (out_title != NULL && out_len > 0) {
+        out_title[0] = '\0';
+    }
+    if (!temp_ok) {
+        return false; /* 温度没读到，条件成立与否判断不了 */
+    }
+
+    bool found = false;
+    task_lock();
+    for (int i = 0; i < s_queue_count && !found; i++) {
+        for (int k = 0; k < s_queue[i].task_count && !found; k++) {
+            uint32_t rid = s_queue[i].task_ids[k];
+            for (int j = 0; j < s_count; j++) {
+                if (s_tasks[j].id != rid) {
+                    continue;
+                }
+                const task_t *t = &s_tasks[j];
+                /* 只认条件任务：定时任务只在到期那一秒参与，流程任务按步骤走 */
+                if (t->type != TASK_TYPE_COND || t->state != TASK_ST_PENDING) {
+                    break;
+                }
+                if (!arb_task_opposes(t, res, value)) {
+                    break; /* 它要的值跟手动一致，不冲突 */
+                }
+                bool hit = (t->cond_above != 0) ? (temp > t->cond_temp)
+                                                : (temp < t->cond_temp);
+                if (!hit) {
+                    break; /* 条件不成立，这一轮不会抢回去 */
+                }
+                found = true;
+                if (out_title != NULL && out_len > 0) {
+                    copy_text(out_title, out_len, s_queue[i].title);
+                }
+                break;
+            }
+        }
+    }
+    task_unlock();
+    return found;
+}
+
 bool task_snapshot(uint32_t id, task_t *out)
 {
     if (out == NULL) {
@@ -2799,13 +2847,11 @@ void task_conflict_text(const char *loser, const char *winner, uint8_t res, bool
     const char *rname = arb_res_name(res);
     if (dropped) {
         snprintf(buf, sizeof(buf),
-                 "⚠️ 任务「%s」和任务「%s」都要动%s，冲突了。按最后说的算，"
-                 "「%s」说了算，「%s」没执行，已从任务栏删除。",
+                 "注意：「%s」和「%s」都要动%s，冲突。「%s」说了算，「%s」已删除。",
                  l, w, rname, w, l);
     } else {
         snprintf(buf, sizeof(buf),
-                 "⚠️ 任务「%s」和任务「%s」都要动%s，冲突了。按最后说的算，"
-                 "「%s」说了算，「%s」到点时不执行，让给它。",
+                 "注意：「%s」和「%s」都要动%s，冲突。「%s」说了算，「%s」到点不执行。",
                  l, w, rname, w, l);
     }
     copy_text(out, out_len, buf);

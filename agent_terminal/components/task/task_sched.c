@@ -165,10 +165,10 @@ static void note_flush(void)
         char line[NOTE_TEXT_MAX];
         if (n->kind == NOTE_MISSED) {
             snprintf(line, sizeof(line),
-                     "⚠️ 任务「%s」错过了执行时间，没有执行", n->title);
+                     "注意：任务「%s」错过了执行时间", n->title);
         } else if (n->kind == NOTE_DONE) {
             snprintf(line, sizeof(line),
-                     "✅ 任务「%s」已完成，已从任务栏移除", n->title);
+                     "任务「%s」已执行完", n->title);
         } else {
             /* 冲突：话术跟配置期用同一个函数拼，用户看到的规则才一致 */
             task_conflict_text(n->title, n->title2, n->res,
@@ -371,7 +371,7 @@ static void miss_due(task_t *t, int64_t now)
     fmt_local(now, now_buf, sizeof(now_buf));
 
     char line[176];
-    snprintf(line, sizeof(line), "⚠️ 任务「%s」错过了执行时间（%s，现在 %s），没有执行",
+    snprintf(line, sizeof(line), "注意：任务「%s」错过了执行时间（原定 %s，现在 %s）",
              t->title, target, now_buf);
     ESP_LOGW(TAG, "%s", line);
 
@@ -714,13 +714,13 @@ static void apply_decision(const arb_decision_t *d, int64_t now)
         relay_id_t id = (d->res == ARB_RES_RELAY_1) ? RELAY_1 : RELAY_2;
         bool on = (d->value != 0);
         relay_set(id, on);
-        snprintf(line, sizeof(line), "⚡ 任务「%s」：继电器 %d %s", title,
-                 (int)d->res + 1, on ? "已吸合（通电）" : "已断开");
+        snprintf(line, sizeof(line), "- 任务「%s」：继电器 %d %s", title,
+                 (int)d->res + 1, on ? "已打开" : "已关闭");
         break;
     }
     case ARB_RES_BACKLIGHT: {
         bsp_backlight_set_duty(d->value);
-        snprintf(line, sizeof(line), "⚡ 任务「%s」：背光已调到 %d%%", title,
+        snprintf(line, sizeof(line), "- 任务「%s」：背光已调到 %d%%", title,
                  (int)d->value);
         break;
     }
@@ -729,12 +729,14 @@ static void apply_decision(const arb_decision_t *d, int64_t now)
     }
 
     ESP_LOGI(TAG, "%s", line);
-    task_notify(line);
+    /* 动作本身不往会话里发通知：用户只关心「我让它做的做完了」，
+       那是 finish_once() 发的「已执行完」。继电器现在什么状态，网页和屏幕上看得到。
+       一次任务执行会连着冒出「动作 + 完成 + 别的任务又把继电器拉回」好几条，太吵。 */
 
     if (arb_record_write(d->res, d->value, now)) {
         char frozen[112];
         snprintf(frozen, sizeof(frozen),
-                 "⚠️ %s 反复开关（%d 秒内翻了 %d 次），已暂停写入，%d 秒后自动恢复",
+                 "注意：%s 反复开关（%d 秒内 %d 次），已暂停写入，%d 秒后恢复",
                  arb_res_name(d->res), ARB_FLIP_WINDOW_SEC, ARB_FLIP_MAX,
                  ARB_FREEZE_SEC);
         ESP_LOGE(TAG, "%s", frozen);
@@ -784,7 +786,7 @@ static void tick_task(void *arg)
             arb_record_write((uint8_t)i, 0, now);
 
             char line[112];
-            snprintf(line, sizeof(line), "⚠️ 继电器 %d 吸合超过 %d 秒，已强制断开",
+            snprintf(line, sizeof(line), "注意：继电器 %d 通电超 %d 秒，已强制断开",
                      i + 1, CONFIG_RELAY_MAX_ON_SEC);
             ESP_LOGW(TAG, "%s", line);
             task_notify(line);
@@ -847,7 +849,7 @@ static void tick_task(void *arg)
                 snprintf(title, sizeof(title), "?");
             }
             char line[112];
-            snprintf(line, sizeof(line), "⚡ 任务「%s」：该做了", title);
+            snprintf(line, sizeof(line), "- 任务「%s」：该做了", title);
             ESP_LOGI(TAG, "%s", line);
             task_notify(line);
         }

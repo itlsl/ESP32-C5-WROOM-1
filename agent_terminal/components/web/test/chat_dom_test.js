@@ -75,6 +75,8 @@ let pollCount = 0;
 const seen = [];
 /* /api/chat/poll 返回的文本。测试里改它来模拟「会话之外冒出来的新内容」 */
 let pollText = null;
+/* /api/chat/poll 返回的任务通知（设备端单独一个缓冲，取走即清空） */
+let pollNotify = null;
 
 function fetchStub(url, opts) {
   seen.push({ url, opts });
@@ -109,7 +111,13 @@ function fetchStub(url, opts) {
                        : '现在设备温度是 **21.6℃**，继电器都关着。');
     return Promise.resolve({
       ok: true,
-      json: () => Promise.resolve({ text, done: pollCount >= 3, error: false, active: pollCount < 3 }),
+      json: () => Promise.resolve({
+        text,
+        notify: pollNotify,
+        done: pollCount >= 3,
+        error: false,
+        active: pollCount < 3,
+      }),
     });
   }
   return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
@@ -236,15 +244,23 @@ vm.runInContext(src, sandbox, { filename: 'chat.js' });
   CHECK(!!testCall, '确实用 POST 发起测试');
   CHECK(ids.llmTestBtn.textContent === '测试', '测试完按钮文字应复原，实际「' + ids.llmTestBtn.textContent + '」');
 
-  /* 任务执行完的通知：会话之外冒出来的新内容，要冒成一个新气泡 */
+  /* 任务执行完的通知：会话之外冒出来的，设备端单独给 notify 字段，要冒成一个新气泡 */
   console.log('任务通知：');
-  pollText = '现在设备温度是 **21.6℃**，继电器都关着。\n⚡ 任务「每天22点关灯」：继电器 2 已吸合（通电）';
+  pollText = '现在设备温度是 **21.6℃**，继电器都关着。';
+  pollNotify = '- 任务「每天22点关灯」：继电器 2 已打开';
   await idleTick();
   await new Promise((r) => setTimeout(r, 10));
   CHECK(ids.chatLog.children.length === 3,
         '任务通知应该冒成第三个气泡，实际 ' + ids.chatLog.children.length);
   CHECK(ids.chatLog.children[2].innerHTML.indexOf('任务') >= 0,
         '新气泡里应该是任务通知，实际「' + ids.chatLog.children[2].innerHTML + '」');
+
+  /* 通知取走即清空：设备端不再给 notify，就不该再冒气泡 */
+  pollNotify = null;
+  await idleTick();
+  await new Promise((r) => setTimeout(r, 10));
+  CHECK(ids.chatLog.children.length === 3,
+        '没有新通知就不该再冒气泡，实际 ' + ids.chatLog.children.length);
 
   console.log(failures === 0 ? '\n全部通过' : '\n失败 ' + failures + ' 项');
   process.exit(failures === 0 ? 0 : 1);

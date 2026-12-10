@@ -439,6 +439,26 @@ esp_err_t task_pause_opposed(uint8_t res, uint8_t value,
                              int *out_paused, char *out_text, size_t out_len);
 
 /**
+ * @brief 只读判断：现在把某个资源设成 value，会不会被条件任务立刻改回去。
+ *
+ * 跟 task_pause_opposed() 的区别：**不动任何东西**，只回答「会不会被拉回」。
+ * 会话里用户说「关闭继电器」时用它决定报「已关闭」还是「关闭失败」。
+ *
+ * 只看**条件任务**：它在条件成立期间每一轮都参与仲裁，手动改完下一秒就被拉回。
+ * 定时任务只在到期那一秒参与，流程任务按步骤走 —— 都不会「立刻」抢回去。
+ *
+ * @param res       资源（`arb_res_id_t`）
+ * @param value     想设的值（继电器 0/1，背光 0~100）
+ * @param temp      当前温度（条件任务靠它判断条件是否成立）
+ * @param temp_ok   温度读到了没有；没读到就返回 false（判断不了）
+ * @param out_title 输出：挡住它的那条需求名（可传 NULL）
+ * @param out_len   out_title 缓冲长度
+ * @return true = 会被条件任务拉回；false = 不会
+ */
+bool task_override_owner(uint8_t res, uint8_t value, float temp, bool temp_ok,
+                         char *out_title, size_t out_len);
+
+/**
  * @brief 清空整个任务栏：所有需求、所有规则全部删掉。
  *
  * 用户说「把任务都删了」「全部清空」时走这里 ——

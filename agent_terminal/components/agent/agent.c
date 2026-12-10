@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "app.h"
+#include "arb.h"
 #include "bsp.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -120,6 +121,17 @@ static size_t s_reply_len;
 static bool s_done = true;
 static bool s_error;
 static bool s_active;
+
+/**
+ * 会话之外冒出来的任务通知，等网页来取走。
+ *
+ * 跟 s_reply 分开放：s_reply 是模型的回复，会被回退和清空；
+ * 通知混进去会被抹掉、还会被整份再 push 一次进历史。
+ */
+#define NOTIFY_TEXT_MAX 256
+static char s_notify[NOTIFY_TEXT_MAX];
+static size_t s_notify_len;
+static uint32_t s_notify_seq; /**< 取走一次加一，网页靠它判断有没有新通知 */
 
 static history_item_t s_history[HISTORY_MAX];
 static int s_hist_count;
@@ -321,8 +333,9 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
     /* 收尾那一轮：工具记录已经显示在回复里了，别让模型再说一遍 */
     const char *shown_note =
         final_round ? "<already_shown>\n"
-                     "工具执行记录（以 ⚡ 开头）**已经显示给用户了** —— "
-                     "你的回答里不要再重复它，直接给结论或补充说明就行。\n"
+                     "设备写的执行记录（以 - 开头）已经显示给用户了，不要重复它。\n"
+                     "用户问「为什么关不掉」时，只回一句「与任务「X」冲突」，"
+                     "别贴原始读数、别复述温度和条件。\n"
                      "</already_shown>\n\n"
                    : "";
 
@@ -352,19 +365,16 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              "（继电器通断、背光亮度）。\n"
              "用户要求操作设备时直接调用工具，别反复权衡 —— 工具自己会做安全校验。\n"
              "不要只口头说「已经帮你打开」：工具执行完会拿到真实结果，照着结果告诉用户。\n"
+             "操作结果里带「关闭失败」「打开失败」的，只报结果，不要解释原因；"
+             "用户问为什么，才调 read_status 查，然后只回一句「与任务「X」冲突」，"
+             "不要复述温度、条件、占用这些细节。\n"
              "上面的状态是此刻的真实读数，直接引用具体数值。\n"
+             "用户只是打招呼或闲聊时，回一句就好，不要报告设备状态。\n"
              "用简体中文，简洁直接。\n\n"
              "<answer_style>\n"
-             "回答用户时照这几条来，用户要能一眼扫出答案：\n"
-             "- 先给一句结论，直接答用户问的那件事，别绕圈子、别铺垫。\n"
-             "- **短**：默认两三句话以内。用户没问就别把任务栏清单整份贴出来，"
-             "也别复述执行记录、别加「总结」「建议」之类的话。\n"
-             "- 有多条内容就用 markdown 列表，一行一条，别挤成一整段话。\n"
-             "- 不写客套话（「好的」「没问题」「我明白了」），直接给结果。\n"
-             "- 工具执行记录（以 ⚡ 开头）是设备写的事实，你**不要重复说一遍**，"
-             "除非用户明确问细节。\n"
-             "- 工具执行记录里带「失败：」的，**照抄它的失败原因**再给下一步，"
-             "别自己编一个原因、别含糊带过、别假装成功。\n"
+             "你是一个简洁的助手。回答必须控制在2句话以内。\n"
+             "不要解释过程，不要举例，不要重复问题。\n"
+             "如果不确定，直接说\"不确定\"。\n"
              "</answer_style>\n\n"
              "%s"
              "<task_rules>\n"
@@ -374,42 +384,34 @@ static void build_system_prompt(char *out, size_t len, bool final_round)
              "一条 above=false temp=25 开，一条 above=true temp=25 关。\n"
              "没说哪一路继电器就别填 ch（省略=两路都动）。"
              "建完用一句话告诉用户，别罗列每个分支。\n"
-             "★ **一次性的时刻 vs 每天**（最容易搞错）：\n"
-             "「今晚10点」「明天早上8点」这类**只做那一次**的："
-             "给 daily（如 \"22:00\"）**并加 once=true**；\n"
-             "「每天10点」天天做的：给 daily，**不要** once；「30分钟后」给 delay_min。\n"
-             "★ **「明天」「后天」还要加 days**：daily 只表示几点，分不出哪一天 —— "
-             "「明晚9点」和「今晚9点」时刻一样。明天给 days=1，后天 days=2，今晚不给。\n"
+             "一次性的时刻 vs 每天（最容易搞错）：\n"
+             "「今晚10点」「明天早上8点」这类只做那一次的："
+             "给 daily（如 \"22:00\"）并加 once=true；\n"
+             "「每天10点」天天做的：给 daily，不要 once；「30分钟后」给 delay_min。\n"
+             "daily 只表示几点，分不出哪一天："
+             "「明晚9点」要加 days=1，后天 days=2，今晚不加。\n"
              "只做一次的任务（单次定时、流程）做完会自己从任务栏消失；"
              "重复定时和条件任务一直留着。\n"
              "有先后顺序的一串动作用 create_flow（一步接一步，每步带 wait 秒数）。\n"
-             "删任务用 delete_task，id 就是下面任务栏清单里的序号。\n"
-             "暂停/恢复用 set_task_paused，id 同样是序号，"
-             "paused=true 暂停、false 恢复（暂停的是整条需求，含它下面所有分支）。\n"
              "用户说「把任务都删了」「全部清空」时用 clear_tasks 一次清空，"
-             "别一条条删 —— 一次对话只能发 4 个工具调用，逐条删会删漏。\n"
+             "别一条条删 —— 一次对话只能发 4 个工具调用。\n"
              "</task_rules>\n\n"
              "<task_list>\n"
              "当前任务栏有 %d 条需求，编号（1 起）就是下面的序号：\n"
              "%s\n"
-             "用户问任务栏里有什么：**照抄上面这份清单**，别自己重写格式、"
-             "别换措辞、别把条目合并成一段话。\n"
-             "用户问某一条具体怎么做的：**照抄那一条**（流程任务就照抄它的每一步），"
-             "同样别自己重新组织。\n"
-             "用户要删某条时，按序号直接调 delete_task。\n"
-             "用户要暂停或恢复某条时，按序号调 set_task_paused"
-             "（paused=true 暂停、false 恢复）。\n"
-             "用户要改某条时，按序号调 modify_task，**只给要改的那部分**"
-             "（比如「改成 8 点」就只给 daily，别把整条任务重抄一遍）；"
-             "改完这条还是第几号，不会挪位置。\n"
-             "★ **用户说的那条不在清单里（序号超了、或点名了清单里没有的任务），"
-             "一条都别改**（删也一样）：**一句话回他就行** —— "
-             "「任务栏里只有 %d 条，没有第 X 条，你想改哪一条？」"
-             "❌ 别只回「任务不存在」「改不了」就完事；"
-             "也别自己挑一个存在的号去凑，更不许顺手改别的条目。\n"
+             "用户问任务栏里有什么：**原样照抄这份清单**，"
+             "不改格式、不换措辞、不合并成一段。\n"
+             "用户问某一条具体怎么做的：原样照抄那一条，流程任务照抄它的每一步。\n"
+             "删用 delete_task，id 是序号。暂停/恢复用 set_task_paused，id 也是序号，"
+             "paused=true 暂停、false 恢复（作用在整条需求上）。\n"
+             "用户要改某条：按序号调 modify_task，**只给要改的那部分**"
+             "（「改成 8 点」就只给 daily），别重抄整条；改完序号不变。\n"
+             "用户说的那条不在清单里（序号超了、或点名了没有的任务）：一条都别改，"
+             "只回一句「任务栏只有 %d 条，没有第 X 条，要改哪条？」，"
+             "别自己挑一个号去凑。\n"
              "</task_list>\n\n"
              "<answer_examples>\n"
-             "照抄的格式：\n"
+             "清单就照抄这个格式，别改写：\n"
              "定时任务：\n"
              "「晚上9点提醒休息」（定时 · 待执行）· 每天一次 · 只提醒\n"
              "流程任务（一步一步列）：\n"
@@ -502,8 +504,8 @@ static bool tool_rate_allow(void)
  */
 static void say_no_such_task(char *out, size_t len, uint32_t seq)
 {
-    snprintf(out, len, "失败：任务栏里没有第 %u 号任务（现在只有 %d 条）",
-             (unsigned)seq, task_queue_count());
+    snprintf(out, len, "失败：任务栏只有 %d 条，没有第 %u 号",
+             task_queue_count(), (unsigned)seq);
 }
 
 /** 执行一次判定通过的调用，结果写进 out（人话，给模型看的）。 */
@@ -511,24 +513,43 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
 {
     switch (ck->id) {
     case TOOL_SET_RELAY: {
-        if (ck->relay_channel == RELAY_CH_ALL) {
-            /* 用户没说是哪一路 —— 两路都动 */
-            esp_err_t err = relay_set_all(ck->relay_on);
+        /* 逐路处理：条件任务优先，被它挡住的那一路要报「关闭失败」——
+         * 硬件确实动了，但下一秒就被任务拉回去，报「已关闭」是骗用户。
+         *
+         * 结果只报结论，不带原因：原因留给用户追问时用 read_status 查。 */
+        float temp = 0.0f;
+        bool temp_ok = (sensor_read_temperature(&temp) == ESP_OK);
+
+        int first = (ck->relay_channel == RELAY_CH_ALL) ? 1 : ck->relay_channel;
+        int last = (ck->relay_channel == RELAY_CH_ALL) ? 2 : ck->relay_channel;
+        const char *verb = ck->relay_on ? "打开" : "关闭";
+
+        int n = 0;
+        bool hw_err = false;
+        out[0] = '\0';
+        for (int ch = first; ch <= last && n >= 0 && (size_t)n < len; ch++) {
+            relay_id_t rid = (ch == 1) ? RELAY_1 : RELAY_2;
+            esp_err_t err = relay_set(rid, ck->relay_on);
+            const char *sep = (n > 0) ? "，" : "";
             if (err != ESP_OK) {
-                snprintf(out, len, "失败：继电器操作出错（%s）", esp_err_to_name(err));
+                hw_err = true;
+                n += snprintf(out + n, len - (size_t)n, "%s继电器 %d %s出错（%s）",
+                              sep, ch, verb, esp_err_to_name(err));
             } else {
-                snprintf(out, len, "继电器全部已%s", ck->relay_on ? "吸合（通电）" : "断开");
+                bool blocked = task_override_owner((uint8_t)(ch - 1),
+                                                   ck->relay_on ? 1 : 0,
+                                                   temp, temp_ok, NULL, 0);
+                n += snprintf(out + n, len - (size_t)n, "%s继电器 %d %s%s",
+                              sep, ch, verb, blocked ? "失败" : "");
             }
-            break;
         }
-        relay_id_t rid = (ck->relay_channel == 1) ? RELAY_1 : RELAY_2;
-        esp_err_t err = relay_set(rid, ck->relay_on);
-        if (err != ESP_OK) {
-            snprintf(out, len, "失败：继电器 %d 操作出错（%s）",
-                     ck->relay_channel, esp_err_to_name(err));
-        } else {
-            snprintf(out, len, "继电器 %d 已%s", ck->relay_channel,
-                     ck->relay_on ? "吸合（通电）" : "断开");
+        if (hw_err) {
+            /* 硬件出错是真失败，交给模型解释 —— 「失败：」前缀不能改，
+               收尾轮靠它判断要不要再问一次模型。 */
+            char tmp[TOOL_ACC_RESULT_MAX];
+            snprintf(tmp, sizeof(tmp), "%s", out);
+            /* 限宽：tmp 跟 out 一样大，编译器算出来放不下（-Werror 会拦） */
+            snprintf(out, len, "失败：%.240s", tmp);
         }
         break;
     }
@@ -537,7 +558,7 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         if (err != ESP_OK) {
             snprintf(out, len, "失败：背光调节出错（%s）", esp_err_to_name(err));
         } else {
-            snprintf(out, len, "屏幕背光已调到 %d%%", ck->duty);
+            snprintf(out, len, "背光已调到 %d%%", ck->duty);
         }
         break;
     }
@@ -545,8 +566,9 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         /* 给精简版：完整状态有 200 多字节，回填给模型的缓冲装不下，
            截断了模型看到的就是半截。关键的几个数就够回答问题了。 */
         float celsius = 0.0f;
+        bool temp_ok = (sensor_read_temperature(&celsius) == ESP_OK);
         char temp_buf[24];
-        if (sensor_read_temperature(&celsius) == ESP_OK) {
+        if (temp_ok) {
             snprintf(temp_buf, sizeof(temp_buf), "%.1f℃", (double)celsius);
         } else {
             snprintf(temp_buf, sizeof(temp_buf), "未知");
@@ -556,6 +578,22 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
                  relay_get(RELAY_1) ? "开" : "关",
                  relay_get(RELAY_2) ? "开" : "关",
                  (unsigned)bsp_backlight_get_duty());
+
+        /* 附上「哪一路被哪个条件任务占着」—— 用户追问「为什么关不掉」时
+           模型查这一条就够了。平时的操作结果里不带原因，原因只在这里。 */
+        for (int ch = 1; ch <= 2; ch++) {
+            bool on_now = relay_get((ch == 1) ? RELAY_1 : RELAY_2);
+            char blocker[TASK_TITLE_MAX] = "";
+            if (!task_override_owner((uint8_t)(ch - 1), on_now ? 0 : 1,
+                                     celsius, temp_ok, blocker, sizeof(blocker))) {
+                continue;
+            }
+            size_t used = strlen(out);
+            if (used + 48 < len) {
+                snprintf(out + used, len - used, " · 继电器%d 被任务「%s」占用",
+                         ch, blocker);
+            }
+        }
         break;
     }
     case TOOL_CREATE_TASK:
@@ -573,11 +611,11 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
             /* 报的是**任务栏里的序号**（第几号），不是底层流水号 ——
                用户在网页上看到的编号要和这个对得上 */
             int seq = task_group_seq_of(s_turn_group);
-            snprintf(out, len, "任务已建好：%s（第 %d 号）", ck->task.title, seq);
+            snprintf(out, len, "已建好第 %d 号任务「%s」", seq, ck->task.title);
         } else if (err == ESP_ERR_INVALID_STATE) {
-            snprintf(out, len, "失败：设备还没校准时间（没连过外网），定时任务建不了");
+            snprintf(out, len, "失败：时间没校准，建不了定时任务");
         } else if (err == ESP_ERR_NO_MEM) {
-            snprintf(out, len, "失败：任务栏满了（最多 %d 条需求），先删掉几条再建", TASK_GROUP_MAX);
+            snprintf(out, len, "失败：任务栏满了（最多 %d 条），先删几条", TASK_GROUP_MAX);
         } else {
             snprintf(out, len, "失败：任务没建起来（%s）", esp_err_to_name(err));
         }
@@ -634,7 +672,7 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
             snprintf(title, sizeof(title), "%s", card.title);
         }
         if (title[0] != '\0') {
-            snprintf(out, len, "已把第 %u 号任务改成「%s」", (unsigned)ck->task_id, title);
+            snprintf(out, len, "已改好第 %u 号任务「%s」", (unsigned)ck->task_id, title);
         } else {
             snprintf(out, len, "第 %u 号任务已改好", (unsigned)ck->task_id);
         }
@@ -668,8 +706,8 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
             }
         } else if (err == ESP_ERR_INVALID_STATE) {
             snprintf(out, len, ck->task_paused
-                                ? "失败：这条流程任务正在执行中，跑完才能暂停"
-                                : "失败：这条任务本来就没在暂停，不用恢复");
+                                ? "失败：流程任务在执行中，跑完才能暂停"
+                                : "失败：这条任务没在暂停");
         } else {
             snprintf(out, len, "失败：%s任务出错（%s）",
                      ck->task_paused ? "暂停" : "恢复", esp_err_to_name(err));
@@ -683,9 +721,9 @@ static void exec_tool(tool_check_t *ck, char *out, size_t len)
         int rules = 0;
         task_clear_all(&groups, &rules);
         if (groups == 0) {
-            snprintf(out, len, "任务栏本来就是空的，没有东西可删");
+            snprintf(out, len, "任务栏是空的，没东西可删");
         } else {
-            snprintf(out, len, "任务栏已清空（%d 条需求、%d 条规则全部删掉）", groups, rules);
+            snprintf(out, len, "任务栏已清空（%d 条需求）", groups);
         }
         break;
     }
@@ -747,7 +785,7 @@ static void on_tool(const llm_tool_t *tool, void *ctx)
         ESP_LOGW(TAG, "工具被拒：%s(%s) —— %s", tool->name, tool->args, ck.reason);
     } else if (!tool_rate_allow()) {
         snprintf(result, sizeof(result),
-                 "拒绝执行：一分钟内的操作次数已达上限（%d 次）", TOOL_RATE_PER_MIN);
+                 "拒绝执行：一分钟内操作已达上限（%d 次）", TOOL_RATE_PER_MIN);
         ESP_LOGW(TAG, "工具被限流：%s(%s)", tool->name, tool->args);
     } else {
         exec_tool(&ck, result, sizeof(result));
@@ -774,11 +812,16 @@ static void replace_with_actions(size_t round_start, const tool_round_t *round)
         if (gi < 0 || gi >= s_tool_acc_count) {
             continue;
         }
-        /* 「查」出来的结果要显示（read_status 的结果本身就是答案），
-           但不该带 ⚡ —— 那是「设备动了手」的标记，读数不是动作。 */
-        bool is_read = (strcmp(s_tool_acc.name[gi], "read_status") == 0);
+        /* 查询类工具（read_status）的结果**不显示给用户**。
+           那是一串「温度 · 继电器 · 背光 · 被谁占用」的原始读数 ——
+           用户问「为什么」想听的是一句人话，把读数整条贴出来，
+           模型再解释一遍，就是两坨。
+           结果照样回填给模型，收尾轮让它自己组织成一句话。 */
+        if (strcmp(s_tool_acc.name[gi], "read_status") == 0) {
+            continue;
+        }
         char line[280];
-        snprintf(line, sizeof(line), is_read ? "%s\n" : "⚡ %s\n", s_tool_acc.result[gi]);
+        snprintf(line, sizeof(line), "- %s\n", s_tool_acc.result[gi]);
         size_t n = strlen(line);
         if (s_reply_len + n < sizeof(s_reply)) {
             memcpy(s_reply + s_reply_len, line, n);
@@ -790,10 +833,15 @@ static void replace_with_actions(size_t round_start, const tool_round_t *round)
 }
 
 /**
- * @brief 任务执行完的通知：写进回复缓冲和历史。
+ * @brief 任务执行完的通知：进通知缓冲（给网页）和历史（给模型）。
  *
- * 任务是在会话之外执行的（调度器干的），但用户和模型都该知道它生效了：
- * 回复缓冲让网页看得到，历史让模型下一轮知道「你建的任务已经执行」。
+ * 任务是在会话之外执行的（调度器干的），但用户和模型都该知道它生效了。
+ *
+ * ⚠️ 通知**不写进 s_reply**：那是模型的回复缓冲，会被
+ * replace_with_actions() 回退、会被 agent_ask() 清空 ——
+ * 写进去的话，工具轮期间到的通知会被抹掉（浏览器已经画出来了，
+ * 下一帧又没了），会话结束时还会被整份再 push 一次进历史（模型看到两遍就复述两遍）。
+ * 单独一个缓冲，网页 poll 时取走。
  */
 static void on_task_notify(const char *text, void *ctx)
 {
@@ -805,14 +853,17 @@ static void on_task_notify(const char *text, void *ctx)
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     size_t n = strlen(text);
-    if (s_reply_len + n + 2 < sizeof(s_reply)) {
-        if (s_reply_len > 0 && s_reply[s_reply_len - 1] != '\n') {
-            s_reply[s_reply_len++] = '\n';
+    if (s_notify_len + n + 2 < sizeof(s_notify)) {
+        if (s_notify_len > 0 && s_notify[s_notify_len - 1] != '\n') {
+            s_notify[s_notify_len++] = '\n';
         }
-        memcpy(s_reply + s_reply_len, text, n);
-        s_reply_len += n;
-        s_reply[s_reply_len++] = '\n';
-        s_reply[s_reply_len] = '\0';
+        memcpy(s_notify + s_notify_len, text, n);
+        s_notify_len += n;
+        s_notify[s_notify_len++] = '\n';
+        s_notify[s_notify_len] = '\0';
+        s_notify_seq++;
+    } else {
+        ESP_LOGW(TAG, "通知缓冲满了，丢掉这条（网页没来取）");
     }
     history_push("assistant", text);
     xSemaphoreGive(s_lock);
@@ -1010,7 +1061,10 @@ static void chat_task(void *arg)
                     continue;
                 }
                 const char *res = s_tool_acc.result[gi];
-                if (strncmp(res, "失败", 4) == 0 || strncmp(res, "拒绝执行", 8) == 0) {
+                /* 查询类工具也要跑收尾轮：它的结果不显示给用户，
+                   直接收尾的话用户什么都看不到。得让模型把读数讲成人话。 */
+                if (strcmp(s_tool_acc.name[gi], "read_status") == 0 ||
+                    strncmp(res, "失败", 4) == 0 || strncmp(res, "拒绝执行", 8) == 0) {
                     all_ok = false;
                     break;
                 }
@@ -1044,6 +1098,7 @@ static void chat_task(void *arg)
             ESP_LOGE(TAG, "问答失败：%s", msg);
         } else {
             /* 成功的一问一答进历史，供下一轮参考 */
+            ESP_LOGI(TAG, "回答全文：%s", s_reply);
             history_push("user", question);
             history_push("assistant", s_reply);
         }
@@ -1086,18 +1141,14 @@ static bool local_answer(const char *q, char *out, size_t len)
         return false;
     }
 
-    /* 现在多少度 —— 温度、继电器、背光一起给 */
+    /* 现在多少度 —— 只答温度，别夹带别的 */
     if (has_word(q, "多少度") || has_word(q, "几度") || has_word(q, "温度多少") ||
         has_word(q, "现在温度") || has_word(q, "当前温度")) {
         float celsius = 0.0f;
         if (sensor_read_temperature(&celsius) != ESP_OK) {
             return false; /* 传感器没读到，老实问模型 */
         }
-        snprintf(out, len, "现在 %.1f℃ · 继电器1 %s · 继电器2 %s · 背光 %u%%",
-                 (double)celsius,
-                 relay_get(RELAY_1) ? "开" : "关",
-                 relay_get(RELAY_2) ? "开" : "关",
-                 (unsigned)bsp_backlight_get_duty());
+        snprintf(out, len, "现在 %.1f℃。", (double)celsius);
         return true;
     }
 
@@ -1106,13 +1157,13 @@ static bool local_answer(const char *q, char *out, size_t len)
         has_word(q, "我的任务") || has_word(q, "任务列表") || has_word(q, "几个任务")) {
         int n = task_describe_user(s_task_desc, sizeof(s_task_desc));
         if (n <= 0) {
-            snprintf(out, len, "任务栏现在是空的，一条任务都没有。");
+            snprintf(out, len, "任务栏是空的。");
         } else {
             /* 清单最多 1024 字节，而调用方的缓冲只有 640 —— 直接塞进去会被截断，
                用户看到半截清单还以为设备只记了这么多任务。
                这里按缓冲剩余空间裁剪，并在末尾说明「还有几条没显示」。 */
             size_t head = 0;
-            int w = snprintf(out, len, "任务栏现在有 %d 条：\n\n", n);
+            int w = snprintf(out, len, "任务栏共 %d 条：\n", n);
             if (w > 0 && (size_t)w < len) {
                 head = (size_t)w;
             }
@@ -1135,7 +1186,7 @@ static bool local_answer(const char *q, char *out, size_t len)
             out[head + dlen] = '\0';
             if (cut) {
                 snprintf(out + head + dlen, len - head - dlen,
-                         "\n\n（清单太长，只显示了前面一部分，共 %d 条）", n);
+                         "\n（共 %d 条，只显示前面这些）", n);
             }
         }
         return true;
@@ -1251,6 +1302,21 @@ void agent_poll(agent_reply_t *out)
     out->done = s_done;
     out->error = s_error;
     out->active = s_active;
+    xSemaphoreGive(s_lock);
+}
+
+void agent_notify_poll(char *out, size_t out_len, uint32_t *out_seq)
+{
+    if (out == NULL || out_len == 0) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(out, out_len, "%s", s_notify);
+    if (out_seq != NULL) {
+        *out_seq = s_notify_seq;
+    }
+    s_notify_len = 0;
+    s_notify[0] = '\0';
     xSemaphoreGive(s_lock);
 }
 

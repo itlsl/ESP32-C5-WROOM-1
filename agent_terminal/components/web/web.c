@@ -65,7 +65,7 @@ extern const char login_html_end[] asm("_binary_login_html_end");
 /* ---------------------------------------------------------------- 工具 */
 
 /* 提前声明：status_get 在它定义之前就要用 */
-static size_t json_escape_into(const char *s, char *out, size_t cap);
+static size_t json_escape_into(const char *s, size_t s_len, char *out, size_t cap);
 
 static int hex_val(char c)
 {
@@ -314,7 +314,7 @@ static esp_err_t status_get(httpd_req_t *req)
     char llm_reason[96] = "";
     llm_health_get(&llm_ok, llm_reason, sizeof(llm_reason));
     char llm_reason_json[192];
-    json_escape_into(llm_reason, llm_reason_json, sizeof(llm_reason_json));
+    json_escape_into(llm_reason, strlen(llm_reason), llm_reason_json, sizeof(llm_reason_json));
 
     /* 设备自己的时间（UTC+8，和任务到期时间用的是同一个时钟）。
        任务页橙框右上角显示它 —— 还没对过时留空，别显示个 1970 年。
@@ -408,10 +408,18 @@ static void json_append_str(char *buf, size_t cap, size_t *o, const char *s)
  *
  * @return 写入的字节数（不含结尾的 NUL）
  */
-static size_t json_escape_into(const char *s, char *out, size_t cap)
+/**
+ * @brief 把 s 的前 s_len 个字节转义成 JSON 字符串内容，写进 out。
+ *
+ * ⚠️ **s_len 不能省**：以前按 '\0' 结尾判断，调用方分块发送时每块都把
+ * 「从这一块起到文本结尾」全转义一遍 —— 第二块起整段重复，
+ * 回答一长（超过 85 字符）浏览器上就出现同一句话两遍。
+ */
+static size_t json_escape_into(const char *s, size_t s_len, char *out, size_t cap)
 {
     size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+    for (size_t i = 0; i < s_len; i++) {
+        const unsigned char *p = (const unsigned char *)&s[i];
         const char *rep;
         size_t rep_len;
         char tmp[8];
@@ -938,6 +946,9 @@ static esp_err_t chat_post(httpd_req_t *req)
  *  agent_reply_t 里有 4KB 文本，放 httpd 那 6KB 的栈上几乎占满。 */
 static agent_reply_t s_poll_rep;
 
+/** 轮询时一并取走的任务通知（会话之外冒出来的）。 */
+static char s_poll_notify[256];
+
 /** 保护 s_poll_rep：httpd 允许多个连接并发，两个轮询同时来会互相踩。 */
 static SemaphoreHandle_t s_poll_lock;
 
@@ -969,7 +980,7 @@ static esp_err_t chat_poll_get(httpd_req_t *req)
         while (n > 0 && ((unsigned char)p[off + n] & 0xC0) == 0x80) {
             n--;
         }
-        json_escape_into(p + off, chunk, sizeof(chunk));
+        json_escape_into(p + off, n, chunk, sizeof(chunk));
         if (httpd_resp_sendstr_chunk(req, chunk) != ESP_OK) {
             return ESP_FAIL;
         }
@@ -977,6 +988,19 @@ static esp_err_t chat_poll_get(httpd_req_t *req)
     }
 
     char tail[96];
+    /* 任务通知跟回复分开放：通知不会被回复缓冲的回退/清空抹掉，
+       浏览器也不用自己 slice 文本去猜哪段是新的。 */
+    uint32_t notify_seq = 0;
+    agent_notify_poll(s_poll_notify, sizeof(s_poll_notify), &notify_seq);
+    if (s_poll_notify[0] != '\0') {
+        char nbuf[512];
+        json_escape_into(s_poll_notify, strlen(s_poll_notify), nbuf, sizeof(nbuf));
+        if (httpd_resp_sendstr_chunk(req, "\",\"notify\":\"") != ESP_OK ||
+            httpd_resp_sendstr_chunk(req, nbuf) != ESP_OK) {
+            return ESP_FAIL;
+        }
+    }
+
     snprintf(tail, sizeof(tail), "\",\"done\":%s,\"error\":%s,\"active\":%s}",
              s_poll_rep.done ? "true" : "false", s_poll_rep.error ? "true" : "false",
              s_poll_rep.active ? "true" : "false");
@@ -1061,8 +1085,8 @@ static esp_err_t llm_test_get(httpd_req_t *req)
 
     char reply_json[320];
     char err_json[320];
-    json_escape_into(reply, reply_json, sizeof(reply_json));
-    json_escape_into(err, err_json, sizeof(err_json));
+    json_escape_into(reply, strlen(reply), reply_json, sizeof(reply_json));
+    json_escape_into(err, strlen(err), err_json, sizeof(err_json));
 
     char out[768];
     int n;

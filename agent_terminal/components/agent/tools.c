@@ -37,8 +37,8 @@ static const tool_def_t s_tools[TOOL_COUNT] = {
     [TOOL_SET_RELAY] = {
         .name = "set_relay",
         .description =
-            "把继电器通电或断电。channel 是编号（1 或 2）；"
-            "用户没说哪一路就整个省略，等于两路都动。"
+            "把继电器通电或断电。通道参数名**必须**是 channel（编号 1 或 2），"
+            "不要写成 ch / relay / num；用户没说哪一路就整个省略，等于两路都动。"
             "on 是 true 表示通电、false 表示断电。用户要求就立即调用。",
         .parameters =
             "{\"type\":\"object\",\"properties\":{"
@@ -765,7 +765,27 @@ void tool_check(const char *name, const char *args_json, tool_check_t *out)
     switch (id) {
     case TOOL_SET_RELAY: {
         int channel = RELAY_CH_ALL;
-        if (!parse_channel(cJSON_GetObjectItem(args, "channel"), &channel, NULL)) {
+        cJSON *ch = cJSON_GetObjectItem(args, "channel");
+        if (ch == NULL) {
+            ch = cJSON_GetObjectItem(args, "ch"); /* 模型常把 channel 写成 ch，认这个别名 */
+        }
+        if (ch == NULL) {
+            /* 两个名字都没有 —— 得分清「真的没指定哪一路」和「参数名写错了」。
+             * 只有 on 一个键 = 真的没指定（两路都动，设计如此）；
+             * 多出别的键 = 模型把通道写成了别的名字（实测写成 relay / num 之类）。
+             * ⚠️ 这里绝不能静默当成「两路都动」：用户说「关闭继电器二」，
+             * 模型参数名写错，结果把继电器 1 也关了 —— 误动作比拒绝严重得多。 */
+            int extra = cJSON_GetArraySize(args);
+            if (cJSON_GetObjectItem(args, "on") != NULL) {
+                extra--;
+            }
+            if (extra > 0) {
+                snprintf(out->reason, sizeof(out->reason),
+                         "通道参数名是 channel（1 或 2），没见到这个字段");
+                break;
+            }
+        }
+        if (!parse_channel(ch, &channel, NULL)) {
             snprintf(out->reason, sizeof(out->reason), "channel 只能是 0（全部）、1 或 2");
             break;
         }

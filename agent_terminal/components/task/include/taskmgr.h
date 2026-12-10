@@ -724,6 +724,23 @@ bool task_has_conflict(void);
  */
 int task_conflict_pairs(int *out_a, int *out_b, int max_pairs);
 
+/**
+ * @brief 把任务栏里所有冲突说成人话（给会话提醒用）。
+ *
+ * ```
+ * 注意：「A」和「B」都要动继电器 2，冲突了。
+ * 注意：「C」和「D」都要动继电器 1，冲突了。
+ * 删掉或暂停其中一个就行。
+ * ```
+ *
+ * 全部列出来，不截断。已暂停的任务不算。
+ *
+ * @param out 输出：提醒文本；没有冲突时是空串
+ * @param len out 缓冲长度
+ * @return 冲突对数（0 = 没冲突，out 是空串）
+ */
+int task_conflict_report(char *out, size_t len);
+
 /** 取一条任务。 */
 esp_err_t task_get(uint32_t id, task_t *out);
 

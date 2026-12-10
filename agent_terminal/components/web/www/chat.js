@@ -614,6 +614,12 @@
     /* 空闲时每 3 秒看一眼：任务执行完的通知是这么冒出来的 */
     setInterval(idlePoll, 3000);
 
+    /* 每次打开/刷新页面，让设备查一次任务冲突 —— 有就往会话里塞一条提醒。
+       只在这里调一次：放进轮询里会没完没了地刷屏。 */
+    fetch('/api/chat/conflicts', { cache: 'no-store' })
+      .then(() => idlePoll())
+      .catch(() => { /* 板子没连上就算了 */ });
+
     refreshKeyState();
   }
 

@@ -52,6 +52,16 @@ void agent_poll(agent_reply_t *out);
 void agent_notify_poll(char *out, size_t out_len, uint32_t *out_seq);
 
 /**
+ * @brief 检查任务栏有没有互相打架的任务，有就往通知缓冲里塞一条提醒。
+ *
+ * 网页每次打开/刷新时调一次（**不在轮询里调**，否则每 250 毫秒提醒一遍）。
+ * 没冲突就什么都不做。
+ *
+ * @return 冲突对数（0 = 没冲突，没写任何东西）
+ */
+int agent_notify_conflicts(void);
+
+/**
  * @brief 发起一次模型连通性测试（异步）。
  *
  * key / url / model 传 NULL = 用设备里存的；传了就临时用，**不落盘**。

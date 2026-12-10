@@ -212,6 +212,7 @@ esp_err_t web_start(void);   /* 必须在 net_init() 之后调用 */
 | POST | `/api/ota` | **请求体就是固件本体**（`application/octet-stream`，不是表单）。边收边写 flash 到「下一个」app 分区，写完切启动分区并延时 1.5 秒重启。成功回 `{"ok":true}`；失败回 500 + `{"ok":false,"msg":"…"}`。**要登录** |
 | POST | `/api/chat` | 表单 `text`，提交一次提问。**立刻返回**，不等模型 |
 | GET | `/api/chat/poll` | JSON：`{"text":"…","notify":"…","done":bool,"error":bool,"active":bool}`。`text` 是当前回答；`notify` 是**会话之外冒出来的任务通知**（取走即清空，没有就不带这个字段） |
+| GET | `/api/chat/conflicts` | JSON：`{"conflicts":N}`。让设备查一次任务冲突，有就往通知缓冲塞一条提醒。**网页每次打开/刷新时调一次**，不在轮询里调（那个每 250 毫秒一次，会刷屏） |
 | GET | `/api/llm/key` | JSON：`{"configured":bool,"suffix":"…","endpoint":"…","model":"…"}`，模型 Key 是否已配（**只报末尾几位，不回显明文**）+ 当前生效的端点与模型名 |
 | POST | `/api/llm/key` | 表单 `key`（必填）+ `endpoint` / `model`（可选，**各自独立**：留空 = 回到固件默认值，不带这个字段 = 不动它）。存进 NVS，**存完顺手发起一次连通性测试**（返回 `test_started`） |
 | POST | `/api/llm/test` | 表单 `key` / `endpoint` / `model`（都可省略 = 用设备里存的；带了就临时用、不落盘）。**只发起测试**，返回 `{"ok":true,"started":true}` |

@@ -613,7 +613,7 @@ static bool group_paused(int idx)
  * 组里只要有一条规则跟对方打架，这两条需求就算冲突。
  * 调用方持有锁。
  */
-static bool groups_oppose(int ia, int ib)
+static bool groups_oppose(int ia, int ib, uint8_t *out_res)
 {
     for (int i = 0; i < s_queue[ia].task_count; i++) {
         uint32_t ra = s_queue[ia].task_ids[i];
@@ -627,7 +627,7 @@ static bool groups_oppose(int ia, int ib)
                     if (s_tasks[y].id != rb) {
                         continue;
                     }
-                    if (arb_tasks_oppose(&s_tasks[x], &s_tasks[y])) {
+                    if (arb_tasks_oppose_res(&s_tasks[x], &s_tasks[y], out_res)) {
                         return true;
                     }
                     break;
@@ -654,7 +654,7 @@ int task_conflict_pairs(int *out_a, int *out_b, int max_pairs)
             if (group_paused(i) || group_paused(j)) {
                 continue; /* 已暂停的不算（用户手动让位了） */
             }
-            if (groups_oppose(i, j)) {
+            if (groups_oppose(i, j, NULL)) {
                 out_a[n] = i + 1; /* 任务栏序号（1 起，给人看的） */
                 out_b[n] = j + 1;
                 n++;
@@ -662,6 +662,43 @@ int task_conflict_pairs(int *out_a, int *out_b, int max_pairs)
         }
     }
     task_unlock();
+    return n;
+}
+
+int task_conflict_report(char *out, size_t len)
+{
+    if (out == NULL || len == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    int n = 0;
+    size_t o = 0;
+
+    task_lock();
+    for (int i = 0; i < s_queue_count; i++) {
+        for (int j = i + 1; j < s_queue_count; j++) {
+            if (group_paused(i) || group_paused(j)) {
+                continue; /* 已暂停的不算（用户手动让位了） */
+            }
+            uint8_t res = 0;
+            if (!groups_oppose(i, j, &res)) {
+                continue;
+            }
+            int w = snprintf(out + o, len - o,
+                             "注意：「%s」和「%s」都要动%s，冲突了。\n",
+                             s_queue[i].title, s_queue[j].title, arb_res_name(res));
+            if (w < 0 || o + (size_t)w + 1 >= len) {
+                break; /* 写满了 */
+            }
+            o += (size_t)w;
+            n++;
+        }
+    }
+    task_unlock();
+
+    if (n > 0) {
+        snprintf(out + o, len - o, "删掉或暂停其中一个就行。");
+    }
     return n;
 }
 

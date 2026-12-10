@@ -224,6 +224,15 @@ bool arb_tasks_conflict(const task_t *a, const task_t *b);
 bool arb_tasks_oppose(const task_t *a, const task_t *b);
 
 /**
+ * @brief 跟 arb_tasks_oppose() 一样，但顺手告诉你在**哪个资源**上打架。
+ *
+ * 会话提醒要说清「哪两个任务、抢的是继电器几」，光知道「打架」不够。
+ *
+ * @param out_res 输出：冲突的资源（`arb_res_id_t`）；不冲突时不动。可传 NULL
+ */
+bool arb_tasks_oppose_res(const task_t *a, const task_t *b, uint8_t *out_res);
+
+/**
  * @brief 找出会跟新任务抢同一个输出的既有任务。
  *
  * @param new_task 新任务

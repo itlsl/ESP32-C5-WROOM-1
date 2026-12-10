@@ -1011,6 +1011,22 @@ static esp_err_t chat_poll_get(httpd_req_t *req)
     return httpd_resp_sendstr_chunk(req, NULL);
 }
 
+/**
+ * 任务冲突提醒：网页**每次打开/刷新**时调一次。
+ *
+ * 有冲突就往通知缓冲里塞一条（网页下一次 poll 就画成气泡）；没有就什么都不做。
+ * ⚠️ 故意不并进 /api/chat/poll —— 那个每 250 毫秒轮一次，
+ * 塞进去就变成没完没了地刷屏。
+ */
+static esp_err_t chat_conflicts_get(httpd_req_t *req)
+{
+    int n = agent_notify_conflicts();
+    char json[48];
+    snprintf(json, sizeof(json), "{\"conflicts\":%d}", n);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
 /** 模型 Key 的状态：只报「配没配」和末尾几位，不回显明文。 */
 static esp_err_t llm_key_get(httpd_req_t *req)
 {
@@ -1507,6 +1523,7 @@ AUTHED(task_delete_post)
 AUTHED(task_pause_post)
 AUTHED(chat_post)
 AUTHED(chat_poll_get)
+AUTHED(chat_conflicts_get)
 AUTHED(llm_key_get)
 AUTHED(llm_key_post)
 AUTHED(llm_key_clear_post)
@@ -1557,6 +1574,7 @@ static const httpd_uri_t s_routes[] = {
     {.uri = "/api/status", .method = HTTP_GET, .handler = status_get},
     {.uri = "/api/chat", .method = HTTP_POST, .handler = chat_post_authed},
     {.uri = "/api/chat/poll", .method = HTTP_GET, .handler = chat_poll_get_authed},
+    {.uri = "/api/chat/conflicts", .method = HTTP_GET, .handler = chat_conflicts_get_authed},
     {.uri = "/api/llm/key", .method = HTTP_GET, .handler = llm_key_get_authed},
     {.uri = "/api/llm/key", .method = HTTP_POST, .handler = llm_key_post_authed},
     {.uri = "/api/llm/key/clear", .method = HTTP_POST, .handler = llm_key_clear_post_authed},

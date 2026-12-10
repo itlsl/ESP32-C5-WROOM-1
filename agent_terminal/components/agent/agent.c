@@ -1320,6 +1320,17 @@ void agent_notify_poll(char *out, size_t out_len, uint32_t *out_seq)
     xSemaphoreGive(s_lock);
 }
 
+int agent_notify_conflicts(void)
+{
+    char text[NOTIFY_TEXT_MAX];
+    int n = task_conflict_report(text, sizeof(text));
+    if (n <= 0) {
+        return 0; /* 没冲突就不说话 */
+    }
+    on_task_notify(text, NULL);
+    return n;
+}
+
 esp_err_t agent_test_start(const char *key, const char *url, const char *model)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);

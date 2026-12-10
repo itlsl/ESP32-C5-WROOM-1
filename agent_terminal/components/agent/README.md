@@ -308,6 +308,7 @@ esp_err_t agent_init(void);                  /* 建会话任务与缓冲 */
 esp_err_t agent_ask(const char *text);       /* 非阻塞；上一次没答完或没配 Key 会失败 */
 void agent_poll(agent_reply_t *out);         /* 取进度：text / done / error / active */
 void agent_notify_poll(char *out, size_t len, uint32_t *seq); /* 取走任务通知 */
+int agent_notify_conflicts(void);         /* 查一次任务冲突，有就塞一条提醒 */
 esp_err_t agent_test_start(const char *key, const char *url, const char *model);
 esp_err_t agent_test_result(char *reply, size_t reply_len, char *err, size_t err_len);
 void agent_history_clear(void);
@@ -336,6 +337,20 @@ bool agent_ready(void);                      /* Key 配好了没 */
 | 缺头的半句（「器 2 已打开」） | 浏览器 `idlePoll` 拿全文 `slice` 取新增，缓冲被回退/清空就切错位置 |
 
 现在浏览器不做全文比对，设备端给什么画什么。
+
+### 每次打开网页提醒一次任务冲突（2026-12-10）
+
+`agent_notify_conflicts()` 调 [task](../task/README.md) 的 `task_conflict_report()`，
+有冲突就往通知缓冲塞一条：
+
+```
+注意：「A」和「B」都要动继电器 2，冲突了。
+删掉或暂停其中一个就行。
+```
+
+全部列出来不截断；没冲突就什么都不写。
+网页在**每次打开/刷新**时调一次 `/api/chat/conflicts` 触发它 ——
+**不在轮询里调**，否则每 250 毫秒提醒一遍。
 
 ### 手动操作被条件任务挡住时报「关闭失败」（2026-12-10）
 

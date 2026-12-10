@@ -789,6 +789,11 @@ bool arb_task_opposes(const task_t *t, uint8_t res, uint8_t value)
  */
 bool arb_tasks_oppose(const task_t *a, const task_t *b)
 {
+    return arb_tasks_oppose_res(a, b, NULL);
+}
+
+bool arb_tasks_oppose_res(const task_t *a, const task_t *b, uint8_t *out_res)
+{
     if (a == NULL || b == NULL) {
         return false;
     }
@@ -801,11 +806,13 @@ bool arb_tasks_oppose(const task_t *a, const task_t *b)
         }
         uint8_t va;
         uint8_t vb;
-        if (!task_value_on(a, (uint8_t)r, &va) || !task_value_on(b, (uint8_t)r, &vb)) {
-            return true; /* 说不准要的是哪个值 → 保守当成会打架 */
-        }
-        if (va != vb) {
-            return true; /* 一开一关 = 会抢 */
+        if (!task_value_on(a, (uint8_t)r, &va) || !task_value_on(b, (uint8_t)r, &vb) ||
+            va != vb) {
+            /* 说不准要的是哪个值（保守当成会打架），或者一开一关 = 会抢 */
+            if (out_res != NULL) {
+                *out_res = (uint8_t)r;
+            }
+            return true;
         }
     }
     return false;

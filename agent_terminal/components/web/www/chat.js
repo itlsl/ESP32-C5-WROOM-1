@@ -107,9 +107,19 @@
     return out.join('');
   }
 
-  /* 上一次看到的回复全文：用来发现「会话之外」冒出来的新内容
-     （任务是在调度器里执行的，执行完会往回复缓冲里追加一行）。 */
-  let lastText = '';
+  /* 会话之外冒出来的任务通知（任务到点执行了、冲突了……）。
+     设备端单独一个缓冲，poll 时取走，取走即清空 —— 浏览器不用自己
+     拿全文去 slice 猜哪段是新的（缓冲被回退/清空时会切出缺头的半句）。 */
+
+  /** 有任务通知就冒一个独立的气泡。 */
+  function showNotify(text) {
+    if (!text) {
+      return;
+    }
+    const el = addBubble('ai');
+    el.innerHTML = renderMarkdown(text);
+    scrollToEnd();
+  }
 
   /* ------------------------------------------------------------ 气泡 */
 
@@ -198,11 +208,13 @@
         throw new Error('status ' + r.status);
       }
       const d = await r.json();
-      lastText = d.text || '';
       if (d.text) {
         /* 模型回复按 Markdown 渲染 —— 原样显示会是一屏的 ** 和 # */
         bubble.innerHTML = renderMarkdown(d.text);
         scrollToEnd();
+      }
+      if (d.notify) {
+        showNotify(d.notify);
       }
       if (d.error) {
         bubble.classList.add('is-error');
@@ -232,10 +244,10 @@
   }
 
   /**
-   * 空闲轮询：会话之外冒出来的新内容（任务执行完的通知）。
+   * 空闲轮询：会话之外冒出来的任务通知。
    *
    * 只在「不是在等模型回答」的时候跑 —— 那会儿 pollLoop 已经把回复画完了。
-   * 用全文比对而不是长度：会话重置后长度会变小，只比长度会重复显示。
+   * 通知由设备端单独给（`notify` 字段），取走即清空，不做全文比对。
    */
   async function idlePoll() {
     if (polling) {
@@ -247,19 +259,8 @@
         return;
       }
       const d = await r.json();
-      const text = d.text || '';
-      if (text === lastText) {
-        return;
-      }
-      if (text.startsWith(lastText)) {
-        const add = text.slice(lastText.length);
-        lastText = text;
-        const el = addBubble('ai');
-        el.innerHTML = renderMarkdown(add);
-        scrollToEnd();
-      } else {
-        /* 不是接在后面的 —— 说明会话重置了，重记一次就行，不重复显示 */
-        lastText = text;
+      if (d.notify) {
+        showNotify(d.notify);
       }
     } catch (e) {
       /* 板子掉线：静默，实时页那边会显示「无响应」 */
@@ -606,13 +607,18 @@
       }
       if (location.hash === '#session') {
         /* 进会话页先看一眼设备那边有没有待显示的内容（任务执行完的通知） */
-        lastText = '';
         idlePoll();
       }
     });
 
     /* 空闲时每 3 秒看一眼：任务执行完的通知是这么冒出来的 */
     setInterval(idlePoll, 3000);
+
+    /* 每次打开/刷新页面，让设备查一次任务冲突 —— 有就往会话里塞一条提醒。
+       只在这里调一次：放进轮询里会没完没了地刷屏。 */
+    fetch('/api/chat/conflicts', { cache: 'no-store' })
+      .then(() => idlePoll())
+      .catch(() => { /* 板子没连上就算了 */ });
 
     refreshKeyState();
   }

@@ -21,6 +21,7 @@
 #include "net.h"
 #include "relay.h"
 #include "sensor.h"
+#include "taskmgr.h"
 #include "ui_draw.h"
 
 static const char *TAG = "ui";
@@ -151,6 +152,15 @@ static void collect_state(ui_state_t *st)
 
     st->relay_on[0] = relay_get(RELAY_1);
     st->relay_on[1] = relay_get(RELAY_2);
+
+    /* 眼睛颜色跟着任务栏走：空 → 白，有任务不打架 → 绿，有打架的 → 红 */
+    if (task_count() == 0) {
+        st->eye_color = UI_EYE_WHITE;
+    } else if (task_has_conflict()) {
+        st->eye_color = UI_EYE_RED;
+    } else {
+        st->eye_color = UI_EYE_GREEN;
+    }
 }
 
 /** 上一次整帧采集到的状态 —— 眨眼时直接复用，不重新读 NVS / 采 ADC。 */
@@ -202,18 +212,22 @@ static esp_err_t draw_dashboard(void)
         static char s_last_ip[16];
         static char s_last_brand[16];
         static int8_t s_last_relay = -1;
+        static uint8_t s_last_eye = 0xFF;
         int8_t relay = (int8_t)((st.relay_on[0] ? 1 : 0) | (st.relay_on[1] ? 2 : 0));
         if (relay != s_last_relay || strcmp(s_last_ip, st.ip) != 0 ||
-            strcmp(s_last_brand, st.brand) != 0) {
+            strcmp(s_last_brand, st.brand) != 0 || st.eye_color != s_last_eye) {
             char temp_txt[16];
             if (st.temp_valid) {
                 snprintf(temp_txt, sizeof(temp_txt), "%.1f", (double)st.temperature);
             } else {
                 snprintf(temp_txt, sizeof(temp_txt), "--");
             }
-            ESP_LOGI(TAG, "仪表盘：%s %s，%s℃，继电器 %d/%d，IP %s（%s）",
+            ESP_LOGI(TAG, "仪表盘：%s %s，%s℃，继电器 %d/%d，眼睛%s，IP %s（%s）",
                      st.date_text, st.time_text, temp_txt, st.relay_on[0] ? 1 : 0,
-                     st.relay_on[1] ? 1 : 0, st.ip, st.wifi_connected ? "已联网" : "未联网");
+                     st.relay_on[1] ? 1 : 0,
+                     st.eye_color == UI_EYE_RED ? "红" : (st.eye_color == UI_EYE_GREEN ? "绿" : "白"),
+                     st.ip, st.wifi_connected ? "已联网" : "未联网");
+            s_last_eye = st.eye_color;
             s_last_relay = relay;
             snprintf(s_last_ip, sizeof(s_last_ip), "%s", st.ip);
             snprintf(s_last_brand, sizeof(s_last_brand), "%s", st.brand);

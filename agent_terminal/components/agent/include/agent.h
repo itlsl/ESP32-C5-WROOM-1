@@ -6,6 +6,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
@@ -37,6 +38,28 @@ esp_err_t agent_ask(const char *text);
 
 /** 取当前回答进度。 */
 void agent_poll(agent_reply_t *out);
+
+/**
+ * @brief 取走会话之外冒出来的任务通知（任务到点执行了、冲突了……）。
+ *
+ * 通知**不在** agent_poll() 的 text 里 —— 那是模型的回复，会被回退和清空，
+ * 通知混进去会被抹掉。单独一个缓冲，网页每次轮询取走，取走即清空。
+ *
+ * @param out      输出：还没取走的通知（多条用换行隔开）
+ * @param out_len  out 缓冲长度
+ * @param out_seq  输出：通知序号（可传 NULL），每来一条通知加一
+ */
+void agent_notify_poll(char *out, size_t out_len, uint32_t *out_seq);
+
+/**
+ * @brief 检查任务栏有没有互相打架的任务，有就往通知缓冲里塞一条提醒。
+ *
+ * 网页每次打开/刷新时调一次（**不在轮询里调**，否则每 250 毫秒提醒一遍）。
+ * 没冲突就什么都不做。
+ *
+ * @return 冲突对数（0 = 没冲突，没写任何东西）
+ */
+int agent_notify_conflicts(void);
 
 /**
  * @brief 发起一次模型连通性测试（异步）。

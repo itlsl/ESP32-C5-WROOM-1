@@ -12,6 +12,7 @@
 #include "driver/ledc.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
@@ -37,6 +38,23 @@ static const char *TAG = "bsp";
 
 static uint8_t s_bl_duty = BSP_BACKLIGHT_DEFAULT_DUTY;
 
+/**
+ * @brief 背光落盘的节流。
+ *
+ * 原来每调一次亮度就写一次 NVS。任务可以每秒改一次亮度 ——
+ * 那就是每秒擦一次 flash，几周就把这一小块写坏了。
+ *
+ * 现在两条规矩：值没变不写；变了也最多 5 秒写一次。
+ * 代价是「改完亮度 5 秒内立刻断电」会丢掉这次改动 —— 可以接受。
+ */
+#define BL_SAVE_MIN_INTERVAL_SEC 5
+
+/** 上次落盘的亮度（0xFF = 还没落过盘）。 */
+static uint8_t s_bl_saved_duty = 0xFF;
+
+/** 上次落盘的时刻（epoch 秒）。 */
+static int64_t s_bl_last_save_at;
+
 static i2c_master_bus_handle_t s_i2c_bus;
 static bool s_led_on;
 
@@ -61,6 +79,8 @@ static void bl_load(void)
         ESP_LOGI(TAG, "背光亮度：读取失败(%s)，用默认 %u%%", esp_err_to_name(err), s_bl_duty);
     }
     nvs_close(h);
+    /* 读回来的就是「已经落过盘的值」—— 别再写一遍 */
+    s_bl_saved_duty = s_bl_duty;
 }
 
 /** 保存背光占空比。存失败只影响「重启后保持」，不打断当前操作。 */
@@ -156,7 +176,16 @@ esp_err_t bsp_backlight_set_duty(uint8_t duty_percent)
 
     s_led_on = (duty_percent > 0);
     s_bl_duty = duty_percent;
-    bl_save(duty_percent);
+
+    /* 落盘节流：值没变不写；变了也最多 5 秒写一次（见 s_bl_saved_duty 那段注释） */
+    int64_t now = esp_timer_get_time() / 1000000;
+    if (duty_percent != s_bl_saved_duty &&
+        (now - s_bl_last_save_at) >= BL_SAVE_MIN_INTERVAL_SEC) {
+        bl_save(duty_percent);
+        s_bl_saved_duty = duty_percent;
+        s_bl_last_save_at = now;
+    }
+
     ESP_LOGI(TAG, "背光占空比 %u%%", duty_percent);
     return ESP_OK;
 }

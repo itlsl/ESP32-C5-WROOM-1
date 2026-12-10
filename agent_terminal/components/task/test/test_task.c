@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "arb.h"
 #include "task_internal.h"
 #include "taskmgr.h"
 
@@ -170,6 +171,144 @@ static void test_cond(void)
     r.cond_temp = 30.0f;
     r.delay_minutes = 10;
     CHECK(task_check(&r, reason, sizeof(reason)) != ESP_OK, "条件任务给了时间应该拒");
+}
+
+/* ---------------------------------------------------------------- 冲突处理 */
+
+/** 抓最后一条通知（冲突提示就是走通知发出去的）。 */
+static char s_last_notify[512];
+
+static void capture_notify(const char *text, void *ctx)
+{
+    (void)ctx;
+    snprintf(s_last_notify, sizeof(s_last_notify), "%s", text ? text : "");
+}
+
+/** 一个条件任务请求。 */
+static task_req_t base_cond(float temp, bool above, bool on)
+{
+    task_req_t r;
+    memset(&r, 0, sizeof(r));
+    r.type = TASK_TYPE_COND;
+    snprintf(r.title, sizeof(r.title), "温度条件");
+    snprintf(r.source, sizeof(r.source), "温度到了就动继电器");
+    r.daily_hour = -1;
+    r.daily_min = -1;
+    r.cond_temp = temp;
+    r.cond_above = above ? 1 : 0;
+    r.act.act = TASK_ACT_RELAY;
+    r.act.relay_ch = 1;
+    r.act.relay_on = on;
+    return r;
+}
+
+/**
+ * @brief 条件任务冲突：后说的赢，旧的**留着**。
+ *
+ * 「低于 28 度开继电器」+「高于 25 度关继电器」—— 阈值区间有重叠，
+ * 是真冲突。但条件任务是循环的（一直盯着温度），旧的不该被删：
+ * 后说的那条随时可能被改、被暂停、被删，旧的得还在原地等着。
+ */
+static void test_conflict_cond(void)
+{
+    printf("冲突：条件任务让位，旧任务留着\n");
+    clear_all();
+    task_set_notify_cb(capture_notify, NULL);
+
+    task_req_t a = base_cond(28.0f, false, true); /* 低于 28 开 */
+    uint32_t id_a = 0;
+    CHECK(task_add(&a, &id_a) == ESP_OK, "第一条该建得起来");
+    CHECK(task_count() == 1, "该有 1 条，实际 %d", task_count());
+
+    task_req_t b = base_cond(25.0f, true, false); /* 高于 25 关（后说的） */
+    uint32_t id_b = 0;
+    CHECK(task_add(&b, &id_b) == ESP_OK, "第二条该建得起来");
+
+    CHECK(task_count() == 2, "两条都该留着，实际 %d", task_count());
+    task_t t;
+    CHECK(task_get(id_a, &t) == ESP_OK, "旧的条件任务该留着（条件再满足时照常参与）");
+    CHECK(task_get(id_b, &t) == ESP_OK, "后说的那条该留着");
+
+    /* 提示要说清楚：谁说了算、旧的怎么办 */
+    CHECK(strstr(s_last_notify, "冲突了") != NULL, "提示该说明冲突了：%s", s_last_notify);
+    CHECK(strstr(s_last_notify, "让给它") != NULL, "提示该说明旧的让位而不是被删：%s",
+          s_last_notify);
+}
+
+/**
+ * @brief 一次性定时任务冲突：旧的**删掉**（它永远执行不了）。
+ */
+static void test_conflict_once_timer(void)
+{
+    printf("冲突：一次性定时任务被删\n");
+    clear_all();
+
+    task_req_t a = base_timer(); /* 30 分钟后关继电器1（一次性） */
+    a.act.relay_on = false;
+    uint32_t id_a = 0;
+    CHECK(task_add(&a, &id_a) == ESP_OK, "第一条该建得起来");
+
+    task_req_t b = base_timer(); /* 同一时刻，开继电器1（后说的） */
+    b.act.relay_on = true;
+    uint32_t id_b = 0;
+    CHECK(task_add(&b, &id_b) == ESP_OK, "第二条该建得起来");
+
+    CHECK(task_count() == 1, "冲突后该只剩 1 条，实际 %d", task_count());
+    task_t t;
+    CHECK(task_get(id_a, &t) != ESP_OK, "旧的一次性任务该被删掉");
+    CHECK(task_get(id_b, &t) == ESP_OK, "后说的那条该留着");
+}
+
+/**
+ * @brief 循环定时任务冲突：旧的**留着**（到点时不执行，让给后说的）。
+ */
+static void test_conflict_repeat_timer(void)
+{
+    printf("冲突：循环定时任务留着不执行\n");
+    clear_all();
+
+    task_req_t a = base_timer(); /* 每 60 分钟关一次 */
+    a.repeat_minutes = 60;
+    a.act.relay_on = false;
+    uint32_t id_a = 0;
+    CHECK(task_add(&a, &id_a) == ESP_OK, "第一条该建得起来");
+
+    task_req_t b = base_timer(); /* 同一时刻，每 60 分钟开一次（后说的） */
+    b.repeat_minutes = 60;
+    b.act.relay_on = true;
+    uint32_t id_b = 0;
+    CHECK(task_add(&b, &id_b) == ESP_OK, "第二条该建得起来");
+
+    CHECK(task_count() == 2, "循环任务冲突不该删人，实际 %d 条", task_count());
+    task_t t;
+    CHECK(task_get(id_a, &t) == ESP_OK, "旧的循环任务该留着");
+    CHECK(task_get(id_b, &t) == ESP_OK, "后说的那条该留着");
+    CHECK(strstr(s_last_notify, "让给它") != NULL,
+          "提示该说明旧的让位了：%s", s_last_notify);
+}
+
+/**
+ * @brief 两条任务要的是同一个值 → 不算冲突，一条都不该删。
+ */
+static void test_no_conflict_same_value(void)
+{
+    printf("冲突：同一个值不算打架\n");
+    clear_all();
+
+    task_req_t a = base_timer();
+    a.act.relay_on = true;
+    uint32_t id_a = 0;
+    CHECK(task_add(&a, &id_a) == ESP_OK, "第一条该建得起来");
+
+    task_req_t b = base_timer();
+    b.act.relay_on = true; /* 同样是打开继电器1 */
+    uint32_t id_b = 0;
+    CHECK(task_add(&b, &id_b) == ESP_OK, "第二条该建得起来");
+
+    CHECK(task_count() == 2, "同一个值不该删任何一条，实际 %d 条", task_count());
+    task_t t;
+    CHECK(task_get(id_a, &t) == ESP_OK, "第一条该还在");
+    CHECK(task_get(id_b, &t) == ESP_OK, "第二条该还在");
 }
 
 /* ---------------------------------------------------------------- 流程任务 */
@@ -894,6 +1033,111 @@ static void test_queue(void)
  * 这是「用户在会话里一眼扫出答案」的地基 —— 格式由设备端定死，
  * 模型照抄就不会飘。
  */
+/**
+ * @brief 叶子：一条任务拆到最小时的执行单元。
+ *
+ * 叶子 = (哪个硬件, 要什么值, 什么时候生效, 什么条件)。
+ * 定时任务 1 片、条件任务 1 片、流程任务每步 1 片。
+ */
+static void test_leaves(void)
+{
+    printf("叶子任务：任务拆成叶子\n");
+    task_leaf_t leaves[TASK_LEAF_MAX];
+
+    /* 定时任务 = 1 片定时叶子（到点写入那一秒的窗口） */
+    task_t timer;
+    memset(&timer, 0, sizeof(timer));
+    timer.type = TASK_TYPE_TIMER;
+    timer.due_at = 1767254400LL;
+    timer.action.act = TASK_ACT_RELAY;
+    timer.action.relay_ch = 1;
+    timer.action.relay_on = true;
+    int n = task_leaves(&timer, leaves, TASK_LEAF_MAX);
+    CHECK(n == 1, "定时任务该是 1 片叶子，实际 %d", n);
+    CHECK(leaves[0].res == ARB_RES_RELAY_1, "该是继电器1，实际 %d", leaves[0].res);
+    CHECK(leaves[0].value == 1, "该是要通电，实际 %d", leaves[0].value);
+    CHECK(leaves[0].timed == 1, "该是定时叶子");
+    CHECK(leaves[0].t0 == timer.due_at && leaves[0].t1 == timer.due_at + 1,
+          "该是到点那一刻的一秒窗口：%lld~%lld", (long long)leaves[0].t0,
+          (long long)leaves[0].t1);
+
+    /* 条件任务 = 1 片条件叶子（条件成立期间一直生效，没有确切起止） */
+    task_t cond;
+    memset(&cond, 0, sizeof(cond));
+    cond.type = TASK_TYPE_COND;
+    cond.cond_above = 1;
+    cond.cond_temp = 28.0f;
+    cond.action.act = TASK_ACT_RELAY;
+    cond.action.relay_ch = 2;
+    cond.action.relay_on = false;
+    n = task_leaves(&cond, leaves, TASK_LEAF_MAX);
+    CHECK(n == 1, "条件任务该是 1 片叶子，实际 %d", n);
+    CHECK(leaves[0].timed == 0, "该是条件叶子");
+    CHECK(leaves[0].has_cond == 1, "该带条件");
+    CHECK(leaves[0].cond_above == 1 && leaves[0].cond_temp == 28.0f, "条件该是高于28℃");
+
+    /* 「全部继电器」占两路 → 拆成两片，每片一个硬件 */
+    task_t all;
+    memset(&all, 0, sizeof(all));
+    all.type = TASK_TYPE_TIMER;
+    all.due_at = 1767254400LL;
+    all.action.act = TASK_ACT_RELAY;
+    all.action.relay_ch = RELAY_CH_ALL;
+    all.action.relay_on = true;
+    n = task_leaves(&all, leaves, TASK_LEAF_MAX);
+    CHECK(n == 2, "「全部继电器」该拆成 2 片，实际 %d", n);
+    CHECK(leaves[0].res == ARB_RES_RELAY_1 && leaves[1].res == ARB_RES_RELAY_2,
+          "该是继电器1、继电器2 各一片：%d、%d", leaves[0].res, leaves[1].res);
+
+    /* 流程任务 = 每步 1 片；步不带条件 = 定时叶子，带条件 = 条件叶子 */
+    task_t flow;
+    memset(&flow, 0, sizeof(flow));
+    flow.type = TASK_TYPE_FLOW;
+    flow.step_count = 3;
+    flow.due_at = 1767254400LL; /* 触发时刻 */
+    /* 第1步：开继电器1，等 60 秒 */
+    flow.steps[0].act.act = TASK_ACT_RELAY;
+    flow.steps[0].act.relay_ch = 1;
+    flow.steps[0].act.relay_on = true;
+    flow.steps[0].wait_sec = 60;
+    /* 第2步：关继电器1，等 30 秒 */
+    flow.steps[1].act.act = TASK_ACT_RELAY;
+    flow.steps[1].act.relay_ch = 1;
+    flow.steps[1].act.relay_on = false;
+    flow.steps[1].wait_sec = 30;
+    /* 第3步：背光 50，带条件（高于 30℃ 才做） */
+    flow.steps[2].act.act = TASK_ACT_BACKLIGHT;
+    flow.steps[2].act.duty = 50;
+    flow.steps[2].has_cond = 1;
+    flow.steps[2].cond_above = 1;
+    flow.steps[2].cond_temp = 30.0f;
+
+    n = task_leaves(&flow, leaves, TASK_LEAF_MAX);
+    CHECK(n == 3, "流程 3 步该是 3 片叶子，实际 %d", n);
+    CHECK(leaves[0].timed == 1, "第1步没条件，该是定时叶子");
+    CHECK(leaves[0].t0 == flow.due_at + 60, "第1步的执行时刻该是触发+60秒：%lld",
+          (long long)leaves[0].t0);
+    CHECK(leaves[1].timed == 1, "第2步没条件，该是定时叶子");
+    CHECK(leaves[1].t0 == flow.due_at + 60 + 30, "第2步该接着第1步累加：%lld",
+          (long long)leaves[1].t0);
+    CHECK(leaves[1].value == 0, "第2步该是要断开");
+    CHECK(leaves[2].timed == 0 && leaves[2].has_cond == 1,
+          "第3步带条件，该是条件叶子");
+    CHECK(leaves[2].res == ARB_RES_BACKLIGHT && leaves[2].value == 50,
+          "第3步该是背光 50%%：%d、%d", leaves[2].res, leaves[2].value);
+    CHECK(leaves[2].cond_above == 1 && leaves[2].cond_temp == 30.0f,
+          "第3步的条件该是高于30℃");
+
+    /* 提醒不碰硬件 → 没有叶子 */
+    task_t remind;
+    memset(&remind, 0, sizeof(remind));
+    remind.type = TASK_TYPE_TIMER;
+    remind.due_at = 1767254400LL;
+    remind.action.act = TASK_ACT_REMIND;
+    n = task_leaves(&remind, leaves, TASK_LEAF_MAX);
+    CHECK(n == 0, "提醒不占硬件，该是 0 片叶子，实际 %d", n);
+}
+
 static void test_describe_user(void)
 {
     printf("人话版清单：给用户看的格式\n");
@@ -1282,6 +1526,10 @@ int main(void)
     test_timer_reject();
     test_action_params();
     test_cond();
+    test_conflict_cond();
+    test_conflict_once_timer();
+    test_conflict_repeat_timer();
+    test_no_conflict_same_value();
     test_flow();
     test_flow_summary();
     test_common();
@@ -1306,6 +1554,7 @@ int main(void)
     test_day_offset();
     test_due_matched();
     test_describe_user();
+    test_leaves();
 
     if (g_failures == 0) {
         printf("\n全部通过\n");

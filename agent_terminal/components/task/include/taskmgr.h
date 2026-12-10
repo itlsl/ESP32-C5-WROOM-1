@@ -360,12 +360,103 @@ esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
                              char *reason, size_t reason_len);
 
 /**
+ * @brief 一个叶子任务 —— 一条任务拆到最小时的执行单元。
+ *
+ * **叶子 = (哪个硬件, 要什么值, 什么时候生效, 什么条件)**
+ *
+ * 这是「任务」这个抽象的底层：任务栏里的一条需求，拆到底就是几片叶子。
+ * 冲突判定也发生在叶子上 —— 同一硬件、值不同、时间有交集、条件都成立。
+ *
+ * 三类任务都是同一个口径：
+ *   - **定时任务** = 1 片定时叶子（没有条件，某个时刻写入一次）
+ *   - **条件任务** = 1 片条件叶子（条件成立期间持续生效）
+ *   - **流程任务** = 每步 1 片叶子（步不带条件 = 定时叶子，带条件 = 条件叶子）
+ *
+ * 一个动作可能占**多个硬件**（「全部继电器通电」占两路），那就拆成多片 ——
+ * 每片叶子只管一个硬件，这是冲突判定能按资源来的前提。
+ */
+typedef struct {
+    uint8_t res;        /**< 硬件（`arb_res_id_t`：继电器1 / 继电器2 / 背光） */
+    uint8_t value;      /**< 要的值：继电器 0/1、背光 0~100 */
+    /**
+     * @brief 1 = 定时叶子（`t0`~`t1` 是确切时段）；0 = 条件叶子（条件成立期间）。
+     */
+    uint8_t timed;
+    uint8_t has_cond;   /**< 这一片带条件吗 */
+    uint8_t cond_above; /**< 1 = 高于阈值才生效，0 = 低于阈值才生效 */
+    uint8_t step_index; /**< 流程任务的第几步（0 起）；非流程任务 = 0 */
+    int64_t t0;         /**< 定时叶子的生效起点（epoch 秒） */
+    int64_t t1;         /**< 定时叶子的生效终点（epoch 秒） */
+    float cond_temp;    /**< 条件阈值（摄氏度） */
+} task_leaf_t;
+
+/**
+ * @brief 一条任务展开出来的叶子数量上限。
+ *
+ * 流程任务 6 步，每步最多占 2 路继电器（「全部继电器」）→ 12 片。
+ */
+#define TASK_LEAF_MAX 16
+
+/**
+ * @brief 把一条任务展开成叶子。
+ *
+ * 叶子是**算出来的**，不是存的 —— 不用改存储结构，展开一次只花几微秒。
+ *
+ * @param t    任务
+ * @param out  输出数组
+ * @param max  数组能装几片
+ * @return 实际展开出几片
+ */
+int task_leaves(const task_t *t, task_leaf_t *out, int max);
+
+/**
  * @brief 暂停 / 恢复一个需求组里的全部任务。
  *
  * @param group_id 组号
  * @param paused   true = 暂停
  */
 esp_err_t task_set_group_paused(uint32_t group_id, bool paused);
+
+/**
+ * @brief 用户手动改了某个资源：把会把它改回去的**需求整条**暂停。
+ *
+ * 手动把继电器 1 设成通电之后，任务栏里那些「要关继电器 1」的任务下一秒
+ * 就会抢回去 —— 暂停它们，用户的手动操作才留得住。
+ *
+ * 暂停的单位是**需求**（任务栏里的一张卡片），不是单条规则：
+ * 一条需求底下的几条规则是一句话拆出来的，暂停半条用户看不懂。
+ *
+ * 不动的：不要这个资源的、要的值跟手动一样的、已经暂停过的。
+ * 暂停不了的：正在执行的流程（它正站在某一步中间，继电器已经动了）。
+ *
+ * @param res        资源（`arb_res_id_t`）
+ * @param value      手动设的值（继电器 0/1，背光 0~100）
+ * @param out_paused 输出：暂停了几条需求（可传 NULL）
+ * @param out_text   输出：给用户看的一句话（可传 NULL）
+ * @param out_len    out_text 缓冲长度
+ */
+esp_err_t task_pause_opposed(uint8_t res, uint8_t value,
+                             int *out_paused, char *out_text, size_t out_len);
+
+/**
+ * @brief 只读判断：现在把某个资源设成 value，会不会被条件任务立刻改回去。
+ *
+ * 跟 task_pause_opposed() 的区别：**不动任何东西**，只回答「会不会被拉回」。
+ * 会话里用户说「关闭继电器」时用它决定报「已关闭」还是「关闭失败」。
+ *
+ * 只看**条件任务**：它在条件成立期间每一轮都参与仲裁，手动改完下一秒就被拉回。
+ * 定时任务只在到期那一秒参与，流程任务按步骤走 —— 都不会「立刻」抢回去。
+ *
+ * @param res       资源（`arb_res_id_t`）
+ * @param value     想设的值（继电器 0/1，背光 0~100）
+ * @param temp      当前温度（条件任务靠它判断条件是否成立）
+ * @param temp_ok   温度读到了没有；没读到就返回 false（判断不了）
+ * @param out_title 输出：挡住它的那条需求名（可传 NULL）
+ * @param out_len   out_title 缓冲长度
+ * @return true = 会被条件任务拉回；false = 不会
+ */
+bool task_override_owner(uint8_t res, uint8_t value, float temp, bool temp_ok,
+                         char *out_title, size_t out_len);
 
 /**
  * @brief 清空整个任务栏：所有需求、所有规则全部删掉。
@@ -609,6 +700,46 @@ int64_t task_next_due(const task_t *t, int64_t now);
 
 /** 当前任务条数（含已完成与暂停的）。 */
 int task_count(void);
+
+/**
+ * @brief 任务栏里现在有没有互相打架的任务。
+ *
+ * 「打架」= 两条任务动同一个硬件、还要相反的值（不管时间能不能撞上 ——
+ * 条件任务跟定时任务撞不撞本来就算不准）。同一条需求底下的几条规则不算。
+ *
+ * 给 UI 用：眼睛变红表示「这里有隐患，得人工看看」。
+ * 已暂停的任务不参与 —— 用户都手动让它让位了，不用再红。
+ */
+bool task_has_conflict(void);
+
+/**
+ * @brief 列出互相打架的需求对，输出它们的**任务栏序号**（1 起）。
+ *
+ * 给网页任务栏用：黄色框里显示「1×2、3×4」这样，一眼看出哪两条任务打架。
+ *
+ * @param out_a     输出：每对的第一个序号（可传 NULL）
+ * @param out_b     输出：每对的第二个序号（可传 NULL）
+ * @param max_pairs 最多输出几对
+ * @return 实际找到几对
+ */
+int task_conflict_pairs(int *out_a, int *out_b, int max_pairs);
+
+/**
+ * @brief 把任务栏里所有冲突说成人话（给会话提醒用）。
+ *
+ * ```
+ * 注意：「A」和「B」都要动继电器 2，冲突了。
+ * 注意：「C」和「D」都要动继电器 1，冲突了。
+ * 删掉或暂停其中一个就行。
+ * ```
+ *
+ * 全部列出来，不截断。已暂停的任务不算。
+ *
+ * @param out 输出：提醒文本；没有冲突时是空串
+ * @param len out 缓冲长度
+ * @return 冲突对数（0 = 没冲突，out 是空串）
+ */
+int task_conflict_report(char *out, size_t len);
 
 /** 取一条任务。 */
 esp_err_t task_get(uint32_t id, task_t *out);

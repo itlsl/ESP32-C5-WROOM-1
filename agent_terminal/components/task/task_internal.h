@@ -11,6 +11,38 @@
 extern "C" {
 #endif
 
+/* ---------------------------------------------------------------- 互斥锁 */
+
+/**
+ * @brief 建任务表的锁。task_init 的第一件事。
+ *
+ * 任务表会被三个地方同时碰：调度线程（每秒扫一遍）、web 线程（用户在网页上
+ * 改任务）、agent 线程（模型建/改任务）。以前完全没有保护 ——
+ * 调度线程正遍历到第 5 条时 web 线程把第 3 条删了，memmove 把后面的整体左移，
+ * 调度线程接着读到的就是半条任务。
+ *
+ * 用**递归**互斥锁：task_delete_group / task_clear_all / task_modify_group
+ * 内部会再调 task_delete，普通锁会自己把自己锁死。
+ *
+ * 锁的实现放在 task_lock.c（固件）/ test/stub_lock.c（主机），
+ * 这样 task.c 本身还是「纯逻辑」，能在主机上跑单元测试。
+ */
+void task_lock_init(void);
+
+/** 拿锁（递归，可重入）。 */
+void task_lock(void);
+
+/** 放锁。 */
+void task_unlock(void);
+
+/**
+ * @brief 现在这把锁是不是**本线程**持着的。
+ *
+ * 用来在「拿着锁发通知」之前拦一道 —— 那会与会话线程形成 ABBA 死锁
+ * （会话线程的顺序是「会话锁 → 任务表锁」，反过来就死）。
+ */
+bool task_lock_held_by_me(void);
+
 /* ---------------------------------------------------------------- 持久化 */
 
 /**
@@ -49,6 +81,51 @@ int task_slot_count(void);
 /** 任务被改过了，落盘。 */
 void task_commit(uint32_t id);
 
+/**
+ * @brief 记一条「这条任务改了，要落盘」（调用方持有锁）。
+ *
+ * NVS 写一次要几毫秒到几十毫秒，不能拿着任务表的锁写 ——
+ * 所以改动的任务编号先记下来，出了锁再由 task_flush_pending() 统一写。
+ */
+void task_mark_save(uint32_t id);
+
+/**
+ * @brief 记一条「这条任务没了，NVS 里也要删」（调用方持有锁）。
+ */
+void task_mark_remove(uint32_t id);
+
+/**
+ * @brief 把攒着的改动写进 NVS。
+ *
+ * **必须在没拿任务表锁的时候调**。
+ */
+void task_flush_pending(void);
+
+/**
+ * @brief 拷一条任务出来（加锁拷）。
+ *
+ * 调度线程在锁外落盘时用：先拷一份，再拿着这份去写 NVS ——
+ * NVS 写一次要几毫秒到几十毫秒，不能拿着任务表的锁写。
+ *
+ * @return true = 找到了；false = 任务已经不在表里
+ */
+bool task_snapshot(uint32_t id, task_t *out);
+
+/**
+ * @brief 拷一条任务的标题出来（加锁拷）。
+ *
+ * @return true = 找到了；false = 任务已经不在表里
+ */
+bool task_title_of(uint32_t id, char *out, size_t len);
+
+/**
+ * @brief 删掉一条任务，但**不写 NVS**。
+ *
+ * 调度线程用：NVS 的删除延迟到出了锁再做。web / agent 那边直接用
+ * task_delete()（它自己会写 NVS）。
+ */
+esp_err_t task_delete_deferred(uint32_t id);
+
 /** 现在几点（epoch 秒）；没有墙钟时返回 -1。 */
 int64_t task_now(void);
 
@@ -61,6 +138,22 @@ int64_t task_next_daily(int64_t now, int hour, int min);
  * 通知回调由上层注册 —— task 不认识 agent，agent 也不认识 task 的实现细节。
  */
 void task_notify(const char *text);
+
+/**
+ * @brief 拼一条「冲突了，谁说了算，输的那条怎么办」的提示。
+ *
+ * 配置期（刚建任务就撞上）和运行期（真撞上了）说的是同一件事，
+ * 用同一个函数拼，用户看到的规则才是一致的。
+ *
+ * @param loser   输的那条任务的标题
+ * @param winner  赢的那条任务的标题
+ * @param res     撞的是哪个输出（arb_res_id_t）
+ * @param dropped 输的那条是不是被删掉了
+ * @param out     输出缓冲
+ * @param out_len 缓冲长度
+ */
+void task_conflict_text(const char *loser, const char *winner, uint8_t res, bool dropped,
+                        char *out, size_t out_len);
 
 #ifdef __cplusplus
 }

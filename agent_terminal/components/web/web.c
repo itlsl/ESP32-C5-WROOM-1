@@ -14,6 +14,7 @@
 
 #include "agent.h"
 #include "app.h"
+#include "arb.h"
 #include "bsp.h"
 #include "cJSON.h"
 #include "esp_app_format.h"
@@ -64,7 +65,7 @@ extern const char login_html_end[] asm("_binary_login_html_end");
 /* ---------------------------------------------------------------- 工具 */
 
 /* 提前声明：status_get 在它定义之前就要用 */
-static size_t json_escape_into(const char *s, char *out, size_t cap);
+static size_t json_escape_into(const char *s, size_t s_len, char *out, size_t cap);
 
 static int hex_val(char c)
 {
@@ -313,7 +314,7 @@ static esp_err_t status_get(httpd_req_t *req)
     char llm_reason[96] = "";
     llm_health_get(&llm_ok, llm_reason, sizeof(llm_reason));
     char llm_reason_json[192];
-    json_escape_into(llm_reason, llm_reason_json, sizeof(llm_reason_json));
+    json_escape_into(llm_reason, strlen(llm_reason), llm_reason_json, sizeof(llm_reason_json));
 
     /* 设备自己的时间（UTC+8，和任务到期时间用的是同一个时钟）。
        任务页橙框右上角显示它 —— 还没对过时留空，别显示个 1970 年。
@@ -407,10 +408,18 @@ static void json_append_str(char *buf, size_t cap, size_t *o, const char *s)
  *
  * @return 写入的字节数（不含结尾的 NUL）
  */
-static size_t json_escape_into(const char *s, char *out, size_t cap)
+/**
+ * @brief 把 s 的前 s_len 个字节转义成 JSON 字符串内容，写进 out。
+ *
+ * ⚠️ **s_len 不能省**：以前按 '\0' 结尾判断，调用方分块发送时每块都把
+ * 「从这一块起到文本结尾」全转义一遍 —— 第二块起整段重复，
+ * 回答一长（超过 85 字符）浏览器上就出现同一句话两遍。
+ */
+static size_t json_escape_into(const char *s, size_t s_len, char *out, size_t cap)
 {
     size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+    for (size_t i = 0; i < s_len; i++) {
+        const unsigned char *p = (const unsigned char *)&s[i];
         const char *rep;
         size_t rep_len;
         char tmp[8];
@@ -576,17 +585,29 @@ static esp_err_t relay_post(httpd_req_t *req)
 
     int id = atoi(id_s);
     bool on = (on_s[0] == '1');
+    uint8_t res;
     if (id == 1) {
         relay_set(RELAY_1, on);
+        res = ARB_RES_RELAY_1;
     } else if (id == 2) {
         relay_set(RELAY_2, on);
+        res = ARB_RES_RELAY_2;
     } else {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "id 只能是 1 或 2");
         return ESP_FAIL;
     }
 
+    /* 手动操作优先：把任务栏里会把它改回去的需求整条暂停，
+     * 否则用户刚点完，下一秒就被任务抢回去。恢复由用户自己去任务栏点。 */
+    char note[320];
+    int paused = 0;
+    task_pause_opposed(res, on ? 1 : 0, &paused, note, sizeof(note));
+
+    char json[448];
+    snprintf(json, sizeof(json), "{\"ok\":true,\"paused\":%d,\"note\":\"%s\"}",
+             paused, note);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"ok\":true}");
+    return httpd_resp_sendstr(req, json);
 }
 
 /* ---------------------------------------------------------------- 任务 */
@@ -604,6 +625,26 @@ static void format_due(int64_t epoch, char *out, size_t len)
         return;
     }
     strftime(out, len, "%Y-%m-%d %H:%M", &tmv);
+}
+
+/**
+ * @brief 叶子任务的时间戳 —— **精确到秒**。
+ *
+ * 跟 `format_due()` 的区别：那个只到分钟（给任务列表的行用），
+ * 叶子的时间区间要精确到秒 ——「2026-12-10 15:32:00~15:32:01」差一秒就分不清。
+ */
+static void format_leaf_time(int64_t epoch, char *out, size_t len)
+{
+    out[0] = '\0';
+    if (epoch <= 0) {
+        return;
+    }
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    if (localtime_r(&t, &tmv) == NULL) {
+        return;
+    }
+    strftime(out, len, "%Y-%m-%d %H:%M:%S", &tmv);
 }
 
 /**
@@ -702,11 +743,53 @@ static esp_err_t tasks_get(httpd_req_t *req)
             cJSON_AddStringToObject(rule, "when_text", when_text);
             cJSON_AddStringToObject(rule, "act_text", act_text);
 
+            /* 叶子：这条规则拆到最小时的执行单元。
+               （哪个硬件、要什么值、什么时候生效、什么条件） */
+            task_leaf_t leaves[TASK_LEAF_MAX];
+            int n_leaves = task_leaves(&t, leaves, TASK_LEAF_MAX);
+            cJSON *leaf_arr = cJSON_AddArrayToObject(rule, "leaves");
+            for (int li = 0; li < n_leaves; li++) {
+                cJSON *leaf = cJSON_CreateObject();
+                cJSON_AddStringToObject(leaf, "res", arb_res_name(leaves[li].res));
+                cJSON_AddNumberToObject(leaf, "value", leaves[li].value);
+                cJSON_AddBoolToObject(leaf, "timed", leaves[li].timed != 0);
+                cJSON_AddNumberToObject(leaf, "step", leaves[li].step_index);
+                if (leaves[li].timed) {
+                    char t0[24] = "";
+                    char t1[24] = "";
+                    format_leaf_time(leaves[li].t0, t0, sizeof(t0));
+                    format_leaf_time(leaves[li].t1, t1, sizeof(t1));
+                    cJSON_AddStringToObject(leaf, "t0", t0);
+                    cJSON_AddStringToObject(leaf, "t1", t1);
+                }
+                if (leaves[li].has_cond) {
+                    char cond[48];
+                    snprintf(cond, sizeof(cond), "温度%s%.1f℃",
+                             leaves[li].cond_above ? "高于" : "低于",
+                             (double)leaves[li].cond_temp);
+                    cJSON_AddStringToObject(leaf, "cond", cond);
+                }
+                cJSON_AddItemToArray(leaf_arr, leaf);
+            }
+
             cJSON_AddItemToArray(rules, rule);
         }
         /* 这条需求是一次性的（做完卡片就消失）还是循环的（一直留着） */
         cJSON_AddBoolToObject(item, "once", all_once && grp.task_count > 0);
         cJSON_AddItemToArray(arr, item);
+    }
+
+    /* 互相打架的需求对：黄色框里显示「1×2」这样。
+     * 序号用任务栏里的序号（跟卡片上显示的数字一致），不是内部组号。 */
+    int pair_a[TASK_GROUP_MAX];
+    int pair_b[TASK_GROUP_MAX];
+    int n_pairs = task_conflict_pairs(pair_a, pair_b, TASK_GROUP_MAX);
+    cJSON *conflicts = cJSON_AddArrayToObject(root, "conflicts");
+    for (int i = 0; i < n_pairs; i++) {
+        cJSON *pair = cJSON_CreateObject();
+        cJSON_AddNumberToObject(pair, "a", pair_a[i]);
+        cJSON_AddNumberToObject(pair, "b", pair_b[i]);
+        cJSON_AddItemToArray(conflicts, pair);
     }
 
     char *json = cJSON_PrintUnformatted(root);
@@ -863,6 +946,9 @@ static esp_err_t chat_post(httpd_req_t *req)
  *  agent_reply_t 里有 4KB 文本，放 httpd 那 6KB 的栈上几乎占满。 */
 static agent_reply_t s_poll_rep;
 
+/** 轮询时一并取走的任务通知（会话之外冒出来的）。 */
+static char s_poll_notify[256];
+
 /** 保护 s_poll_rep：httpd 允许多个连接并发，两个轮询同时来会互相踩。 */
 static SemaphoreHandle_t s_poll_lock;
 
@@ -894,7 +980,7 @@ static esp_err_t chat_poll_get(httpd_req_t *req)
         while (n > 0 && ((unsigned char)p[off + n] & 0xC0) == 0x80) {
             n--;
         }
-        json_escape_into(p + off, chunk, sizeof(chunk));
+        json_escape_into(p + off, n, chunk, sizeof(chunk));
         if (httpd_resp_sendstr_chunk(req, chunk) != ESP_OK) {
             return ESP_FAIL;
         }
@@ -902,6 +988,19 @@ static esp_err_t chat_poll_get(httpd_req_t *req)
     }
 
     char tail[96];
+    /* 任务通知跟回复分开放：通知不会被回复缓冲的回退/清空抹掉，
+       浏览器也不用自己 slice 文本去猜哪段是新的。 */
+    uint32_t notify_seq = 0;
+    agent_notify_poll(s_poll_notify, sizeof(s_poll_notify), &notify_seq);
+    if (s_poll_notify[0] != '\0') {
+        char nbuf[512];
+        json_escape_into(s_poll_notify, strlen(s_poll_notify), nbuf, sizeof(nbuf));
+        if (httpd_resp_sendstr_chunk(req, "\",\"notify\":\"") != ESP_OK ||
+            httpd_resp_sendstr_chunk(req, nbuf) != ESP_OK) {
+            return ESP_FAIL;
+        }
+    }
+
     snprintf(tail, sizeof(tail), "\",\"done\":%s,\"error\":%s,\"active\":%s}",
              s_poll_rep.done ? "true" : "false", s_poll_rep.error ? "true" : "false",
              s_poll_rep.active ? "true" : "false");
@@ -910,6 +1009,22 @@ static esp_err_t chat_poll_get(httpd_req_t *req)
     }
     /* 传 NULL 结束分块传输 */
     return httpd_resp_sendstr_chunk(req, NULL);
+}
+
+/**
+ * 任务冲突提醒：网页**每次打开/刷新**时调一次。
+ *
+ * 有冲突就往通知缓冲里塞一条（网页下一次 poll 就画成气泡）；没有就什么都不做。
+ * ⚠️ 故意不并进 /api/chat/poll —— 那个每 250 毫秒轮一次，
+ * 塞进去就变成没完没了地刷屏。
+ */
+static esp_err_t chat_conflicts_get(httpd_req_t *req)
+{
+    int n = agent_notify_conflicts();
+    char json[48];
+    snprintf(json, sizeof(json), "{\"conflicts\":%d}", n);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
 }
 
 /** 模型 Key 的状态：只报「配没配」和末尾几位，不回显明文。 */
@@ -986,8 +1101,8 @@ static esp_err_t llm_test_get(httpd_req_t *req)
 
     char reply_json[320];
     char err_json[320];
-    json_escape_into(reply, reply_json, sizeof(reply_json));
-    json_escape_into(err, err_json, sizeof(err_json));
+    json_escape_into(reply, strlen(reply), reply_json, sizeof(reply_json));
+    json_escape_into(err, strlen(err), err_json, sizeof(err_json));
 
     char out[768];
     int n;
@@ -1408,6 +1523,7 @@ AUTHED(task_delete_post)
 AUTHED(task_pause_post)
 AUTHED(chat_post)
 AUTHED(chat_poll_get)
+AUTHED(chat_conflicts_get)
 AUTHED(llm_key_get)
 AUTHED(llm_key_post)
 AUTHED(llm_key_clear_post)
@@ -1458,6 +1574,7 @@ static const httpd_uri_t s_routes[] = {
     {.uri = "/api/status", .method = HTTP_GET, .handler = status_get},
     {.uri = "/api/chat", .method = HTTP_POST, .handler = chat_post_authed},
     {.uri = "/api/chat/poll", .method = HTTP_GET, .handler = chat_poll_get_authed},
+    {.uri = "/api/chat/conflicts", .method = HTTP_GET, .handler = chat_conflicts_get_authed},
     {.uri = "/api/llm/key", .method = HTTP_GET, .handler = llm_key_get_authed},
     {.uri = "/api/llm/key", .method = HTTP_POST, .handler = llm_key_post_authed},
     {.uri = "/api/llm/key/clear", .method = HTTP_POST, .handler = llm_key_clear_post_authed},

@@ -503,19 +503,67 @@ function esc(s) {
  * 卡片上只放「什么时候做」和「做什么」：类型徽章标着「定时 / 条件 / 流程」，
  * 需求里的每个分支（规则）作为卡片里的一行，写成「具体时刻 + 动作」。
  * 不显示用户原话 —— 「一分钟后关闭继电器」这种相对说法看了会犯迷糊。
+ *
+ * 黄色框（hero-net）在有冲突时改成冲突提示：「⚠️ 1×2、3×4」——
+ * 数字是任务栏序号，一眼看出哪两条任务在抢同一个硬件。
  */
+/**
+ * 一片叶子的文字： （继电器 1、ON、2026-12-10 15:32:00~15:32:01、无条件）
+ *
+ * 定时叶子有确切的时间区间；条件叶子是「条件成立期间」——
+ * 它没有起止时刻，条件满足就一直生效。
+ *
+ * 结束时刻跟开始同一天时不重复写日期 —— 一行放得下，括号也不会被拆开。
+ */
+function leafText(l) {
+  const val = l.res === '背光' ? (l.value + '%') : (l.value ? 'ON' : 'OFF');
+  let when;
+  if (l.timed) {
+    const t0 = l.t0 || '';
+    let t1 = l.t1 || '';
+    if (t0 && t1 && t0.slice(0, 10) === t1.slice(0, 10)) {
+      t1 = t1.slice(11); /* 同一天：只留时分秒 */
+    }
+    when = t0 + '~' + t1;
+  } else {
+    when = '条件成立期间~条件成立期间';
+  }
+  const cond = l.cond || '无条件';
+  return '（' + l.res + '、' + val + '、' + when + '、' + cond + '）';
+}
+
 function renderTasks(d) {
   const hero = $('taskHeroTitle');
   const list = $('taskList');
+  const note = $('taskHeroNote');
   if (!hero || !list) {
     return;
   }
+  /* 冲突的序号集合：用来给打架的卡片加个标记 */
+  const clash = new Set();
+  (d.conflicts || []).forEach((p) => {
+    clash.add(p.a);
+    clash.add(p.b);
+  });
+  const pairs = (d.conflicts || [])
+    .map((p) => p.a + '×' + p.b)
+    .join('、');
+
   if (!d.tasks.length) {
     hero.textContent = '暂无任务';
     list.innerHTML = '';
+    if (note) {
+      note.textContent = '在会话里跟智能体说，它会替你记下';
+    }
     return;
   }
   hero.textContent = d.tasks.length + ' 条任务';
+  if (note) {
+    note.textContent = pairs
+      ? '⚠️ 冲突：' + pairs
+      : '在会话里跟智能体说，它会替你记下';
+    note.classList.toggle('hero-warn', !!pairs);
+  }
   list.innerHTML = d.tasks.map((t) => {
     const paused = t.state === '已暂停';
     /* 徽章：类型（定时/条件/流程）+ 生命周期（一次性/循环） */
@@ -530,14 +578,22 @@ function renderTasks(d) {
       const loop = (r.due && r.period_min > 0)
         ? '<span class="task-loop">' + esc(r.when_text || '') + '</span>'
         : '';
+      /* 叶子：这条规则拆到最小时的执行单元。点开才看，默认收起。 */
+      const leaves = (r.leaves || []).map((l) =>
+        '<li class="task-leaf">' + esc(leafText(l)) + '</li>').join('');
+      const leafBox = leaves
+        ? '<ul class="task-leaves">' + leaves + '</ul>'
+        : '<div class="task-leaves task-leaves-none">（这条不控制任何硬件）</div>';
       return '<li class="task-rule">' + loop
         + '<span class="task-when">' + esc(when) + '</span>'
-        + '<span class="task-act">' + esc(r.act_text || r.desc) + '</span></li>';
+        + '<span class="task-act">' + esc(r.act_text || r.desc) + '</span>'
+        + leafBox + '</li>';
     }).join('');
-    return '<div class="task-item">'
+    return '<div class="task-item' + (clash.has(t.seq) ? ' task-clash' : '') + '" data-toggle="1">'
       + '<div class="task-main">'
       + '<div class="task-title">' + badges
-      + '<span class="task-seq">' + (t.seq || 0) + '</span></div>'
+      + '<span class="task-seq">' + (t.seq || 0) + '</span>'
+      + '<span class="task-hint">点击查看叶子任务</span></div>'
       + '<ul class="task-rules">' + rules + '</ul>'
       + '</div>'
       + '<div class="task-ops">'
@@ -564,6 +620,16 @@ async function refreshTasks() {
 $('taskList').addEventListener('click', async (e) => {
   const btn = e.target.closest('.task-btn');
   if (!btn) {
+    /* 没点在按钮上 → 点卡片主体，展开/收起叶子任务 */
+    const item = e.target.closest('.task-item[data-toggle]');
+    if (item) {
+      item.classList.toggle('task-open');
+      const hint = item.querySelector('.task-hint');
+      if (hint) {
+        hint.textContent = item.classList.contains('task-open')
+          ? '收起叶子任务' : '点击查看叶子任务';
+      }
+    }
     return;
   }
   const id = btn.dataset.id;

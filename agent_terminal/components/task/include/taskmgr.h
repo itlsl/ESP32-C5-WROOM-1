@@ -642,6 +642,18 @@ int task_count(void);
  */
 bool task_has_conflict(void);
 
+/**
+ * @brief 列出互相打架的需求对，输出它们的**任务栏序号**（1 起）。
+ *
+ * 给网页任务栏用：黄色框里显示「1×2、3×4」这样，一眼看出哪两条任务打架。
+ *
+ * @param out_a     输出：每对的第一个序号（可传 NULL）
+ * @param out_b     输出：每对的第二个序号（可传 NULL）
+ * @param max_pairs 最多输出几对
+ * @return 实际找到几对
+ */
+int task_conflict_pairs(int *out_a, int *out_b, int max_pairs);
+
 /** 取一条任务。 */
 esp_err_t task_get(uint32_t id, task_t *out);
 

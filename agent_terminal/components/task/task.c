@@ -586,6 +586,85 @@ bool task_has_conflict(void)
     return conflict;
 }
 
+/**
+ * @brief 这条需求是不是整条都暂停了（暂停了就别再报它的冲突）。
+ *
+ * 调用方持有锁。
+ */
+static bool group_paused(int idx)
+{
+    for (int i = 0; i < s_queue[idx].task_count; i++) {
+        uint32_t rid = s_queue[idx].task_ids[i];
+        for (int j = 0; j < s_count; j++) {
+            if (s_tasks[j].id == rid) {
+                if (s_tasks[j].state != TASK_ST_PAUSED) {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief 两条需求之间有没有互相打架的任务。
+ *
+ * 组里只要有一条规则跟对方打架，这两条需求就算冲突。
+ * 调用方持有锁。
+ */
+static bool groups_oppose(int ia, int ib)
+{
+    for (int i = 0; i < s_queue[ia].task_count; i++) {
+        uint32_t ra = s_queue[ia].task_ids[i];
+        for (int j = 0; j < s_queue[ib].task_count; j++) {
+            uint32_t rb = s_queue[ib].task_ids[j];
+            for (int x = 0; x < s_count; x++) {
+                if (s_tasks[x].id != ra) {
+                    continue;
+                }
+                for (int y = 0; y < s_count; y++) {
+                    if (s_tasks[y].id != rb) {
+                        continue;
+                    }
+                    if (arb_tasks_oppose(&s_tasks[x], &s_tasks[y])) {
+                        return true;
+                    }
+                    break;
+                }
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+int task_conflict_pairs(int *out_a, int *out_b, int max_pairs)
+{
+    if (out_a == NULL || out_b == NULL || max_pairs <= 0) {
+        return 0;
+    }
+    int n = 0;
+
+    task_lock();
+    /* 需求为单位：同一条需求底下的几条规则是「一个需求」，不跟自己对打。
+       所以按需求组两两比 —— 组里只要有一条规则跟对方打架，这组就算有冲突。 */
+    for (int i = 0; i < s_queue_count && n < max_pairs; i++) {
+        for (int j = i + 1; j < s_queue_count && n < max_pairs; j++) {
+            if (group_paused(i) || group_paused(j)) {
+                continue; /* 已暂停的不算（用户手动让位了） */
+            }
+            if (groups_oppose(i, j)) {
+                out_a[n] = i + 1; /* 任务栏序号（1 起，给人看的） */
+                out_b[n] = j + 1;
+                n++;
+            }
+        }
+    }
+    task_unlock();
+    return n;
+}
+
 esp_err_t task_get_at(int index, task_t *out)
 {
     if (out == NULL) {

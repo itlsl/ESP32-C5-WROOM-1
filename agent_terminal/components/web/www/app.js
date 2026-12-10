@@ -503,19 +503,42 @@ function esc(s) {
  * 卡片上只放「什么时候做」和「做什么」：类型徽章标着「定时 / 条件 / 流程」，
  * 需求里的每个分支（规则）作为卡片里的一行，写成「具体时刻 + 动作」。
  * 不显示用户原话 —— 「一分钟后关闭继电器」这种相对说法看了会犯迷糊。
+ *
+ * 黄色框（hero-net）在有冲突时改成冲突提示：「⚠️ 1×2、3×4」——
+ * 数字是任务栏序号，一眼看出哪两条任务在抢同一个硬件。
  */
 function renderTasks(d) {
   const hero = $('taskHeroTitle');
   const list = $('taskList');
+  const note = $('taskHeroNote');
   if (!hero || !list) {
     return;
   }
+  /* 冲突的序号集合：用来给打架的卡片加个标记 */
+  const clash = new Set();
+  (d.conflicts || []).forEach((p) => {
+    clash.add(p.a);
+    clash.add(p.b);
+  });
+  const pairs = (d.conflicts || [])
+    .map((p) => p.a + '×' + p.b)
+    .join('、');
+
   if (!d.tasks.length) {
     hero.textContent = '暂无任务';
     list.innerHTML = '';
+    if (note) {
+      note.textContent = '在会话里跟智能体说，它会替你记下';
+    }
     return;
   }
   hero.textContent = d.tasks.length + ' 条任务';
+  if (note) {
+    note.textContent = pairs
+      ? '⚠️ 冲突：' + pairs
+      : '在会话里跟智能体说，它会替你记下';
+    note.classList.toggle('hero-warn', !!pairs);
+  }
   list.innerHTML = d.tasks.map((t) => {
     const paused = t.state === '已暂停';
     /* 徽章：类型（定时/条件/流程）+ 生命周期（一次性/循环） */
@@ -534,7 +557,7 @@ function renderTasks(d) {
         + '<span class="task-when">' + esc(when) + '</span>'
         + '<span class="task-act">' + esc(r.act_text || r.desc) + '</span></li>';
     }).join('');
-    return '<div class="task-item">'
+    return '<div class="task-item' + (clash.has(t.seq) ? ' task-clash' : '') + '">'
       + '<div class="task-main">'
       + '<div class="task-title">' + badges
       + '<span class="task-seq">' + (t.seq || 0) + '</span></div>'

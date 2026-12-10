@@ -722,6 +722,19 @@ static esp_err_t tasks_get(httpd_req_t *req)
         cJSON_AddItemToArray(arr, item);
     }
 
+    /* 互相打架的需求对：黄色框里显示「1×2」这样。
+     * 序号用任务栏里的序号（跟卡片上显示的数字一致），不是内部组号。 */
+    int pair_a[TASK_GROUP_MAX];
+    int pair_b[TASK_GROUP_MAX];
+    int n_pairs = task_conflict_pairs(pair_a, pair_b, TASK_GROUP_MAX);
+    cJSON *conflicts = cJSON_AddArrayToObject(root, "conflicts");
+    for (int i = 0; i < n_pairs; i++) {
+        cJSON *pair = cJSON_CreateObject();
+        cJSON_AddNumberToObject(pair, "a", pair_a[i]);
+        cJSON_AddNumberToObject(pair, "b", pair_b[i]);
+        cJSON_AddItemToArray(conflicts, pair);
+    }
+
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (json == NULL) {

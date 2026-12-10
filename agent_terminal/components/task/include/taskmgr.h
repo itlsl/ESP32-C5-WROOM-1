@@ -368,6 +368,27 @@ esp_err_t task_modify_group(uint32_t group_id, const task_modify_t *mod,
 esp_err_t task_set_group_paused(uint32_t group_id, bool paused);
 
 /**
+ * @brief 用户手动改了某个资源：把会把它改回去的**需求整条**暂停。
+ *
+ * 手动把继电器 1 设成通电之后，任务栏里那些「要关继电器 1」的任务下一秒
+ * 就会抢回去 —— 暂停它们，用户的手动操作才留得住。
+ *
+ * 暂停的单位是**需求**（任务栏里的一张卡片），不是单条规则：
+ * 一条需求底下的几条规则是一句话拆出来的，暂停半条用户看不懂。
+ *
+ * 不动的：不要这个资源的、要的值跟手动一样的、已经暂停过的。
+ * 暂停不了的：正在执行的流程（它正站在某一步中间，继电器已经动了）。
+ *
+ * @param res        资源（`arb_res_id_t`）
+ * @param value      手动设的值（继电器 0/1，背光 0~100）
+ * @param out_paused 输出：暂停了几条需求（可传 NULL）
+ * @param out_text   输出：给用户看的一句话（可传 NULL）
+ * @param out_len    out_text 缓冲长度
+ */
+esp_err_t task_pause_opposed(uint8_t res, uint8_t value,
+                             int *out_paused, char *out_text, size_t out_len);
+
+/**
  * @brief 清空整个任务栏：所有需求、所有规则全部删掉。
  *
  * 用户说「把任务都删了」「全部清空」时走这里 ——

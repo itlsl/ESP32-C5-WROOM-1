@@ -740,3 +740,36 @@ arb_result_t arb_task_result(uint32_t task_id, const arb_decision_t *dec,
     }
     return ARB_RESULT_SAME; /* 跟赢家要的是同一个值 */
 }
+
+/**
+ * @brief 这条任务会不会把某个资源改成跟 value 不一样的值。
+ *
+ * 给「用户手动操作」用：手动把继电器 1 设成通电之后，要判断任务栏里
+ * 哪些任务会把它改回去 —— 那些任务得暂停，否则用户刚点完，下一秒就被
+ * 任务抢回去了。
+ *
+ * 「也要通电」的任务不算（值一样，不冲突）；不碰这个资源的也不算。
+ * 流程任务看每一步：只要有**任何一步**要的值跟 value 不同就算 ——
+ * 「开灯→等1分钟→关灯」这种迟早会把用户手动设的状态改掉。
+ *
+ * @param t     任务
+ * @param res   arb_res_id_t
+ * @param value 手动设的值（继电器 0/1，背光 0~100）
+ */
+bool arb_task_opposes(const task_t *t, uint8_t res, uint8_t value)
+{
+    if (t == NULL) {
+        return false;
+    }
+    if (t->type != TASK_TYPE_FLOW) {
+        uint8_t v;
+        return action_value(&t->action, res, &v) && v != value;
+    }
+    for (int i = 0; i < t->step_count && i < TASK_STEP_MAX; i++) {
+        uint8_t v;
+        if (action_value(&t->steps[i].act, res, &v) && v != value) {
+            return true;
+        }
+    }
+    return false;
+}

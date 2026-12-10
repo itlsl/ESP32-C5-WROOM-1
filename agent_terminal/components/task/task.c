@@ -1988,6 +1988,111 @@ esp_err_t task_set_group_paused(uint32_t group_id, bool paused)
     return err;
 }
 
+esp_err_t task_pause_opposed(uint8_t res, uint8_t value,
+                             int *out_paused, char *out_text, size_t out_len)
+{
+    if (out_paused != NULL) {
+        *out_paused = 0;
+    }
+    if (out_text != NULL && out_len > 0) {
+        out_text[0] = '\0';
+    }
+
+    char titles[TASK_GROUP_MAX][TASK_TITLE_MAX];
+    int n_titles = 0;
+    char busy[TASK_TITLE_MAX]; /* 正在跑、暂停不了的流程 */
+    int n_busy = 0;
+
+    task_lock();
+    for (int i = 0; i < s_queue_count; i++) {
+        /* 这张卡片底下的规则里，有没有会把这个资源改成别的值的；
+         * 顺便看有没有正在跑的流程（那种暂停不了）。 */
+        bool opposes = false;
+        bool running = false;
+        bool all_paused = true;
+
+        for (int k = 0; k < s_queue[i].task_count; k++) {
+            uint32_t rid = s_queue[i].task_ids[k];
+            for (int j = 0; j < s_count; j++) {
+                if (s_tasks[j].id != rid) {
+                    continue;
+                }
+                if (arb_task_opposes(&s_tasks[j], res, value)) {
+                    opposes = true;
+                }
+                if (s_tasks[j].state == TASK_ST_RUNNING) {
+                    running = true;
+                }
+                if (s_tasks[j].state != TASK_ST_PAUSED) {
+                    all_paused = false;
+                }
+                break;
+            }
+        }
+
+        if (!opposes) {
+            continue; /* 它不改这个资源 / 要的值跟手动一致 → 不冲突，不动 */
+        }
+        if (all_paused) {
+            continue; /* 之前已经暂停过了，不重复提示 */
+        }
+        if (running) {
+            /* 流程正站在某一步中间，继电器已经动了，停不下来 */
+            if (n_busy == 0) {
+                copy_text(busy, sizeof(busy), s_queue[i].title);
+            }
+            n_busy++;
+            continue;
+        }
+        if (task_set_group_paused_locked(s_queue[i].group_id, true) == ESP_OK &&
+            n_titles < TASK_GROUP_MAX) {
+            copy_text(titles[n_titles], sizeof(titles[n_titles]), s_queue[i].title);
+            n_titles++;
+        }
+    }
+    task_unlock();
+
+    if (n_titles > 0) {
+        task_flush_pending(); /* NVS 写在锁外 */
+    }
+
+    if (out_paused != NULL) {
+        *out_paused = n_titles;
+    }
+    if (out_text == NULL || out_len == 0 || (n_titles == 0 && n_busy == 0)) {
+        return ESP_OK;
+    }
+
+    /* 拼一句人话：「你手动把继电器 1 设为通电，已暂停 2 条会改它的任务：「A」「B」」 */
+    const char *rname = arb_res_name(res);
+    char buf[320];
+    int n = 0;
+    if (n_titles > 0) {
+        n = snprintf(buf, sizeof(buf),
+                     "⏸ 你手动把%s 设为%s，已暂停 %d 条会改它的任务：",
+                     rname, (res == ARB_RES_BACKLIGHT) ? "这个亮度" : (value ? "通电" : "断开"),
+                     n_titles);
+        for (int i = 0; i < n_titles && n > 0 && (size_t)n < sizeof(buf); i++) {
+            n += snprintf(buf + n, sizeof(buf) - (size_t)n, "「%s」", titles[i]);
+        }
+        if (n > 0 && (size_t)n < sizeof(buf)) {
+            snprintf(buf + n, sizeof(buf) - (size_t)n, "。想恢复去任务栏点恢复。");
+        }
+    } else {
+        buf[0] = '\0';
+    }
+    if (n_busy > 0) {
+        size_t len = strlen(buf);
+        if (len + 64 < sizeof(buf)) {
+            snprintf(buf + len, sizeof(buf) - len,
+                     "%s另有 %d 条正在执行中，暂停不了（「%s」）。",
+                     len > 0 ? "" : "⏸ ", n_busy, busy);
+        }
+    }
+    copy_text(out_text, out_len, buf);
+    return ESP_OK;
+}
+
 bool task_snapshot(uint32_t id, task_t *out)
 {
     if (out == NULL) {

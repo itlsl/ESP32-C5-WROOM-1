@@ -200,6 +200,15 @@ void arb_unfreeze_all(void);
 /** 一个任务会动到哪些资源（流程任务看每一步）。 */
 bool arb_task_touches(const task_t *t, uint8_t res);
 
+/**
+ * @brief 这条任务会不会把某个资源改成跟 value 不一样的值。
+ *
+ * 给「用户手动操作」用：手动把继电器 1 设成通电之后，要找出哪些任务会把它
+ * 改回去 —— 那些任务得暂停。「也要通电」的不算（值一样，不冲突）。
+ * 流程任务看每一步：任何一步要的值不同就算。
+ */
+bool arb_task_opposes(const task_t *t, uint8_t res, uint8_t value);
+
 /** 两条任务会不会抢同一个输出。 */
 bool arb_tasks_conflict(const task_t *a, const task_t *b);
 

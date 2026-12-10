@@ -14,6 +14,7 @@
 
 #include "agent.h"
 #include "app.h"
+#include "arb.h"
 #include "bsp.h"
 #include "cJSON.h"
 #include "esp_app_format.h"
@@ -576,17 +577,29 @@ static esp_err_t relay_post(httpd_req_t *req)
 
     int id = atoi(id_s);
     bool on = (on_s[0] == '1');
+    uint8_t res;
     if (id == 1) {
         relay_set(RELAY_1, on);
+        res = ARB_RES_RELAY_1;
     } else if (id == 2) {
         relay_set(RELAY_2, on);
+        res = ARB_RES_RELAY_2;
     } else {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "id 只能是 1 或 2");
         return ESP_FAIL;
     }
 
+    /* 手动操作优先：把任务栏里会把它改回去的需求整条暂停，
+     * 否则用户刚点完，下一秒就被任务抢回去。恢复由用户自己去任务栏点。 */
+    char note[320];
+    int paused = 0;
+    task_pause_opposed(res, on ? 1 : 0, &paused, note, sizeof(note));
+
+    char json[448];
+    snprintf(json, sizeof(json), "{\"ok\":true,\"paused\":%d,\"note\":\"%s\"}",
+             paused, note);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"ok\":true}");
+    return httpd_resp_sendstr(req, json);
 }
 
 /* ---------------------------------------------------------------- 任务 */

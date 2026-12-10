@@ -12,6 +12,15 @@ extern "C" {
 #endif
 
 /**
+ * @brief 眼睛颜色。
+ *
+ * 白 = 任务栏是空的；绿 = 有任务且都不打架；红 = 有任务在抢同一个硬件。
+ */
+#define UI_EYE_WHITE  0
+#define UI_EYE_GREEN  1
+#define UI_EYE_RED    2
+
+/**
  * @brief 仪表盘要显示的一屏状态。
  */
 typedef struct {
@@ -27,6 +36,12 @@ typedef struct {
     float temperature;    /*!< 温度（摄氏度） */
     bool temp_valid;     /*!< 温度读数是否有效（无效时显示 "--"） */
     bool relay_on[2];     /*!< 两路继电器通断 */
+    /**
+     * @brief 眼睛颜色：0 = 白（无任务）、1 = 绿（有任务且都不冲突）、2 = 红（有冲突）。
+     *
+     * 用数字而不是 enum，是为了不把 ui_draw.h 拖进 taskmgr.h 的依赖里。
+     */
+    uint8_t eye_color;    /*!< 眼睛颜色（0 白 / 1 绿 / 2 红） */
 } ui_state_t;
 
 /** 分区合成一次刷多少行（10 行 = 7,200 字节）。

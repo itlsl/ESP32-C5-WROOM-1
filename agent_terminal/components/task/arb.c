@@ -773,3 +773,40 @@ bool arb_task_opposes(const task_t *t, uint8_t res, uint8_t value)
     }
     return false;
 }
+
+/**
+ * @brief 两条任务会不会「互相打架」—— 动同一硬件、要相反的值。
+ *
+ * 比 `arb_tasks_conflict()` 宽：那个还要比时间（条件×定时判不出来就放弃），
+ * 这个**只问「会不会抢」**。给 UI 用：用户看到两条任务都在动同一路继电器、
+ * 还要相反的值，就该知道这里有隐患 —— 眼睛变红。
+ *
+ * 同一条需求底下的几条规则不算（那是「低于25度开、高于28度关」这种
+ * 恒温器的两个分支，本来就靠阈值分开，不该报冲突）。
+ *
+ * @param a 任务 a
+ * @param b 任务 b
+ */
+bool arb_tasks_oppose(const task_t *a, const task_t *b)
+{
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    if (a->group_id == b->group_id) {
+        return false; /* 同一条需求的分支，不算打架 */
+    }
+    for (int r = 0; r < ARB_RES_COUNT; r++) {
+        if (!arb_task_touches(a, (uint8_t)r) || !arb_task_touches(b, (uint8_t)r)) {
+            continue;
+        }
+        uint8_t va;
+        uint8_t vb;
+        if (!task_value_on(a, (uint8_t)r, &va) || !task_value_on(b, (uint8_t)r, &vb)) {
+            return true; /* 说不准要的是哪个值 → 保守当成会打架 */
+        }
+        if (va != vb) {
+            return true; /* 一开一关 = 会抢 */
+        }
+    }
+    return false;
+}

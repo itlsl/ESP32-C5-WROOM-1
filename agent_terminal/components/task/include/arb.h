@@ -213,6 +213,17 @@ bool arb_task_opposes(const task_t *t, uint8_t res, uint8_t value);
 bool arb_tasks_conflict(const task_t *a, const task_t *b);
 
 /**
+ * @brief 两条任务会不会「互相打架」—— 动同一硬件、要相反的值。
+ *
+ * 比 `arb_tasks_conflict()` 宽：那个还要比时间（条件×定时判不出来就放弃），
+ * 这个**只问「会不会抢」**。给 UI 用：两条任务都在动同一路继电器、还要相反的
+ * 值，眼睛就该变红提醒用户。
+ *
+ * 同一条需求底下的几条规则不算（恒温器的两个分支，本来就靠阈值分开）。
+ */
+bool arb_tasks_oppose(const task_t *a, const task_t *b);
+
+/**
  * @brief 找出会跟新任务抢同一个输出的既有任务。
  *
  * @param new_task 新任务

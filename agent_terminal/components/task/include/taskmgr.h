@@ -631,6 +631,17 @@ int64_t task_next_due(const task_t *t, int64_t now);
 /** 当前任务条数（含已完成与暂停的）。 */
 int task_count(void);
 
+/**
+ * @brief 任务栏里现在有没有互相打架的任务。
+ *
+ * 「打架」= 两条任务动同一个硬件、还要相反的值（不管时间能不能撞上 ——
+ * 条件任务跟定时任务撞不撞本来就算不准）。同一条需求底下的几条规则不算。
+ *
+ * 给 UI 用：眼睛变红表示「这里有隐患，得人工看看」。
+ * 已暂停的任务不参与 —— 用户都手动让它让位了，不用再红。
+ */
+bool task_has_conflict(void);
+
 /** 取一条任务。 */
 esp_err_t task_get(uint32_t id, task_t *out);
 

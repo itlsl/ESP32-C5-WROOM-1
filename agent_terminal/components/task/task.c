@@ -563,6 +563,29 @@ int task_count(void)
     return n;
 }
 
+bool task_has_conflict(void)
+{
+    task_lock();
+    bool conflict = false;
+    for (int i = 0; i < s_count && !conflict; i++) {
+        /* 已暂停的任务不算 —— 用户都手动让它让位了，眼睛不用再红 */
+        if (s_tasks[i].state == TASK_ST_PAUSED) {
+            continue;
+        }
+        for (int j = i + 1; j < s_count; j++) {
+            if (s_tasks[j].state == TASK_ST_PAUSED) {
+                continue;
+            }
+            if (arb_tasks_oppose(&s_tasks[i], &s_tasks[j])) {
+                conflict = true;
+                break;
+            }
+        }
+    }
+    task_unlock();
+    return conflict;
+}
+
 esp_err_t task_get_at(int index, task_t *out)
 {
     if (out == NULL) {

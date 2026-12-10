@@ -494,15 +494,26 @@ static void draw_network(uint16_t *fb, const ui_state_t *st)
  *
  * 眼睛高度由 `st->eye_ry` 决定 —— UI 任务眨眼时把它逐帧改小，
  * 画出来的就是「睁 → 闭 → 睁」。
+ *
+ * **眼睛颜色跟着任务栏的状态走**（`st->eye_color`）：
+ *   - 白：任务栏里没有任务（闲着）
+ *   - 绿：有任务，而且没有互相打架的
+ *   - 红：有任务，而且有两条在抢同一个硬件、还要相反的值
  */
 static void draw_logo(uint16_t *fb, const ui_state_t *st)
 {
     int ry = (st->eye_ry > 0) ? st->eye_ry : UI_LOGO_EYE_RY;
+    uint16_t eye = C_TEXT; /* 白：没有任务 */
+    if (st->eye_color == UI_EYE_GREEN) {
+        eye = C_GREEN;
+    } else if (st->eye_color == UI_EYE_RED) {
+        eye = C_RED;
+    }
 
     fb_glow(fb, 90, 166, 108, C_BLUE, 30);
     fb_ring(fb, 90.0f, 166.0f, 52.0f, C_BLUE, 255, 1.6f);
-    fb_ellipse(fb, 90 - UI_LOGO_EYE_DX, UI_LOGO_EYE_Y, UI_LOGO_EYE_RX, ry, C_TEXT);
-    fb_ellipse(fb, 90 + UI_LOGO_EYE_DX, UI_LOGO_EYE_Y, UI_LOGO_EYE_RX, ry, C_TEXT);
+    fb_ellipse(fb, 90 - UI_LOGO_EYE_DX, UI_LOGO_EYE_Y, UI_LOGO_EYE_RX, ry, eye);
+    fb_ellipse(fb, 90 + UI_LOGO_EYE_DX, UI_LOGO_EYE_Y, UI_LOGO_EYE_RX, ry, eye);
     /* logo 下面显示当前模型的品牌名（MiniMax / DeepSeek / GLM / Kimi …） */
     fb_text_center(fb, UI_FONT_S16, 90, 249, st->brand, C_TEXT2, 3);
 }

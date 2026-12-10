@@ -202,6 +202,13 @@ typedef struct {
     int64_t next_due_at;/**< 定时任务：下一次到期时刻（已算好） */
     uint8_t next_state; /**< 定时任务：跑完之后的新状态 */
     uint8_t once;       /**< 1 = 一次性任务 */
+    /**
+     * @brief 流程任务**整个走完**了。
+     *
+     * 流程的「一次性」不是「执行了一步」—— 是「整串动作都做完了」。
+     * 中途执行某一步不算完（那流程还在进行中，卡在下一步等条件）。
+     */
+    uint8_t finished;
 } pending_t;
 
 static pending_t s_pending[TASK_MAX];
@@ -573,9 +580,11 @@ static void collect_flow(task_t *t, int64_t now, float temp, bool temp_ok)
     memset(&p, 0, sizeof(p));
     p.task_id = t->id;
     p.type = TASK_TYPE_FLOW;
-    /* 「每天几点」的流程是循环的 —— 走完一遍明天还要再来一遍，
-       不能当成「只做一次」给撤了。 */
-    p.once = (task_is_once(t) && t->daily_hour == 0xFF) ? 1 : 0;
+    /* 流程**不用** once 标记：once 的意思是「执行完就撤」，而流程是
+     * 「整串动作走完才撤」—— 中途执行某一步不算完（它还在等下一步）。
+     * 一次性流程走完之后由 apply_won() 置 finished，阶段 4 再撤。
+     * 「每天几点」的流程是循环的，走完明天还要再来一遍，更不能撤。 */
+    p.once = 0;
     pend_add(&p);
 }
 
@@ -587,7 +596,7 @@ static void collect_flow(task_t *t, int64_t now, float temp, bool temp_ok)
  * @param t 任务（调用方持有锁）
  * @param p 这一轮的待办
  */
-static void apply_won(task_t *t, const pending_t *p, int64_t now)
+static void apply_won(task_t *t, pending_t *p, int64_t now)
 {
     t->run_count++;
     t->last_run_at = now;
@@ -621,6 +630,9 @@ static void apply_won(task_t *t, const pending_t *p, int64_t now)
         t->cur_step++;
         if (t->cur_step >= t->step_count) {
             flow_finished(t, now, true);
+            /* 整串动作都做完了 —— 一次性流程这时才撤（阶段 4 看这个标志）。
+               中途执行某一步不算完，流程还在等下一步。 */
+            p->finished = 1;
             return;
         }
         t->due_at = now + t->steps[t->cur_step].wait_sec;
@@ -650,6 +662,13 @@ static void apply_won(task_t *t, const pending_t *p, int64_t now)
  */
 static bool apply_lost(task_t *t, const pending_t *p, int64_t now)
 {
+    /* 流程任务输了一步 → **卡在当前步等**，不删。
+     * 流程还没走完，它有「下一步」；删了就等于中途夭折。
+     * （配置期删旧流程是另一回事 —— 那是还没开始的新需求让位。） */
+    if (p->type == TASK_TYPE_FLOW) {
+        return false;
+    }
+
     /* 输家是一次性任务就删（它没有下一次了），循环任务留着等下一轮。
      * 判据只有这一条，配置期（resolve_conflicts_locked）走的是同一个函数，
      * 所以「建任务时删掉的」和「跑起来输掉的」永远一致。 */
@@ -881,8 +900,10 @@ static void tick_task(void *arg)
                 p->outcome = PEND_NONE;
             }
 
-            /* 一次性任务：赢了才撤 */
-            if (p->once && r == ARB_RESULT_WON) {
+            /* 一次性任务：赢了才撤。
+               流程任务走 `finished` 那条路 —— 它是「整串走完」才算完，
+               执行了中间某一步不算（那流程还在进行中）。 */
+            if (r == ARB_RESULT_WON && (p->once || p->finished)) {
                 note_push(NOTE_DONE, t->title);
                 task_delete_deferred(p->task_id);
                 continue;

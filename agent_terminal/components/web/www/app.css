@@ -923,6 +923,47 @@ select:focus-visible {
   line-height: 1.5;
 }
 
+/* 叶子任务：默认收起，点卡片主体才展开 */
+.task-leaves {
+  display: none;
+  margin: 6px 0 2px;
+  padding: 8px 10px;
+  list-style: none;
+  background: var(--surface-soft);
+  border-left: 2px solid var(--hairline);
+  border-radius: 0 8px 8px 0;
+  /* 一片叶子一行，放不下就横向滚 —— 括号绝不能被拆到两行 */
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.task-item.task-open .task-leaves {
+  display: block;
+}
+
+.task-leaf {
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--slate);
+  /* 不换行：「（」和「）」必须在同一行 */
+  white-space: nowrap;
+}
+
+.task-leaves-none {
+  font-size: 12px;
+  color: var(--slate);
+  white-space: nowrap;
+}
+
+/* 「点击查看叶子任务」的提示 */
+.task-hint {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--slate);
+  opacity: 0.75;
+}
+
 /* 循环任务的规律小标（每天一次 / 每30分钟一次） */
 .task-loop {
   margin-right: 6px;

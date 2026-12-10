@@ -848,6 +848,151 @@ void task_describe_when(const task_t *t, char *out, size_t len)
     describe_when(t, out, len);
 }
 
+/* ---------------------------------------------------------------- 叶子 */
+
+/**
+ * @brief 把一个动作填成叶子。
+ *
+ * @param t0/t1  定时叶子的生效时段；条件叶子传 0
+ * @param timed  1 = 定时叶子，0 = 条件叶子
+ */
+static void leaf_fill(task_leaf_t *l, const task_action_t *a, int64_t t0, int64_t t1,
+                      uint8_t timed, uint8_t has_cond, uint8_t cond_above,
+                      float cond_temp, uint8_t step_index)
+{
+    memset(l, 0, sizeof(*l));
+    l->timed = timed;
+    l->has_cond = has_cond;
+    l->cond_above = cond_above;
+    l->cond_temp = cond_temp;
+    l->step_index = step_index;
+    l->t0 = t0;
+    l->t1 = t1;
+
+    switch (a->act) {
+    case TASK_ACT_RELAY:
+        l->value = a->relay_on ? 1 : 0;
+        if (a->relay_ch == RELAY_CH_ALL) {
+            l->res = ARB_RES_RELAY_1;
+        } else {
+            l->res = (a->relay_ch == 1) ? ARB_RES_RELAY_1 : ARB_RES_RELAY_2;
+        }
+        break;
+    case TASK_ACT_BACKLIGHT:
+        l->res = ARB_RES_BACKLIGHT;
+        l->value = (a->duty < 0) ? 0 : ((a->duty > 100) ? 100 : (uint8_t)a->duty);
+        break;
+    default:
+        break;
+    }
+}
+
+/**
+ * @brief 流程任务的触发时刻。
+ *
+ * 流程的时间线是累加的：步骤 k 的执行时刻 = 触发时刻 + Σ(wait_sec[0..k])。
+ *
+ * 还没跑的时候 `due_at` 就是触发时刻；正在跑的时候 `due_at` 是**下一步**的
+ * 执行时刻，要倒推回触发时刻。
+ */
+static int64_t flow_trigger_at(const task_t *t)
+{
+    if (t->state == TASK_ST_RUNNING) {
+        int64_t trigger = t->due_at;
+        int upto = t->cur_step;
+        if (upto >= t->step_count) {
+            upto = t->step_count - 1;
+        }
+        for (int i = 0; i <= upto && i < TASK_STEP_MAX; i++) {
+            trigger -= t->steps[i].wait_sec;
+        }
+        return trigger;
+    }
+    return t->due_at; /* PENDING：due_at 就是触发时刻 */
+}
+
+/**
+ * @brief 把一个动作展开成叶子（一个硬件一片）。
+ *
+ * @param a          动作
+ * @param t0/t1      定时叶子的生效时段
+ * @param timed      1 = 定时叶子，0 = 条件叶子
+ * @param has_cond   这一步带条件吗
+ * @param cond_above 1 = 高于阈值
+ * @param cond_temp  条件阈值
+ * @param step_index 流程第几步
+ * @param out        输出数组
+ * @param max        还能装几片
+ * @return 写进去几片
+ */
+static int leaf_expand_action(const task_action_t *a, int64_t t0, int64_t t1, uint8_t timed,
+                              uint8_t has_cond, uint8_t cond_above, float cond_temp,
+                              uint8_t step_index, task_leaf_t *out, int max)
+{
+    if (a->act == TASK_ACT_RELAY) {
+        if (a->relay_ch == RELAY_CH_ALL) {
+            if (max > 0) {
+                leaf_fill(&out[0], a, t0, t1, timed, has_cond, cond_above, cond_temp, step_index);
+                out[0].res = ARB_RES_RELAY_1;
+            }
+            if (max > 1) {
+                leaf_fill(&out[1], a, t0, t1, timed, has_cond, cond_above, cond_temp, step_index);
+                out[1].res = ARB_RES_RELAY_2;
+            }
+            return (max > 1) ? 2 : 1;
+        }
+        if (max > 0) {
+            leaf_fill(&out[0], a, t0, t1, timed, has_cond, cond_above, cond_temp, step_index);
+        }
+        return 1;
+    }
+    if (a->act == TASK_ACT_BACKLIGHT) {
+        if (max > 0) {
+            leaf_fill(&out[0], a, t0, t1, timed, has_cond, cond_above, cond_temp, step_index);
+        }
+        return 1;
+    }
+    return 0; /* 提醒：不碰硬件，没有叶子 */
+}
+
+int task_leaves(const task_t *t, task_leaf_t *out, int max)
+{
+    if (t == NULL || out == NULL || max <= 0) {
+        return 0;
+    }
+    int n = 0;
+
+    if (t->type != TASK_TYPE_FLOW) {
+        if (t->type == TASK_TYPE_COND) {
+            /* 条件任务：条件成立期间一直生效，没有确切的起止时刻 */
+            n = leaf_expand_action(&t->action, 0, 0, 0, 1, t->cond_above, t->cond_temp, 0,
+                                   out, max);
+        } else {
+            /* 定时任务：到点写入一次，那一秒的窗口 */
+            n = leaf_expand_action(&t->action, t->due_at, t->due_at + 1, 1, 0, 0, 0.0f, 0,
+                                   out, max);
+        }
+        return n;
+    }
+
+    /* 流程任务：每步一片。步不带条件 = 定时叶子，带条件 = 条件叶子。 */
+    int64_t trigger = flow_trigger_at(t);
+    int64_t acc = trigger;
+    for (int i = 0; i < t->step_count && i < TASK_STEP_MAX && n < max; i++) {
+        const task_step_t *s = &t->steps[i];
+        acc += s->wait_sec; /* 这一步的执行时刻 */
+
+        if (s->has_cond) {
+            n += leaf_expand_action(&s->act, 0, 0, 0, 1, s->cond_above, s->cond_temp,
+                                    (uint8_t)i, out + n, max - n);
+        } else {
+            n += leaf_expand_action(&s->act, acc, acc + 1, 1, 0, 0, 0.0f, (uint8_t)i, out + n,
+                                    max - n);
+        }
+    }
+    return n;
+}
+
 bool task_is_once(const task_t *t)
 {
     if (t == NULL) {

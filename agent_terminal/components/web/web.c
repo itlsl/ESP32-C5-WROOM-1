@@ -620,6 +620,26 @@ static void format_due(int64_t epoch, char *out, size_t len)
 }
 
 /**
+ * @brief 叶子任务的时间戳 —— **精确到秒**。
+ *
+ * 跟 `format_due()` 的区别：那个只到分钟（给任务列表的行用），
+ * 叶子的时间区间要精确到秒 ——「2026-12-10 15:32:00~15:32:01」差一秒就分不清。
+ */
+static void format_leaf_time(int64_t epoch, char *out, size_t len)
+{
+    out[0] = '\0';
+    if (epoch <= 0) {
+        return;
+    }
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    if (localtime_r(&t, &tmv) == NULL) {
+        return;
+    }
+    strftime(out, len, "%Y-%m-%d %H:%M:%S", &tmv);
+}
+
+/**
  * 任务列表 —— **按需求组**输出。
  *
  * 一个用户需求 = 一张卡片。组里的几条规则（分支）作为卡片里的行。
@@ -714,6 +734,35 @@ static esp_err_t tasks_get(httpd_req_t *req)
             task_describe_action(&t, act_text, sizeof(act_text));
             cJSON_AddStringToObject(rule, "when_text", when_text);
             cJSON_AddStringToObject(rule, "act_text", act_text);
+
+            /* 叶子：这条规则拆到最小时的执行单元。
+               （哪个硬件、要什么值、什么时候生效、什么条件） */
+            task_leaf_t leaves[TASK_LEAF_MAX];
+            int n_leaves = task_leaves(&t, leaves, TASK_LEAF_MAX);
+            cJSON *leaf_arr = cJSON_AddArrayToObject(rule, "leaves");
+            for (int li = 0; li < n_leaves; li++) {
+                cJSON *leaf = cJSON_CreateObject();
+                cJSON_AddStringToObject(leaf, "res", arb_res_name(leaves[li].res));
+                cJSON_AddNumberToObject(leaf, "value", leaves[li].value);
+                cJSON_AddBoolToObject(leaf, "timed", leaves[li].timed != 0);
+                cJSON_AddNumberToObject(leaf, "step", leaves[li].step_index);
+                if (leaves[li].timed) {
+                    char t0[24] = "";
+                    char t1[24] = "";
+                    format_leaf_time(leaves[li].t0, t0, sizeof(t0));
+                    format_leaf_time(leaves[li].t1, t1, sizeof(t1));
+                    cJSON_AddStringToObject(leaf, "t0", t0);
+                    cJSON_AddStringToObject(leaf, "t1", t1);
+                }
+                if (leaves[li].has_cond) {
+                    char cond[48];
+                    snprintf(cond, sizeof(cond), "温度%s%.1f℃",
+                             leaves[li].cond_above ? "高于" : "低于",
+                             (double)leaves[li].cond_temp);
+                    cJSON_AddStringToObject(leaf, "cond", cond);
+                }
+                cJSON_AddItemToArray(leaf_arr, leaf);
+            }
 
             cJSON_AddItemToArray(rules, rule);
         }

@@ -1215,7 +1215,7 @@ CONFIG_AGENT_TIME_URL="http://www.baidu.com/"
 # 继电器
 #
 # default:
-CONFIG_RELAY_MAX_ON_SEC=600
+CONFIG_RELAY_MAX_ON_SEC=0
 # end of 继电器
 
 #

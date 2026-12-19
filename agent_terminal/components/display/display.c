@@ -270,8 +270,9 @@ esp_err_t display_init(void)
 {
     ESP_RETURN_ON_FALSE(s_panel == NULL, ESP_ERR_INVALID_STATE, TAG, "显示屏已初始化");
 
-    /* 分块缓冲（40 行 / 28.8KB）改成**按需申请**：整屏 UI 自己带一块常驻缓冲，
-     * 用不到 fill_rect / draw_area 的时候这 28.8KB 就留给别的组件。 */
+    /* 分块缓冲改成**按需申请**：整屏 UI 自己带一块常驻缓冲（UI 那块在它的静态区里），
+     * 用不到 fill_rect / draw_area 的时候这份空间就留给别的组件。
+     * 注意分块粒度是 LCD_BLOCK_ROWS = 20 行（360×20×2 = 14.4KB）。 */
     ESP_LOGI(TAG, "面板初始化前剩余堆 %u", (unsigned)esp_get_free_heap_size());
 
     if (s_color_done == NULL) {

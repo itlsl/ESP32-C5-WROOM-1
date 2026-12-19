@@ -5,7 +5,7 @@
 | 组件 | 职责 | 状态 |
 |---|---|---|
 | [bsp](bsp/README.md) | 引脚表、背光 PWM、按键、共享 I2C 总线 | 完成 |
-| [display](display/README.md) | 显示屏（面板驱动 + 背光） | 面板驱动完成，背光待换限流电阻 |
+| [display](display/README.md) | 显示屏（面板驱动 + 背光） | 完成（限流电阻 R15 已换 5.1Ω，满占空比约 60mA，在屏的 IF 规格内） |
 | [sensor](sensor/README.md) | 温度采集（CN1 上的 NTC，ADC1） | 完成，未标定 |
 | [relay](relay/README.md) | 两路继电器 | 完成 |
 | [net](net/README.md) | WiFi APSTA（配网热点 + 外部连接）+ 凭据管理 + captive DNS | 完成，WebSocket 待接 |
@@ -14,7 +14,7 @@
 | [agent](agent/README.md) | 智能体会话编排：设备状态快照 + 历史 + 提问与取回 + **工具调用（白名单与参数判定 = 安全边界）** | 完成 |
 | [task](task/README.md) | 任务：定时 / 条件 / 流程三类，**按需求分组显示**，NVS 持久化 + 1 秒调度 + **资源冲突仲裁** | 完成 |
 | [app](app/README.md) | 会话状态机 | 骨架 |
-| [ui](ui/README.md) | 圆形屏幕 5 分区仪表盘 + 小智页轮播 | 完成 |
+| [ui](ui/README.md) | 圆形屏幕 5 分区仪表盘 + 小智 logo 与眨眼 | 完成（2026-12-04 起去掉了整屏小智页轮播，仪表盘常驻、每秒重画） |
 | [factory_reset](factory_reset/README.md) | 长按 BOOT 键恢复出厂 / 恢复初始口令 | 完成 |
 
 ## 依赖关系

@@ -4,9 +4,9 @@
  *
  * 设计要点：
  * - AP 始终开着，固定 IP 10.10.10.10，手机连上就能打开配网页；
- * - STA 用 NVS 凭据连接（首次用 Kconfig 默认值），断线按 5/10/30/60 秒退避重连；
+ * - STA 用 NVS 凭据连接（首次用 Kconfig 默认值），断线按 5/10/20/40/60 秒退避重连；
  * - 配网提交的凭据「先试后存」：拿到 IP 才写 NVS，20 秒没连上回滚旧凭据；
- * - 发射功率压到 2dBm、开 modem sleep，尽量削掉射频启动/发射的电流尖峰
+ * - 发射功率压到 10dBm、开 modem sleep，尽量削掉射频启动/发射的电流尖峰
  *   （本板 3.3V 供电余量不足，WiFi 校准尖峰曾触发棕断复位）。
  */
 #include "net.h"
@@ -754,7 +754,7 @@ esp_err_t net_init(void)
     ESP_LOGI(TAG, "启动 WiFi，启动前剩余堆 %u", (unsigned)esp_get_free_heap_size());
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    /* 射频启动后再设参数。发射功率 8 = 2dBm，尽量降低电流尖峰；
+    /* 射频启动后再设参数。发射功率 40 = 10dBm，尽量降低电流尖峰；
        modem sleep 降低平均功耗。 */
     ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(WIFI_TX_POWER_10DBM));
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));

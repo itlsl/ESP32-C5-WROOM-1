@@ -83,7 +83,7 @@ void app_main(void)
     ESP_ERROR_CHECK(llm_init());
     ESP_ERROR_CHECK(agent_init());
 
-    /* 屏幕交给 UI 任务：仪表盘页 12 秒（每秒刷新）与小智页 3 秒轮播。
+    /* 屏幕交给 UI 任务：仪表盘常驻，每秒重画一次（眨眼插播）。
      * 必须放在 net_init / llm_init 之后 —— 第一帧就要读时间（net）和模型名（llm，
      * 存在 NVS 里），放前面会让开机的头一秒显示占位符。 */
     ESP_ERROR_CHECK(ui_start());

@@ -1612,7 +1612,7 @@ esp_err_t web_start(void)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    /* 路由条数已经 37 条（静态资源 + API + 登录 + 恢复出厂 + OTA + 强制门户），
+    /* 路由条数已经 39 条（静态资源 + API + 登录 + 恢复出厂 + OTA + 强制门户），
        给到 48 留余量。少了会在注册最后一条时报 ESP_ERR_HTTPD_HANDLERS_FULL，
        web 根本起不来。 */
     config.max_uri_handlers = 48;

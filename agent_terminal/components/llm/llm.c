@@ -594,10 +594,13 @@ static esp_http_client_handle_t conn_take(const char *url)
                （含末尾 '\0'），正好符合 mbedTLS 4.x 判定 PEM 格式的要求。 */
             .cert_pem = s_ca_pem,
             .buffer_size = READ_CHUNK * 2,
-            /* 发送缓冲要装得下整个请求体 —— 请求体装不下时服务端会等一个残缺的
-               body，表现为「模型服务没回话」（网络和服务器都好好的，是本地的锅）。
-               三个任务工具加进来后请求体到 3.4KB 上下，4KB 够用。
-               缓冲每大 1KB 都是堆 —— 堆一碎，握手就拿不到 12KB 连续块。 */
+            /* `buffer_size_tx` **只管请求头缓冲，不管请求体大小** ——
+               IDF 的 esp_http_client_write() 是把数据直接交给 socket 层循环写完的，
+               完全不看这个值（它只用于生成请求头）。所以请求体多大都不会被截断，
+               这里给 2048 就够。
+               ⚠️ 别照着「发送缓冲要装得下整个请求体」去加大它：
+               每大 1KB 都是堆，而堆一碎，握手就拿不到连续大块。
+               真要限制请求体，看 llm_body.h 的 LLM_BODY_MAX。 */
             .buffer_size_tx = 2048,
             /* 让 TCP 层开着 keepalive：服务端把连接关了，本地能早点发现，
                不至于等到下一次请求才发现连接是死的。 */

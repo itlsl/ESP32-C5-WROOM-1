@@ -8,6 +8,15 @@
   一块会听人话、会替你记事、会动手的 ESP32-C5 智能终端
 </p>
 
+<p align="center">
+  <a href="#概述">概述</a> ·
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#硬件设计">硬件设计</a> ·
+  <a href="#软件设计">软件设计</a><br>
+  <a href="#3d-外壳设计">3D 外壳设计</a> ·
+  <a href="#致谢">致谢</a>
+</p>
+
 ---
 
 ## 概述
@@ -232,7 +241,7 @@ agent_terminal/
 
 | 目录 | 干什么 |
 |---|---|
-| [`tools/`](tools/) | `gen_font.py` 生成字体位图、`preview_dashboard.py` 在 PC 上预览版面（改版面不用烧板子） |
+| [`tools/`](tools/) | `gen_font.py` 生成字体位图（**六套字号**：S12/S16/S24/S30/S48 + 等宽 M16）、`preview_dashboard.py` 在 PC 上预览版面（改版面不用烧板子） |
 | [`docs/`](docs/) | README 素材（截图 / 架构图 / 视频）、[`CODE_REVIEW.md`](docs/CODE_REVIEW.md) 全项目审查清单 |
 | [`hardware/`](hardware/) | 原理图 PDF、网表、屏幕模组资料 |
 

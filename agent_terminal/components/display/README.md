@@ -2,7 +2,9 @@
 
 显示屏：ST77916 面板（360×360 圆形 TFT，模组 NT150XV-C16-01，1.53 寸），QSPI 接口。
 
-> **当前状态（2026-11-17）：显示已打通。** 开机即显示内嵌的小智 AI logo。
+> **当前状态：显示已打通。** 2026-11-17 调通硬件；**2026-12-04 起改由 `ui` 层绘制仪表盘**
+> —— 现在开机显示的是 5 分区仪表盘，小智 logo 由 `ui_draw.c` 现画（蓝色圆环 + 眼睛），
+> 不再使用内嵌的那张 360×360 位图。
 >
 > 硬件根因是 **CS 片选线短路到地**（电气诊断：CS 是 7 根线里唯一"内部上拉也读 0"的，
 > 对地 <~700Ω），重新焊接 FPC 座后面板恢复应答 —— `0x3A` 回读 `0x55`，
@@ -18,7 +20,9 @@
 - 用屏厂官方初始化序列初始化面板（`st77916_init.c`，由 `hardware/屏幕资料1.txt` 解析生成）
 - 背光控制（与板载 LED 共用 GPIO2，由 `bsp` 代劳）
 - 分区刷屏（每笔颜色传输都等 DMA 真正完成，调用方可以安全复用缓冲）
-- 内嵌一张 360×360 RGB565 的小智 AI logo（`display_img.c`），开机即显示
+- 内嵌一张 360×360 RGB565 的小智 AI logo（`display_img.c`）—— **已不再显示**：
+  2026-12-04 起 logo 由 `ui` 层现画。这份数据仍在固件里且**没有任何调用者**，
+  属于可清理的死数据（见文末「已知可优化项」）
 
 ## 对外接口
 
@@ -26,7 +30,7 @@
 esp_err_t display_init(void);
 esp_err_t display_backlight_set(bool on);
 esp_err_t display_push_band(int y, int rows, const uint16_t *pixels); /* 刷一条横向分区，返回时 DMA 已完成 */
-esp_err_t display_copy_logo_band(int y, int rows, uint16_t *dst);     /* 拷小智图的某几行 */
+esp_err_t display_copy_logo_band(int y, int rows, uint16_t *dst);     /* 拷小智图的某几行 —— **当前无调用者** */
 ```
 
 分辨率 `DISPLAY_WIDTH` / `DISPLAY_HEIGHT` = 360 × 360，RGB565。
@@ -80,10 +84,17 @@ esp_err_t display_copy_logo_band(int y, int rows, uint16_t *dst);     /* 拷小�
   TLS 握手需要一整块 **16.7KB 连续**内存，现在有约 5 倍余量。
   优化前是 58KB / 36.9KB（请求时 49.5KB / 23.6KB）—— 那时只剩 6.8KB 余量。
 - 背光默认 60% 占空比；R15 已换成 5.1Ω，占空比上限放开到 100（可在 Web 上拖滑块调亮）
-  （`BSP_BACKLIGHT_DUTY_MAX`），不能调到 100%（200~300mA 无阻流，会压塌 3.3V 轨）。
+  （`BSP_BACKLIGHT_DUTY_MAX`）。满占空比约 60mA，在屏的 IF 规格（60~75mA）内 ——
+  之前「0Ω 短接 → 200~300mA 压塌 3.3V 轨」的顾虑已随换电阻解除。
 - 画面整体偏绿（照片上白色区域呈薄荷绿），`0x21` inversion 与 BGR 都已按屏厂配置，
   怀疑是背光色温 + 相机白平衡，未继续深究。
-- logo 实际分辨率 288×288 放大显示（圆形屏上约 80% 直径），四周是纯白底。
+- 内嵌那张小智图是 288×288 分辨率放大显示的版本（四周纯白底），**现已不再显示**；
+  现在屏幕上的 logo 是 `ui_draw.c` 现画的蓝色圆环 + 竖椭圆眼睛（带眨眼动画与状态颜色）。
+- **⚠️ 可优化项：`display_img.c` 是 259KB 的死数据。** 里面内嵌的 360×360 RGB565
+  小智图（约 1.08MB 源码 → **259,200 字节二进制**）自 2026-12-04 起**没有任何调用者**
+  （`display_copy_logo_band()` 也没人调），但仍被 `CMakeLists.txt` 编译进固件 ——
+  **占 app 分区（1.875MB）的 13.8%**。删掉 `display_img.c` 与 `display_copy_logo_band()`
+  即可白赚这么多空间。这块板子无 PSRAM、Flash 只有 4MB，空间很金贵。
 
 ## 硬件连接
 

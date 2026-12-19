@@ -8,14 +8,16 @@
   - **AP**：SSID `agent_terminal`，固定 IP `10.10.10.10`，手机连上就能打开配网页；
   - **STA**：用 NVS 里的凭据连接外部热点（首次用 Kconfig 默认值 `SELSL`）。
 - **热点随网络自动开关**：STA 拿到 IP 就把热点关掉（手机列表里少一个），外网一断
-  立刻把热点开回来 —— 用户永远留着配网的退路，不用重启设备。
-- 断线退避重连：5 → 10 → 30 → 60 秒封顶。
+  **延时 10 秒**把热点开回来 —— 用户永远留着配网的退路，不用重启设备。
+  这 10 秒延迟是故意的：热点跟着 STA 的抖动来回闪更烦人。
+- 断线退避重连：5 → 10 → 20 → 40 → 60 秒封顶（每次翻倍）。
 - 配网凭据「先试后存」：拿到 IP 才写 NVS；20 秒没连上回滚旧凭据。
 - **用户主动断开**：断开后清掉 NVS 里的凭据并打「不要自动连」的标记，
   设备保持离线，直到重新配网。
 - captive DNS：所有域名查询都解析成热点 IP，配合 web 的 302 做强制门户。
-- **校时**：连上外网后请求一次 `CONFIG_AGENT_TIME_URL`，从响应头的 `Date` 字段
+- **校时**：用 HTTP **HEAD** 请求 `CONFIG_AGENT_TIME_URL`（超时 8 秒），从响应头的 `Date` 字段
   取服务器时间（HTTP 头里的日期就是 GMT），校好之后系统时间才准。
+  连上外网那一刻立即校一次；失败则 5 分钟后再试。
   **时间准不准直接决定模型能不能连上** —— 服务器证书的生效期是拿本机时间比对的，
   时间不对 → 证书判「尚未生效」→ 握手失败。
 - **断网也认得时间**：每次校时成功都把「这一刻的墙上时间 + RTC 读数」记进
@@ -40,7 +42,8 @@ int64_t net_time_now(void);     /* 墙钟（epoch 秒）；没校过时返回 -1
 esp_err_t net_init(void);       /* NVS + lwIP + WiFi APSTA + AP 固定 IP + captive DNS */
 esp_err_t net_start(void);      /* 用当前凭据连外部 WiFi */
 esp_err_t net_stop(void);
-esp_err_t net_disconnect(void); /* 断开外部 WiFi 并清除凭据，不再自动重连 */
+esp_err_t net_disconnect(void); /* 断开外部 WiFi，并打「不要自动连」的标记（SSID/密码仍留在 NVS） */
+esp_err_t net_clear_credentials(void); /* 彻底清凭据，回到「从未配网」状态（恢复出厂用） */
 esp_err_t net_get_credentials(char *ssid, size_t ssid_len, char *pass, size_t pass_len); /* 取已保存的凭据 */
 bool net_ap_enabled(void);      /* 配网热点当前是否开着 */
 net_state_t net_state(void);
@@ -65,7 +68,13 @@ esp_err_t net_send(const uint8_t *data, size_t len);  /* 传输层待接 */
 | `AGENT_AP_SSID` | `agent_terminal` | 配网热点名称 |
 | `AGENT_AP_PASSWORD` | 空 | 留空 = 开放热点；填则至少 8 位 |
 | `AGENT_AP_IP` | `10.10.10.10` | 热点固定 IP |
+| `AGENT_WS_URL` | `ws://192.168.1.1:80/` | 智能体后端 WebSocket 地址 —— **当前未使用**，是给以后的推送通道预留的 |
 | `AGENT_TIME_URL` | `http://www.baidu.com/` | 校时用的 HTTP 地址（取响应里的 `Date` 头）。企业网络挡了百度就换成自己内网能访问的地址 |
+
+> ⚠️ **凭据是明文存的**：`creds_save()` 把 SSID 与密码**明文**写进 NVS 命名空间 `agent_wifi`
+> （键 `ssid` / `pass`）。同时 `AGENT_WIFI_SSID` / `AGENT_WIFI_PASSWORD` 这组默认值
+> 是**编译进固件**的 —— 恢复出厂后 `creds_load()` 会回落到它并自动去连。
+> **量产前务必改掉 Kconfig 默认值。**
 
 ## 关键实现约定
 

@@ -5,7 +5,7 @@
 ## 职责
 
 - 集中定义引脚（`include/bsp_pins.h`），推导依据是 `hardware/` 网表 + ESP32-C5 数据手册表 3-1
-- 显示屏背光（GPIO2 → Q1，LEDC PWM 调光；板上 LED1 是常亮电源灯，不接 GPIO）
+- 显示屏背光（GPIO2 → Q1，LEDC PWM 调光；**板上 LED1 与背光共用这一路信号**，所以只能整体开关，无法单独关背光）
 - BOOT 键读取
 - I2C 总线（GPIO26/27）给 ES8311 用
 - 温度传感器的模拟输入脚 CN1.2 = IO4（`BSP_PIN_TEMP_ADC`）

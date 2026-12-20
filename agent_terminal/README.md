@@ -25,6 +25,16 @@
 开关继电器、查温度、定任务。它自己接大模型，把你说的话翻译成对硬件的操作；
 一块 360×360 圆形屏常驻显示时间、网络、温度和继电器状态。
 
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1e9UWzPE9p/" target="_blank">
+    <img src="docs/智能体终端-封面B-横版-1920x1080.jpg" alt="智能体终端介绍视频封面" width="560">
+  </a>
+</p>
+
+<p align="center">
+  <sub>▶️ 点击封面，在哔哩哔哩观看完整演示</sub>
+</p>
+
 **它能做什么**
 
 - **自然语言控制硬件** —— 「打开继电器 1」「现在多少度」「把屏幕调暗一点」。
@@ -136,6 +146,8 @@
   <img src="docs/assets/diagrams/系统架构图.png" alt="系统架构图" width="680">
 </p>
 
+> 流程图文件：[`docs/assets/diagrams/流程图.pdf`](docs/assets/diagrams/流程图.pdf)
+
 三层，依赖只向内流动：
 
 | 层 | 组件 | 职责 |
@@ -242,10 +254,22 @@ agent_terminal/
 | 目录 | 干什么 |
 |---|---|
 | [`tools/`](tools/) | `gen_font.py` 生成字体位图（**六套字号**：S12/S16/S24/S30/S48 + 等宽 M16）、`preview_dashboard.py` 在 PC 上预览版面（改版面不用烧板子） |
-| [`docs/`](docs/) | README 素材（截图 / 架构图 / 视频）、[`CODE_REVIEW.md`](docs/CODE_REVIEW.md) 全项目审查清单 |
+| [`docs/`](docs/) | README 素材（截图 / 架构图 / 视频封面）、[`CODE_REVIEW.md`](docs/CODE_REVIEW.md) 全项目审查清单 |
 | [`hardware/`](hardware/) | 原理图 PDF、网表、屏幕模组资料 |
 
 ---
+
+### 叶子任务 + 任务冲突判定
+
+**叶子任务**
+![叶子任务](docs/assets/diagrams/叶子任务.png)
+
+**任务冲突判定**
+![任务冲突判定](docs/assets/diagrams/任务冲突判定.png)
+
+> 任务分解文件：[`docs/assets/diagrams/任务分解.pdf`](docs/assets/diagrams/任务分解.pdf)
+
+
 
 ## 3D 外壳设计
 
